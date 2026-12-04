@@ -1,7 +1,7 @@
 //! Implementations of Phase 0 risk probes (`P0-1`, `P0-2`, `P0-3`, `P0-5`, `P0-6`, `devices`).
 
 use std::f32::consts::PI;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,43 @@ use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
 use crate::mock_server::{spawn_local_mock, MockBehavior};
+
+/// Resolves the WebSocket endpoint URL for `provider` without ever falling back to Google Gemini's
+/// default endpoint for non-Gemini providers (prevents cross-vendor API key exfiltration).
+/// Also refuses non-`wss://` endpoints unless the host is loopback (`127.0.0.1`, `localhost`, `::1`).
+pub fn resolve_provider_endpoint_url(
+    provider: AiProviderKind,
+    cli_endpoint: Option<&str>,
+    env_file: Option<&Path>,
+) -> Result<String> {
+    let explicit = cli_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| resolve_setting("SONLO_AI_ENDPOINT_URL", env_file));
+
+    let url = match explicit {
+        Some(u) => u,
+        None if provider == AiProviderKind::GeminiLive => DEFAULT_LIVE_WS_URL.to_string(),
+        None => bail!(
+            "refusing to default provider '{}' to Google Gemini endpoint; pass --endpoint-url or set SONLO_AI_ENDPOINT_URL",
+            provider.as_str()
+        ),
+    };
+
+    let lower = url.to_ascii_lowercase();
+    let is_wss = lower.starts_with("wss://");
+    let is_loopback_ws = lower.starts_with("ws://127.0.0.1")
+        || lower.starts_with("ws://localhost")
+        || lower.starts_with("ws://[::1]");
+    if !is_wss && !is_loopback_ws {
+        bail!(
+            "refusing cleartext or unsupported endpoint URL scheme for provider '{}'; use wss:// (ws:// is allowed only for loopback)",
+            provider.as_str()
+        );
+    }
+    Ok(url)
+}
 
 /// Loads a provider-scoped AI API key securely from `--api-key-file`, provider-specific env vars,
 /// or local `.env` into `Zeroizing<String>`. Never logs or prints the secret.
@@ -131,8 +168,7 @@ pub async fn run_p0_1(
     let endpoint_url = if mock_local {
         spawn_local_mock(MockBehavior::NormalEchoAndTranscribe).await?
     } else {
-        resolve_setting("SONLO_AI_ENDPOINT_URL", env_file.map(PathBuf::as_path))
-            .unwrap_or_else(|| DEFAULT_LIVE_WS_URL.to_string())
+        resolve_provider_endpoint_url(provider, None, env_file.map(PathBuf::as_path))?
     };
 
     let pcm_16k = if let Some(path) = wav_in {
@@ -427,8 +463,7 @@ pub async fn run_p0_2(
     let endpoint_url = if mock_local {
         spawn_local_mock(MockBehavior::GoAwayOnFirstConnection).await?
     } else {
-        resolve_setting("SONLO_AI_ENDPOINT_URL", env_file.map(PathBuf::as_path))
-            .unwrap_or_else(|| DEFAULT_LIVE_WS_URL.to_string())
+        resolve_provider_endpoint_url(provider, None, env_file.map(PathBuf::as_path))?
     };
 
     let cfg = AiClientConfig {
@@ -577,8 +612,7 @@ pub async fn run_p0_3(
     let endpoint_url = if mock_local {
         spawn_local_mock(MockBehavior::UsageBaselineAccounting).await?
     } else {
-        resolve_setting("SONLO_AI_ENDPOINT_URL", env_file.map(PathBuf::as_path))
-            .unwrap_or_else(|| DEFAULT_LIVE_WS_URL.to_string())
+        resolve_provider_endpoint_url(provider, None, env_file.map(PathBuf::as_path))?
     };
 
     let groups_spec: &[(&str, usize, u64, u64)] = &[

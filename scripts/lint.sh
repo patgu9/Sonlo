@@ -60,6 +60,10 @@ done
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck "${SHELL_SCRIPTS[@]}"
 else
+  if [[ "${CI:-}" == "true" ]]; then
+    echo "[lint] ERROR: shellcheck is required in CI." >&2
+    exit 1
+  fi
   echo "[lint]   note: shellcheck not found; ran bash -n syntax checks only."
 fi
 

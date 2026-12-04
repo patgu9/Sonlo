@@ -373,3 +373,35 @@ fn protocol_parses_transcription_language_code_and_finished_flags() {
     .to_string();
     assert!(parse_server_message(&empty, 9, 1, 5).unwrap().is_empty());
 }
+
+/// [TC-AI-020] [TR2] [Timeout]
+#[tokio::test]
+async fn connect_ready_enforces_setup_timeout_during_stalled_ws_upgrade() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+
+    let _stalled_tcp = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        // Hold TCP open without replying to HTTP Upgrade handshake.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let cfg = AiClientConfig::local_mock(url, "en", EndpointingMode::AutomaticWithStreamEnd);
+    let started = tokio::time::Instant::now();
+    let err = AiLiveClient::connect_ready(
+        40,
+        1,
+        Zeroizing::new("k".into()),
+        cfg,
+        Duration::from_millis(120),
+    )
+    .await
+    .err()
+    .expect("stalled WS upgrade must honor setup_timeout");
+    assert!(matches!(err, AiError::SetupTimeout));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "setup_timeout took too long: {:?}",
+        started.elapsed()
+    );
+}

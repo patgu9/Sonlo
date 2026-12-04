@@ -239,7 +239,7 @@ pub fn parse_proto_duration(s: &str) -> Option<Duration> {
     if secs < 0.0 || !secs.is_finite() {
         return None;
     }
-    Some(Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 fn parse_modality_details(val: Option<&Value>) -> Vec<ModalityTokenCount> {
@@ -509,6 +509,9 @@ mod tests {
         );
         assert_eq!(parse_proto_duration("-1s"), None);
         assert_eq!(parse_proto_duration("NaNs"), None);
+        assert_eq!(parse_proto_duration("infs"), None);
+        assert_eq!(parse_proto_duration("1e20s"), None);
+        assert_eq!(parse_proto_duration("1e308s"), None);
         assert_eq!(parse_proto_duration("10"), None);
 
         assert_eq!(normalize_source_language_hint("zh"), "zh-CN");

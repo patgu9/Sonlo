@@ -137,3 +137,53 @@ fn cli_providers_reports_isolated_status_without_secret_leaks_and_rejects_unknow
     let bad = run_cli_raw(&["p0-1", "--mock-local", "--provider", "unknown-vendor"]);
     assert!(!bad.status.success());
 }
+
+/// [TC-CLI-017] [Security] [Multi-Provider]
+#[test]
+fn cli_non_gemini_provider_refuses_default_google_endpoint_and_cleartext_ws() {
+    let tmp = TempDirGuard::new("provider_endpoint_guard");
+    let tmp_env = tmp.join("openai.env");
+    std::fs::write(&tmp_env, "OPENAI_API_KEY=sk-test-never-send-to-google\n")
+        .expect("write temp .env");
+
+    let bin = env!("CARGO_BIN_EXE_sonlo-cli");
+    // 1. Non-Gemini provider without explicit endpoint URL must fail fast (never default to Google).
+    let out = Command::new(bin)
+        .args([
+            "ptt",
+            "--provider",
+            "openai",
+            "--env-file",
+            tmp_env.to_str().unwrap(),
+        ])
+        .env_remove("SONLO_AI_ENDPOINT_URL")
+        .output()
+        .expect("execute sonlo-cli ptt openai without endpoint");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to default provider 'openai'"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!stderr.contains("sk-test-never-send-to-google"));
+
+    // 2. Non-loopback cleartext ws:// endpoint must be rejected.
+    let out_ws = Command::new(bin)
+        .args([
+            "ptt",
+            "--provider",
+            "openai",
+            "--env-file",
+            tmp_env.to_str().unwrap(),
+            "--endpoint-url",
+            "ws://attacker.example/realtime",
+        ])
+        .output()
+        .expect("execute sonlo-cli ptt with cleartext ws://");
+    assert!(!out_ws.status.success());
+    let stderr_ws = String::from_utf8_lossy(&out_ws.stderr);
+    assert!(
+        stderr_ws.contains("refusing cleartext"),
+        "unexpected stderr: {stderr_ws}"
+    );
+}

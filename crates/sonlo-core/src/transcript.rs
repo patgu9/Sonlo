@@ -1,7 +1,7 @@
 //! In-memory real-time transcript stream with `clear_gen` watermark barrier & delta sequencing (TR14 / TR25).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const PASSTHROUGH_MARKER_TEXT: &str = "原声直通，未翻译";
 
@@ -169,8 +169,10 @@ pub struct TranscriptStore {
     next_seq: u64,
     next_entry_id: u64,
     clear_gen: u64,
-    clear_input_watermark_ms: Option<u64>,
-    cleared_mid_turn_keys: HashSet<(u64, u64)>, // (conn_gen, turn_gen) marked cleared mid-turn
+    /// Per-`(conn_gen, turn_gen)` TR25 anti-resurrection watermarks.
+    /// - `Some(wm)`: only fragments with reliable `audio_offset_ms >= wm` may create a post-clear entry.
+    /// - `None`: fail-closed — no fragments from this cleared turn may resurrect an entry.
+    cleared_turn_watermarks: HashMap<(u64, u64), Option<u64>>,
     passthrough_marked_turns: HashSet<u64>,
     entries: Vec<TranscriptEntry>,
 }
@@ -196,27 +198,66 @@ impl TranscriptStore {
         }
     }
 
-    /// Clears all entries, advances `clear_gen`, records `clear_input_watermark_ms`, and marks
-    /// any currently active `(conn_gen, turn_gen)` entries as `cleared_mid_turn = true` (TR25).
+    /// Clears all entries, advances `clear_gen`, records per-turn anti-resurrection watermarks,
+    /// and marks any currently active `(conn_gen, turn_gen)` entries as cleared (TR25).
     pub fn clear(
         &mut self,
         active_turn: Option<(u64, u64)>,
         current_turn_input_watermark_ms: Option<u64>,
     ) -> TranscriptDelta {
+        let active_slice = active_turn.into_iter().collect::<Vec<_>>();
+        self.clear_with_turns(&active_slice, &[], current_turn_input_watermark_ms)
+    }
+
+    /// Clears all entries while registering both the primary active turn(s) (using
+    /// `current_turn_input_watermark_ms`) and any background/draining or already-finalized turns
+    /// (which always receive fail-closed `None` watermarks so late packets cannot resurrect them).
+    pub fn clear_with_turns(
+        &mut self,
+        active_turns: &[(u64, u64)],
+        closed_turns: &[(u64, u64)],
+        current_turn_input_watermark_ms: Option<u64>,
+    ) -> TranscriptDelta {
         self.clear_gen += 1;
-        self.clear_input_watermark_ms = current_turn_input_watermark_ms;
 
         for e in &self.entries {
-            if !e.finalized {
-                self.cleared_mid_turn_keys.insert((e.conn_gen, e.turn_gen));
-            }
+            let key = (e.conn_gen, e.turn_gen);
+            let wm = if e.finalized {
+                None
+            } else {
+                current_turn_input_watermark_ms
+            };
+            Self::record_watermark(&mut self.cleared_turn_watermarks, key, wm);
         }
-        if let Some(key) = active_turn {
-            self.cleared_mid_turn_keys.insert(key);
+        for &key in active_turns {
+            Self::record_watermark(
+                &mut self.cleared_turn_watermarks,
+                key,
+                current_turn_input_watermark_ms,
+            );
+        }
+        for &key in closed_turns {
+            Self::record_watermark(&mut self.cleared_turn_watermarks, key, None);
         }
 
         self.entries.clear();
         self.emit(TranscriptDeltaOp::Cleared)
+    }
+
+    fn record_watermark(
+        map: &mut HashMap<(u64, u64), Option<u64>>,
+        key: (u64, u64),
+        new_wm: Option<u64>,
+    ) {
+        map.entry(key)
+            .and_modify(|existing| {
+                *existing = match (*existing, new_wm) {
+                    // Fail-closed: once cleared with no watermark (or finalized), never relax it.
+                    (None, _) | (_, None) => None,
+                    (Some(old), Some(new)) => Some(old.max(new)),
+                };
+            })
+            .or_insert(new_wm);
     }
 
     /// Upserts a source or target transcription fragment with TR25 anti-resurrection protection
@@ -238,29 +279,12 @@ impl TranscriptStore {
         }
 
         let key = (conn_gen, turn_gen);
-        let was_cleared_mid_turn = self.cleared_mid_turn_keys.contains(&key);
-
-        if was_cleared_mid_turn {
-            match (audio_offset_ms, self.clear_input_watermark_ms) {
-                // Reliable offset BEFORE watermark -> drop (TR25)
-                (Some(offset), Some(watermark)) if offset < watermark => return None,
-                // Reliable offset AT/AFTER watermark -> allow new entry under current clear_gen!
-                (Some(_), _) => {}
-                // No reliable offset on a mid-turn cleared turn -> deterministically drop!
-                (None, _) => return None,
-            }
-        } else if let (Some(offset), Some(watermark)) =
-            (audio_offset_ms, self.clear_input_watermark_ms)
-        {
-            // Even if entry was not yet created when clear happened on this same turn:
-            if offset < watermark
-                && self
-                    .entries
-                    .iter()
-                    .all(|e| !(e.conn_gen == conn_gen && e.turn_gen == turn_gen))
-            {
-                // Only drop if watermark applies to a cleared turn; handled via active_turn above.
-                let _ = (offset, watermark);
+        if let Some(&turn_watermark) = self.cleared_turn_watermarks.get(&key) {
+            match (audio_offset_ms, turn_watermark) {
+                // Reliable offset AT/AFTER this turn's watermark -> allow new entry under current clear_gen.
+                (Some(offset), Some(watermark)) if offset >= watermark => {}
+                // Offset before watermark, missing offset, or fail-closed None watermark -> drop (TR25).
+                _ => return None,
             }
         }
 

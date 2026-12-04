@@ -36,7 +36,7 @@ pub fn write_pcm16_wav(
 pub fn read_pcm16_wav(path: impl AsRef<Path>) -> io::Result<(u32, Vec<i16>)> {
     let mut buf = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut buf)?;
-    if buf.len() < 44 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
+    if buf.len() < 12 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a valid RIFF/WAVE file",
@@ -44,19 +44,42 @@ pub fn read_pcm16_wav(path: impl AsRef<Path>) -> io::Result<(u32, Vec<i16>)> {
     }
 
     let mut pos = 12usize;
-    let mut sample_rate = 16_000u32;
-    let mut channels = 1u16;
-    let mut bits_per_sample = 16u16;
+    let mut saw_fmt = false;
+    let mut format_tag = 0u16;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+    let mut bits_per_sample = 0u16;
     let mut pcm_bytes: Option<&[u8]> = None;
 
-    while pos + 8 <= buf.len() {
+    while let Some(header_end) = pos.checked_add(8) {
+        if header_end > buf.len() {
+            break;
+        }
         let id = &buf[pos..pos + 4];
         let size =
             u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
-        let data_start = pos + 8;
-        let data_end = (data_start + size).min(buf.len());
+        let data_start = header_end;
+        let Some(chunk_end) = data_start.checked_add(size) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAV chunk size overflow",
+            ));
+        };
+        if chunk_end > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated WAV chunk",
+            ));
+        }
 
-        if id == b"fmt " && data_end - data_start >= 16 {
+        if id == b"fmt " {
+            if size < 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WAV fmt chunk smaller than 16 bytes",
+                ));
+            }
+            format_tag = u16::from_le_bytes([buf[data_start], buf[data_start + 1]]);
             channels = u16::from_le_bytes([buf[data_start + 2], buf[data_start + 3]]);
             sample_rate = u32::from_le_bytes([
                 buf[data_start + 4],
@@ -65,13 +88,45 @@ pub fn read_pcm16_wav(path: impl AsRef<Path>) -> io::Result<(u32, Vec<i16>)> {
                 buf[data_start + 7],
             ]);
             bits_per_sample = u16::from_le_bytes([buf[data_start + 14], buf[data_start + 15]]);
-        } else if id == b"data" {
-            pcm_bytes = Some(&buf[data_start..data_end]);
-            break;
+            saw_fmt = true;
+        } else if id == b"data" && pcm_bytes.is_none() {
+            pcm_bytes = Some(&buf[data_start..chunk_end]);
         }
-        pos = data_start + size + (size % 2);
+
+        let pad = size % 2;
+        let Some(next_pos) = chunk_end.checked_add(pad) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAV chunk offset overflow",
+            ));
+        };
+        pos = next_pos;
     }
 
+    if !saw_fmt {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV missing fmt chunk",
+        ));
+    }
+    if format_tag != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected PCM format tag 1, got {format_tag}"),
+        ));
+    }
+    if channels == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV channels must be > 0",
+        ));
+    }
+    if sample_rate == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV sample_rate must be > 0",
+        ));
+    }
     if bits_per_sample != 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -85,11 +140,11 @@ pub fn read_pcm16_wav(path: impl AsRef<Path>) -> io::Result<(u32, Vec<i16>)> {
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
         .collect();
-    let ch = (channels as usize).max(1);
+    let ch = channels as usize;
     let mono = if ch == 1 {
         all
     } else {
-        all.into_iter().step_by(ch).collect()
+        all.chunks_exact(ch).map(|frame| frame[0]).collect()
     };
     Ok((sample_rate, mono))
 }
@@ -146,5 +201,99 @@ mod tests {
         std::fs::write(&no_data, &header_only).unwrap();
         let err = read_pcm16_wav(&no_data).expect_err("missing data chunk must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// [TC-AUD-024] [WAV Codec]
+    #[test]
+    fn wav_reader_handles_data_before_fmt_and_rejects_non_pcm_or_malformed_chunks() {
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("sonlo_wav_reg_l0_{}", std::process::id())),
+        );
+        let _ = std::fs::create_dir_all(&dir.0);
+
+        // 1. `data` chunk appearing BEFORE `fmt ` chunk (stereo, ch0 extraction via chunks_exact)
+        let mut data_first = Vec::new();
+        let pcm_samples: [i16; 4] = [1000, -9999, 2000, -8888]; // 2 stereo frames -> ch0 = [1000, 2000]
+        let data_bytes = (pcm_samples.len() * 2) as u32;
+        data_first.extend_from_slice(b"RIFF");
+        data_first.extend_from_slice(&(4 + (8 + data_bytes) + (8 + 16)).to_le_bytes());
+        data_first.extend_from_slice(b"WAVE");
+        data_first.extend_from_slice(b"data");
+        data_first.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in pcm_samples {
+            data_first.extend_from_slice(&s.to_le_bytes());
+        }
+        data_first.extend_from_slice(b"fmt ");
+        data_first.extend_from_slice(&16u32.to_le_bytes());
+        data_first.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        data_first.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        data_first.extend_from_slice(&48_000u32.to_le_bytes());
+        data_first.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        data_first.extend_from_slice(&4u16.to_le_bytes());
+        data_first.extend_from_slice(&16u16.to_le_bytes());
+
+        let data_first_path = dir.0.join("data_before_fmt.wav");
+        std::fs::write(&data_first_path, &data_first).unwrap();
+        let (sr, mono) = read_pcm16_wav(&data_first_path).expect("data-before-fmt must succeed");
+        assert_eq!(sr, 48_000);
+        assert_eq!(mono, vec![1000, 2000]);
+
+        // 2. Non-PCM format tag (wFormatTag = 3 = IEEE float) must be rejected
+        let mut non_pcm = data_first.clone();
+        let fmt_offset = 12 + 8 + data_bytes as usize;
+        non_pcm[fmt_offset + 8..fmt_offset + 10].copy_from_slice(&3u16.to_le_bytes());
+        let non_pcm_path = dir.0.join("ieee_float.wav");
+        std::fs::write(&non_pcm_path, &non_pcm).unwrap();
+        assert_eq!(
+            read_pcm16_wav(&non_pcm_path)
+                .expect_err("non-PCM tag must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Missing `fmt ` chunk must be rejected
+        let mut missing_fmt = Vec::new();
+        missing_fmt.extend_from_slice(b"RIFF");
+        missing_fmt.extend_from_slice(&20u32.to_le_bytes());
+        missing_fmt.extend_from_slice(b"WAVE");
+        missing_fmt.extend_from_slice(b"data");
+        missing_fmt.extend_from_slice(&4u32.to_le_bytes());
+        missing_fmt.extend_from_slice(&[0u8; 4]);
+        let missing_fmt_path = dir.0.join("missing_fmt.wav");
+        std::fs::write(&missing_fmt_path, &missing_fmt).unwrap();
+        assert_eq!(
+            read_pcm16_wav(&missing_fmt_path)
+                .expect_err("missing fmt chunk must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 4. Zero channels or zero sample_rate must be rejected
+        let mut zero_ch = data_first.clone();
+        zero_ch[fmt_offset + 10..fmt_offset + 12].copy_from_slice(&0u16.to_le_bytes());
+        let zero_ch_path = dir.0.join("zero_ch.wav");
+        std::fs::write(&zero_ch_path, &zero_ch).unwrap();
+        assert_eq!(
+            read_pcm16_wav(&zero_ch_path)
+                .expect_err("zero channels must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 5. Huge overflowing chunk size must fail safely without panic
+        let mut overflow_chunk = Vec::new();
+        overflow_chunk.extend_from_slice(b"RIFF");
+        overflow_chunk.extend_from_slice(&16u32.to_le_bytes());
+        overflow_chunk.extend_from_slice(b"WAVE");
+        overflow_chunk.extend_from_slice(b"JUNK");
+        overflow_chunk.extend_from_slice(&u32::MAX.to_le_bytes());
+        let overflow_path = dir.0.join("overflow_chunk.wav");
+        std::fs::write(&overflow_path, &overflow_chunk).unwrap();
+        assert_eq!(
+            read_pcm16_wav(&overflow_path)
+                .expect_err("overflow chunk must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

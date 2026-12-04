@@ -174,3 +174,93 @@ fn jitter_playback_gate_absorbs_onset_jitter_and_flushes_short_draining_utteranc
     assert_eq!(gate.should_play(0, true), (false, false));
     assert_eq!(gate.should_play(1200, true), (true, false));
 }
+
+/// [TC-AUD-019] [TR20]
+#[test]
+fn ordered_turn_queue_ignores_late_chunks_and_caps_buffered_samples() {
+    let mut q = OrderedTurnAudioQueue::with_max_buffered_samples_per_turn(10);
+
+    // 1. Out-of-order completion on an unseen turn records it finished so late audio cannot deadlock queue
+    assert!(q.mark_turn_complete(99).is_empty());
+    assert!(q.push_audio(99, vec![1, 2, 3]).is_empty());
+    assert!(q.is_empty());
+
+    // Subsequent turn 100 is not blocked by late turn 99 chunk
+    q.enqueue_turn(100);
+    assert_eq!(q.push_audio(100, vec![42, 43]), vec![vec![42, 43]]);
+    assert!(q.mark_turn_complete(100).is_empty());
+
+    // 2. Late chunk for already-completed turn 100 or cancelled turn 101 is ignored
+    assert!(q.push_audio(100, vec![99]).is_empty());
+    q.enqueue_turn(101);
+    assert!(q.cancel_turn(101).is_empty());
+    assert!(q.push_audio(101, vec![88]).is_empty());
+    assert!(q.is_empty());
+
+    // 3. Per-turn sample cap prevents unbounded memory growth on waiting turns
+    q.enqueue_turn(200);
+    q.enqueue_turn(201);
+    assert!(q.push_audio(201, vec![1; 6]).is_empty());
+    assert!(q.push_audio(201, vec![2; 8]).is_empty()); // only 4 samples fit (cap = 10)
+    assert!(q.push_audio(201, vec![3; 5]).is_empty()); // dropped (cap reached)
+    let released = q.mark_turn_complete(200);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].0, 201);
+    let total_samples: usize = released[0].1.iter().map(Vec::len).sum();
+    assert_eq!(total_samples, 10);
+}
+
+/// [TC-AUD-020] [TR20]
+#[test]
+fn downlink_pipeline_split_overflow_idle_flush_and_invalid_rates() {
+    // 1. Split producer/consumer across threads (verifies Send + lock-free SPSC)
+    let pipe = DownlinkPipeline::new(24_000, 48_000, 64);
+    let (mut prod, mut cons) = pipe.split();
+
+    // Idle flush emits nothing
+    assert_eq!(prod.mark_turn_complete_and_flush(1), 0);
+    assert!(!cons.has_pending_samples());
+
+    let consumer_handle = std::thread::spawn(move || {
+        let mut total = 0usize;
+        let mut buf = [0.0_f32; 256];
+        for _ in 0..200 {
+            let n = cons.consumer_read_frame(&mut buf);
+            total += n;
+            if cons.is_cutoff_confirmed(2) && !cons.has_pending_samples() && total > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (total, cons.rendered_sample_seq())
+    });
+
+    let pcm: Vec<i16> = (0..1920).map(|_| 6_000_i16).collect();
+    assert!(prod.push_model_audio(1, &pcm));
+    let _final_seq = prod.mark_turn_complete_and_flush(1);
+    std::thread::sleep(Duration::from_millis(15));
+    prod.abort_turn_and_reset_dsp(1, 2);
+    let (total_read, rendered_seq) = consumer_handle.join().expect("consumer thread joined");
+    assert!(total_read > 0);
+    assert!(rendered_seq > 0);
+
+    // 2. Ring overflow: next_sample_seq advances ONLY for frames actually enqueued so TailState finishes
+    let mut small = DownlinkPipeline::new(24_000, 48_000, 16);
+    let huge: Vec<i16> = (0..24_000).map(|_| 2_000_i16).collect();
+    assert!(small.push_model_audio(1, &huge));
+    let final_seq = small.mark_turn_complete_and_flush(1);
+    let mut drain_buf = [0.0_f32; 512];
+    while small.has_pending_samples() {
+        let _ = small.consumer_read_frame(&mut drain_buf);
+    }
+    assert_eq!(small.rendered_sample_seq(), final_seq);
+
+    // 3. Invalid rates degrade safely without panic or OOM
+    let mut zero_rate = DownlinkPipeline::new(0, 48_000, 16);
+    assert!(!zero_rate.push_model_audio(1, &[100; 480]));
+    assert_eq!(zero_rate.mark_turn_complete_and_flush(1), 0);
+
+    let mut extreme = DownlinkPipeline::new(1, 100_000, 16);
+    assert!(!extreme.push_model_audio(1, &[100; 480]));
+    assert_eq!(extreme.mark_turn_complete_and_flush(1), 0);
+}

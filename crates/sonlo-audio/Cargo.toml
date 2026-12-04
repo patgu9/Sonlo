@@ -7,7 +7,7 @@ license.workspace = true
 description = "AudioBackend implementation with rolling pre-roll buffer, upstream-first cutoff, async resampling, and device qualification"
 
 [features]
-default = ["mock-manifest"]
+default = []
 mock-manifest = []
 
 [dependencies]

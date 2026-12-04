@@ -15,6 +15,9 @@ use crate::client::AiProviderKind;
 /// Deprecated provider-agnostic environment variable name rejected in favor of provider-scoped keys.
 pub const LEGACY_GENERIC_API_KEY_ENV: &str = "SONLO_AI_API_KEY";
 
+/// Maximum allowed size (64 KiB) for credential key files and `.env` files.
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 64 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
     MockLocal,
@@ -141,26 +144,62 @@ pub fn parse_dotenv_str(content: &str) -> HashMap<String, Zeroizing<String>> {
 type DotEnvMap = HashMap<String, Zeroizing<String>>;
 type LoadedDotEnv = (PathBuf, DotEnvMap);
 
+/// Reads a regular file up to `MAX_CREDENTIAL_FILE_BYTES` directly into a `Zeroizing<String>`.
+fn read_bounded_secret_file(path: &Path) -> Result<Zeroizing<String>, std::io::Error> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "credential path must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "credential file size {} bytes exceeds maximum allowed {} bytes",
+                meta.len(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        ));
+    }
+
+    let mut content = Zeroizing::new(String::new());
+    file.take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("credential file exceeds maximum allowed {MAX_CREDENTIAL_FILE_BYTES} bytes"),
+        ));
+    }
+    Ok(content)
+}
+
 fn load_dotenv_map(
     explicit_env_file: Option<&Path>,
 ) -> Result<Option<LoadedDotEnv>, CredentialError> {
     if let Some(path) = explicit_env_file {
-        let raw = std::fs::read_to_string(path).map_err(|source| CredentialError::ReadEnvFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        return Ok(Some((path.to_path_buf(), parse_dotenv_str(&raw))));
+        let raw =
+            read_bounded_secret_file(path).map_err(|source| CredentialError::ReadEnvFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        return Ok(Some((path.to_path_buf(), parse_dotenv_str(raw.as_str()))));
     }
 
     let default_path = default_dotenv_path();
     if default_path.is_file() {
-        let raw = std::fs::read_to_string(&default_path).map_err(|source| {
+        let raw = read_bounded_secret_file(&default_path).map_err(|source| {
             CredentialError::ReadEnvFile {
                 path: default_path.clone(),
                 source,
             }
         })?;
-        return Ok(Some((default_path, parse_dotenv_str(&raw))));
+        return Ok(Some((default_path, parse_dotenv_str(raw.as_str()))));
     }
 
     Ok(None)
@@ -201,11 +240,36 @@ pub fn resolve_provider_api_key(
     env_file: Option<&Path>,
     mock_local: bool,
 ) -> Result<ResolvedApiKey, CredentialError> {
+    if mock_local || api_key_file.is_some() {
+        return resolve_provider_api_key_with_lookup(
+            provider,
+            api_key_file,
+            mock_local,
+            |_| None,
+            None,
+        );
+    }
+
+    // Check process environment first so `./.env` (or `env_file`) is not read unnecessarily.
+    for &var in provider.api_key_env_vars() {
+        if let Ok(raw_val) = std::env::var(var) {
+            let val = Zeroizing::new(raw_val);
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(ResolvedApiKey {
+                    provider,
+                    key: Zeroizing::new(trimmed.to_string()),
+                    source: CredentialSource::ProcessEnv(var),
+                });
+            }
+        }
+    }
+
     let dotenv = load_dotenv_map(env_file)?;
     resolve_provider_api_key_with_lookup(
         provider,
-        api_key_file,
-        mock_local,
+        None,
+        false,
         |name| std::env::var(name).ok().map(Zeroizing::new),
         dotenv.as_ref().map(|(p, m)| (p.as_path(), m)),
     )
@@ -232,17 +296,18 @@ where
     }
 
     if let Some(path) = api_key_file {
-        let raw = std::fs::read_to_string(path).map_err(|source| CredentialError::ReadKeyFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let trimmed = raw.trim().to_string();
+        let raw =
+            read_bounded_secret_file(path).map_err(|source| CredentialError::ReadKeyFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let trimmed = Zeroizing::new(raw.trim().to_string());
         if trimmed.is_empty() {
             return Err(CredentialError::EmptyKeyFile(path.to_path_buf()));
         }
         return Ok(ResolvedApiKey {
             provider,
-            key: Zeroizing::new(trimmed),
+            key: trimmed,
             source: CredentialSource::KeyFile(path.to_path_buf()),
         });
     }
@@ -452,5 +517,67 @@ mod tests {
         )
         .expect_err("missing key file fails");
         assert!(matches!(err_missing, CredentialError::ReadKeyFile { .. }));
+    }
+
+    /// [TC-AI-014] [Security] [Credentials]
+    #[test]
+    fn credential_file_reader_enforces_regular_file_size_limit_and_deferred_dotenv() {
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("sonlo_cred_bounds_{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+        // 1. Directory rejected as key file and as .env file
+        let err_dir_key = resolve_provider_api_key_with_lookup(
+            AiProviderKind::GeminiLive,
+            Some(&dir.0),
+            false,
+            |_| None,
+            None,
+        )
+        .expect_err("directory must be rejected as key file");
+        assert!(matches!(err_dir_key, CredentialError::ReadKeyFile { .. }));
+
+        let err_dir_env =
+            load_dotenv_map(Some(&dir.0)).expect_err("directory must be rejected as env file");
+        assert!(matches!(err_dir_env, CredentialError::ReadEnvFile { .. }));
+
+        // 2. Oversized (> 64 KiB) key file and .env file rejected
+        let oversized_key = dir.0.join("oversized.key");
+        let big_payload = "A".repeat(usize::try_from(MAX_CREDENTIAL_FILE_BYTES + 1).expect("fits"));
+        std::fs::write(&oversized_key, &big_payload).expect("write oversized key");
+        let err_big_key = resolve_provider_api_key_with_lookup(
+            AiProviderKind::GeminiLive,
+            Some(&oversized_key),
+            false,
+            |_| None,
+            None,
+        )
+        .expect_err("oversized key file must be rejected");
+        assert!(matches!(err_big_key, CredentialError::ReadKeyFile { .. }));
+
+        let oversized_env = dir.0.join("oversized.env");
+        std::fs::write(&oversized_env, format!("GEMINI_API_KEY={big_payload}\n"))
+            .expect("write oversized env");
+        let err_big_env =
+            load_dotenv_map(Some(&oversized_env)).expect_err("oversized env file must be rejected");
+        assert!(matches!(err_big_env, CredentialError::ReadEnvFile { .. }));
+
+        // 3. Deferred dotenv loading: mock_local and explicit api_key_file skip reading env_file
+        let mocked =
+            resolve_provider_api_key(AiProviderKind::GeminiLive, None, Some(&oversized_env), true)
+                .expect("mock_local must not touch env_file");
+        assert_eq!(mocked.source, CredentialSource::MockLocal);
+
+        let valid_key = dir.0.join("valid.key");
+        std::fs::write(&valid_key, "valid-file-key\n").expect("write valid key");
+        let from_file = resolve_provider_api_key(
+            AiProviderKind::GeminiLive,
+            Some(&valid_key),
+            Some(&oversized_env),
+            false,
+        )
+        .expect("explicit api_key_file must not touch env_file");
+        assert_eq!(from_file.key.as_str(), "valid-file-key");
     }
 }

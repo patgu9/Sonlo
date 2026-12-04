@@ -7,7 +7,7 @@ license.workspace = true
 description = "Phase 0 risk probe CLI (P0-1, P0-2, P0-3, P0-5, P0-6) for Sonlo"
 
 [features]
-default = ["mock-manifest"]
+default = []
 mock-manifest = ["sonlo-audio/mock-manifest"]
 
 [dependencies]

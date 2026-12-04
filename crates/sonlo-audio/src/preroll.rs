@@ -32,15 +32,15 @@ impl PreRollConfig {
     }
 
     pub fn preroll_capacity_samples(&self) -> usize {
-        (self.sample_rate as usize * self.preroll_ms as usize) / 1000
+        ((u64::from(self.sample_rate) * u64::from(self.preroll_ms)) / 1000) as usize
     }
 
     pub fn chunk_samples(&self) -> usize {
-        (self.sample_rate as usize * self.chunk_ms as usize) / 1000
+        (((u64::from(self.sample_rate) * u64::from(self.chunk_ms)) / 1000) as usize).max(1)
     }
 
     pub fn frame_samples(&self) -> usize {
-        ((self.sample_rate as usize * self.frame_ms as usize) / 1000).max(1)
+        (((u64::from(self.sample_rate) * u64::from(self.frame_ms)) / 1000) as usize).max(1)
     }
 }
 
@@ -139,10 +139,12 @@ impl RollingPreRollEngine {
             match self.state {
                 PressState::Idle => break,
                 PressState::Buffering { press_id } => {
-                    if self.preroll_ring.len() == max_cap {
-                        self.preroll_ring.pop_front();
+                    if max_cap > 0 {
+                        while self.preroll_ring.len() >= max_cap {
+                            self.preroll_ring.pop_front();
+                        }
+                        self.preroll_ring.push_back(s);
                     }
-                    self.preroll_ring.push_back(s);
                     self.detector_accum.push(s);
 
                     if self.detector_accum.len() >= frame_len {
@@ -256,7 +258,7 @@ impl RollingPreRollEngine {
     }
 
     fn drain_full_chunks(&mut self, out: &mut Vec<Vec<i16>>) {
-        let chunk_len = self.cfg.chunk_samples();
+        let chunk_len = self.cfg.chunk_samples().max(1);
         while self.pending_pcm_out.len() >= chunk_len {
             let chunk: Vec<i16> = self.pending_pcm_out.drain(..chunk_len).collect();
             self.total_uplink_samples += chunk.len();

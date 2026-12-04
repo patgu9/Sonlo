@@ -333,3 +333,54 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
         }
     );
 }
+
+/// [TC-CORE-035] [TR25] [TR26]
+#[test]
+fn transcript_clear_fail_closed_and_core_event_debug_redacts_text() {
+    // 1. CoreEvent::Debug must redact plaintext transcript text (TR26).
+    let ev = CoreEvent::TranscriptionFragment {
+        conn_gen: 1,
+        turn_gen: 1,
+        audio_offset_ms: Some(100),
+        is_input: true,
+        text: "TOP_SECRET_UTTERANCE".into(),
+        language_code: Some("en-US".into()),
+        finished: false,
+    };
+    let dbg = format!("{ev:?}");
+    assert!(!dbg.contains("TOP_SECRET_UTTERANCE"));
+    assert!(dbg.contains("<redacted len="));
+
+    // 2. Clearing with None watermark fails closed even for fragments carrying audio_offset_ms.
+    let mut sm = CoreStateMachine::new();
+    let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
+    let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
+    let turn1 = sm.active_turn_gen();
+    let _ = sm.handle_event(
+        CoreEvent::TranscriptionFragment {
+            conn_gen: conn1,
+            turn_gen: turn1,
+            audio_offset_ms: Some(100),
+            is_input: true,
+            text: "before clear".into(),
+            language_code: Some("en-US".into()),
+            finished: false,
+        },
+        Duration::from_millis(1100),
+    );
+    let _ = sm.clear_transcript(None).unwrap();
+    let resurrected = sm.handle_event(
+        CoreEvent::TranscriptionFragment {
+            conn_gen: conn1,
+            turn_gen: turn1,
+            audio_offset_ms: Some(900),
+            is_input: true,
+            text: "must not resurrect".into(),
+            language_code: Some("en-US".into()),
+            finished: false,
+        },
+        Duration::from_millis(1200),
+    );
+    assert!(resurrected.is_empty());
+    assert!(sm.transcript_snapshot().entries.is_empty());
+}

@@ -134,6 +134,12 @@ fn go_away_delayed_prewarm_retry_limits_and_standby_ttl_expiry() {
             ));
         }
     }
+    // Subsequent ticks MUST NOT spawn an infinite standby reconnect storm once retries are exhausted.
+    let post_exhaust_tick = sm.handle_event(CoreEvent::Tick, Duration::from_secs(130));
+    assert!(!post_exhaust_tick
+        .iter()
+        .any(|a| matches!(a, CoreAction::PrewarmStandby { .. })));
+    assert!(sm.standby_conn_gen().is_none());
 
     // Standby TTL expiration (4 min) closes stale standby cleanly.
     let mut sm2 = CoreStateMachine::new();

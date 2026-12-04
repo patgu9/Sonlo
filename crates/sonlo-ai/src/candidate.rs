@@ -97,6 +97,8 @@ impl CandidateManager {
             self.retries += 1;
             Some(self.spawn_standby(self.primary_lang_ver))
         } else {
+            self.latest_swap_deadline = None;
+            self.retries = MAX_PREWARM_RETRIES + 1;
             Some(CandidateAction::PrewarmRetriesExhaustedKeepPrimary)
         }
     }
@@ -210,5 +212,39 @@ mod tests {
             })
         );
         assert_eq!(mgr.primary_conn_gen(), cg2);
+    }
+
+    /// [TC-AI-013] [TR6] [TR22]
+    #[test]
+    fn candidate_manager_stops_prewarm_ticks_after_retries_exhausted() {
+        let mut mgr = CandidateManager::new(1, 1);
+
+        // Immediate goAway launches initial standby prewarm.
+        assert!(matches!(
+            mgr.on_go_away(Duration::from_secs(8), Duration::from_secs(100)),
+            Some(CandidateAction::StartPrewarm { lang_ver: 1, .. })
+        ));
+
+        // Exhaust all retries (MAX_PREWARM_RETRIES == 2 -> 2 retries, 3rd failure exhausts).
+        for i in 1..=MAX_PREWARM_RETRIES {
+            assert!(matches!(
+                mgr.on_standby_failed(Duration::from_secs(100 + u64::from(i))),
+                Some(CandidateAction::StartPrewarm { .. })
+            ));
+        }
+        assert_eq!(
+            mgr.on_standby_failed(Duration::from_secs(110)),
+            Some(CandidateAction::PrewarmRetriesExhaustedKeepPrimary)
+        );
+
+        // Subsequent periodic ticks MUST NOT trigger an infinite prewarm storm.
+        for t in [111, 120, 300, 1000] {
+            assert_eq!(
+                mgr.on_tick(Duration::from_secs(t)),
+                None,
+                "on_tick at {t}s must return None after prewarm retries are exhausted"
+            );
+        }
+        assert_eq!(mgr.primary_conn_gen(), 1);
     }
 }

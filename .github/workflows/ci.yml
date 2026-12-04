@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -16,12 +19,13 @@ jobs:
   lint-and-test:
     name: Lint & Offline Tests (macOS)
     runs-on: macos-14
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Install Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
@@ -29,10 +33,8 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Ruff and ShellCheck
-        run: |
-          brew install shellcheck
-          curl -LsSf https://astral.sh/ruff/install.sh | sh
+      - name: Install Ruff and ShellCheck via Homebrew
+        run: brew install shellcheck ruff
 
       - name: Run unified lint gate
         run: ./scripts/lint.sh

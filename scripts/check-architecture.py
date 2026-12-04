@@ -65,7 +65,7 @@ PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
 
 def check_cargo_metadata(errors: list[str]) -> None:
     proc = subprocess.run(
-        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        ["cargo", "metadata", "--locked", "--format-version", "1"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -74,12 +74,27 @@ def check_cargo_metadata(errors: list[str]) -> None:
         errors.append(f"Cargo.lock: `cargo metadata --locked` failed (manifest/lockfile drift): {proc.stderr.strip()}")
         return
     meta = json.loads(proc.stdout)
+    workspace_ids = set(meta.get("workspace_members", []))
+    copyleft_re = re.compile(r"\b(?:A|L)?GPL\b", re.IGNORECASE)
+
     for pkg in meta.get("packages", []):
         name = pkg["name"]
+        lic = (pkg.get("license") or "").strip()
+
+        if pkg["id"] not in workspace_ids:
+            # Verify transitive Cargo dependencies are not sole-licensed under GPL/LGPL/AGPL.
+            if lic:
+                or_branches = [branch.strip() for branch in re.split(r"\s+OR\s+|/", lic)]
+                if or_branches and all(copyleft_re.search(branch) for branch in or_branches):
+                    errors.append(
+                        f"Cargo.lock: transitive dependency `{name}` has copyleft-only license `{lic}` (TR9)."
+                    )
+            continue
+
         manifest_path = Path(pkg["manifest_path"])
         rel_manifest = manifest_path.relative_to(ROOT)
 
-        if pkg.get("license") != "Apache-2.0":
+        if lic != "Apache-2.0":
             errors.append(f"{rel_manifest}: workspace crate `{name}` must declare Apache-2.0 license.")
 
         manifest_text = manifest_path.read_text(encoding="utf-8")
@@ -100,9 +115,109 @@ def check_cargo_metadata(errors: list[str]) -> None:
             )
 
 
+def extract_balanced_braces(text: str, open_brace_idx: int) -> str | None:
+    """Return contents inside `{ ... }` starting at `open_brace_idx`, ignoring strings/comments."""
+    if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
+        return None
+    depth = 0
+    i = open_brace_idx
+    n = len(text)
+    in_str = False
+    in_line_comment = False
+    in_block_comment = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment > 0:
+            if ch == "/" and nxt == "*":
+                in_block_comment += 1
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                in_block_comment -= 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = 1
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_idx + 1 : i]
+        i += 1
+    return None
+
+
+def split_prod_and_test_code(text: str) -> tuple[str, str]:
+    """Strip only balanced `#[cfg(test)]` items instead of discarding the entire file tail."""
+    cfg_re = re.compile(r"(?m)^\s*#\[cfg\(test\)\]")
+    prod_parts: list[str] = []
+    test_parts: list[str] = []
+    pos = 0
+    n = len(text)
+
+    while pos < n:
+        match = cfg_re.search(text, pos)
+        if not match:
+            prod_parts.append(text[pos:])
+            break
+
+        prod_parts.append(text[pos : match.start()])
+        cursor = match.end()
+        # Skip subsequent attributes/whitespace before the item body.
+        while cursor < n:
+            ws = re.match(r"\s*(?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*", text[cursor:])
+            if ws and ws.end() > 0:
+                cursor += ws.end()
+            break
+
+        # Advance to either `{` (balanced block item) or `;` (use/extern/type/const item).
+        item_end = cursor
+        while item_end < n and text[item_end] not in "{;":
+            item_end += 1
+
+        if item_end < n and text[item_end] == ";":
+            end_pos = item_end + 1
+        elif item_end < n and text[item_end] == "{":
+            body = extract_balanced_braces(text, item_end)
+            end_pos = item_end + 2 + len(body) if body is not None else n
+        else:
+            end_pos = n
+
+        test_parts.append(text[match.start() : end_pos])
+        pos = end_pos
+
+    return "".join(prod_parts), "".join(test_parts)
+
+
 def strip_cfg_test_tail(text: str) -> str:
-    marker = re.search(r"(?m)^\s*#\[cfg\(test\)\]", text)
-    return text[: marker.start()] if marker else text
+    return split_prod_and_test_code(text)[0]
 
 
 def check_traits_and_nongoals(errors: list[str]) -> None:
@@ -144,14 +259,18 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
     # 2. SimulateScreenLock (SIGHUP) must invoke force_release_ptt synchronously BEFORE teardown.
     ptt_path = ROOT / "crates/sonlo-cli/src/ptt.rs"
     ptt_text = ptt_path.read_text(encoding="utf-8")
-    lock_match = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{(.*?)^\s*\}", ptt_text, re.S | re.M)
-    if lock_match:
-        body = lock_match.group(1)
-        pos_force = body.find("force_release_ptt")
+    lock_header = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{", ptt_text)
+    lock_body = extract_balanced_braces(ptt_text, lock_header.end() - 1) if lock_header else None
+    if lock_body is None:
+        errors.append(
+            "crates/sonlo-cli/src/ptt.rs: missing `UserControl::SimulateScreenLock => { ... }` handler (TR19)."
+        )
+    else:
+        pos_force = lock_body.find("force_release_ptt")
         teardown_positions = [
-            p for tok in ("flush_barge_in", "clear_all", "close_connection") if (p := body.find(tok)) != -1
+            p for tok in ("flush_barge_in", "clear_all", "close_connection") if (p := lock_body.find(tok)) != -1
         ]
-        if pos_force == -1 or (teardown_positions and pos_force > min(teardown_positions)):
+        if pos_force == -1 or not teardown_positions or pos_force > min(teardown_positions):
             errors.append(
                 "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` synchronously before buffer/connection teardown (TR19)."
             )
@@ -174,7 +293,7 @@ def check_test_hygiene(errors: list[str]) -> None:
             elif entry.is_dir() and entry.name != "common" and not (entry / "main.rs").is_file():
                 errors.append(f"{rel}: integration test suite directory must contain `main.rs`.")
 
-    test_attr_re = re.compile(r"^\s*#\[(?:tokio::)?test\]")
+    test_attr_re = re.compile(r"^\s*#\[(?:tokio::)?test(?:\s*\([^)]*\))?\]")
     fn_re = re.compile(r"\bfn\s+([a-zA-Z0-9_]+)\s*\(")
 
     for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
@@ -219,7 +338,7 @@ def check_test_hygiene(errors: list[str]) -> None:
             )
 
         # Forbid process-global tracing subscriber installation in test code (causes flaky parallel test races).
-        test_portion = text if "/tests/" in f"/{rel_str}" else text[len(strip_cfg_test_tail(text)) :]
+        test_portion = text if "/tests/" in f"/{rel_str}" else split_prod_and_test_code(text)[1]
         if re.search(r"tracing::subscriber::set_global_default|tracing_subscriber::fmt\(\)\s*\.try_init", test_portion):
             errors.append(
                 f"{rel}: tests must use scoped `tracing::subscriber::with_default` instead of process-global subscriber init."

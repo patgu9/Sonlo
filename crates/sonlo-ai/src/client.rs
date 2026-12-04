@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use url::Url;
+use url::{Host, Url};
 use zeroize::Zeroizing;
 
 use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
@@ -156,6 +156,10 @@ pub enum AiError {
     UnsupportedProvider(String),
     #[error("invalid endpoint URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
+    #[error("invalid endpoint URL policy: {0}")]
+    InvalidEndpoint(String),
+    #[error("invalid client configuration: {0}")]
+    InvalidConfig(String),
     #[error("invalid API key header value")]
     InvalidApiKeyHeader,
     #[error("websocket connection failed: {0}")]
@@ -164,6 +168,8 @@ pub enum AiError {
     SetupRejected(String),
     #[error("setup handshake timed out")]
     SetupTimeout,
+    #[error("outbound websocket send timed out")]
+    OutboundTimeout,
     #[error("client connection is closed")]
     Closed,
 }
@@ -194,7 +200,7 @@ impl SourceLangDeliveryMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AiClientConfig {
     pub provider: AiProviderKind,
     pub model: String,
@@ -204,9 +210,53 @@ pub struct AiClientConfig {
     pub source_language: Option<String>,
     pub endpointing_mode: EndpointingMode,
     pub enable_session_resumption: bool,
-    pub resumption_handle: Option<String>,
+    pub resumption_handle: Option<Zeroizing<String>>,
     pub ping_interval: Duration,
     pub pong_timeout: Duration,
+}
+
+fn redact_endpoint_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+            }
+            let had_query = parsed.query().is_some();
+            if had_query {
+                parsed.set_query(None);
+            }
+            if parsed.fragment().is_some() {
+                parsed.set_fragment(None);
+            }
+            if had_query {
+                format!("{parsed}?<redacted>")
+            } else {
+                parsed.to_string()
+            }
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+impl std::fmt::Debug for AiClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiClientConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("endpoint_url", &redact_endpoint_url(&self.endpoint_url))
+            .field("target_language", &self.target_language)
+            .field("source_language", &self.source_language)
+            .field("endpointing_mode", &self.endpointing_mode)
+            .field("enable_session_resumption", &self.enable_session_resumption)
+            .field(
+                "resumption_handle",
+                &self.resumption_handle.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ping_interval", &self.ping_interval)
+            .field("pong_timeout", &self.pong_timeout)
+            .finish()
+    }
 }
 
 impl AiClientConfig {
@@ -248,10 +298,82 @@ impl AiClientConfig {
     }
 }
 
-enum OutboundMsg {
-    Text(String),
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_millis(200);
+const DISCONNECT_EVENT_TIMEOUT: Duration = Duration::from_millis(500);
+
+enum CtrlMsg {
     Ping(Vec<u8>),
     Close,
+}
+
+enum OutboundMsg {
+    Text(String),
+}
+
+fn validate_endpoint_url(raw: &str) -> Result<Url, AiError> {
+    let parsed = Url::parse(raw)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AiError::InvalidEndpoint(
+            "endpoint URL must not contain userinfo credentials".into(),
+        ));
+    }
+    match parsed.scheme() {
+        "wss" => {
+            if parsed.host().is_none() {
+                return Err(AiError::InvalidEndpoint(
+                    "endpoint URL must include a host".into(),
+                ));
+            }
+        }
+        "ws" => {
+            let is_loopback = match parsed.host() {
+                Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                Some(Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+                Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+                None => false,
+            };
+            if !is_loopback {
+                return Err(AiError::InvalidEndpoint(
+                    "cleartext ws:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost)"
+                        .into(),
+                ));
+            }
+        }
+        other => {
+            return Err(AiError::InvalidEndpoint(format!(
+                "unsupported endpoint scheme '{other}' (expected wss:// or loopback ws://)"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn emit_disconnected(
+    tx_events: &mpsc::Sender<TranslatorEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    conn_gen: u64,
+    reason: String,
+) {
+    tokio::select! {
+        biased;
+        () = wait_cancelled(cancel_rx) => {}
+        _ = tokio::time::timeout(
+            DISCONNECT_EVENT_TIMEOUT,
+            tx_events.send(TranslatorEvent::Disconnected { conn_gen, reason }),
+        ) => {}
+    }
 }
 
 /// Live WebSocket session bound to immutable `(conn_gen, lang_ver)`.
@@ -259,11 +381,21 @@ pub struct AiLiveClient {
     conn_gen: u64,
     endpointing_mode: EndpointingMode,
     tx_out: mpsc::Sender<OutboundMsg>,
+    tx_ctrl: mpsc::Sender<CtrlMsg>,
+    cancel_tx: watch::Sender<bool>,
     rx_events: Option<mpsc::Receiver<TranslatorEvent>>,
     active_turn_gen: Arc<AtomicU64>,
     min_valid_turn_gen: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     usage: Arc<Mutex<SessionUsageMetrics>>,
+}
+
+impl Drop for AiLiveClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.tx_ctrl.try_send(CtrlMsg::Close);
+        let _ = self.cancel_tx.send(true);
+    }
 }
 
 impl AiLiveClient {
@@ -298,6 +430,7 @@ impl AiLiveClient {
             vec![(SourceLangDeliveryMode::AutoDetect, false, false)]
         };
 
+        let deadline = tokio::time::Instant::now() + setup_timeout;
         let mut last_err: Option<AiError> = None;
         for (idx, (mode, use_lang_codes, use_sys_instr)) in attempts.iter().enumerate() {
             let source_opts = SourceLanguageSetupOptions {
@@ -316,10 +449,11 @@ impl AiLiveClient {
                 Zeroizing::new(api_key.as_str().to_string()),
                 cfg.clone(),
                 source_opts,
+                Some(deadline),
             )
             .await?;
 
-            match tokio::time::timeout(setup_timeout, client.recv_event()).await {
+            match tokio::time::timeout_at(deadline, client.recv_event()).await {
                 Ok(Some(TranslatorEvent::SetupComplete { .. })) => {
                     return Ok((client, *mode));
                 }
@@ -368,7 +502,7 @@ impl AiLiveClient {
     ) -> Result<Self, AiError> {
         let src = cfg.source_language.clone();
         let source_opts = SourceLanguageSetupOptions::full(src.as_deref());
-        Self::connect_with_source_opts(conn_gen, lang_ver, api_key, cfg, source_opts).await
+        Self::connect_with_source_opts(conn_gen, lang_ver, api_key, cfg, source_opts, None).await
     }
 
     async fn connect_with_source_opts(
@@ -377,21 +511,33 @@ impl AiLiveClient {
         api_key: Zeroizing<String>,
         cfg: AiClientConfig,
         source_opts: SourceLanguageSetupOptions<'_>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Self, AiError> {
         static INIT_TLS_CRYPTO: std::sync::Once = std::sync::Once::new();
+        if cfg.ping_interval.is_zero() || cfg.pong_timeout.is_zero() {
+            return Err(AiError::InvalidConfig(
+                "ping_interval and pong_timeout must be greater than zero".into(),
+            ));
+        }
+
         INIT_TLS_CRYPTO.call_once(|| {
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
 
-        let parsed = Url::parse(&cfg.endpoint_url)?;
+        let parsed = validate_endpoint_url(&cfg.endpoint_url)?;
         let mut req = parsed.as_str().into_client_request()?;
         cfg.provider
             .apply_auth_header(req.headers_mut(), api_key.as_str())?;
         // Zeroize API key immediately after constructing HTTP upgrade request
         drop(api_key);
 
-        let (ws_stream, _resp) = tokio_tungstenite::connect_async(req).await?;
+        let (ws_stream, _resp) = match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, tokio_tungstenite::connect_async(req))
+                .await
+                .map_err(|_| AiError::SetupTimeout)??,
+            None => tokio_tungstenite::connect_async(req).await?,
+        };
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let model_id = if cfg.model.trim().is_empty() {
@@ -404,14 +550,21 @@ impl AiLiveClient {
             &cfg.target_language,
             cfg.endpointing_mode,
             cfg.enable_session_resumption,
-            cfg.resumption_handle.as_deref(),
+            cfg.resumption_handle.as_deref().map(String::as_str),
             source_opts,
         );
-        ws_sink
-            .send(Message::Text(setup_json.to_string().into()))
-            .await?;
+        let setup_frame = Message::Text(setup_json.to_string().into());
+        match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, ws_sink.send(setup_frame))
+                .await
+                .map_err(|_| AiError::SetupTimeout)??,
+            None => ws_sink.send(setup_frame).await?,
+        }
 
         let (tx_out, mut rx_out) = mpsc::channel::<OutboundMsg>(256);
+        let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<CtrlMsg>(16);
+        let (cancel_tx, mut cancel_rx_w) = watch::channel(false);
+        let mut cancel_rx_r = cancel_tx.subscribe();
         let (tx_events, rx_events) = mpsc::channel::<TranslatorEvent>(256);
 
         let active_turn_gen = Arc::new(AtomicU64::new(1));
@@ -419,27 +572,72 @@ impl AiLiveClient {
         let closed = Arc::new(AtomicBool::new(false));
         let usage = Arc::new(Mutex::new(SessionUsageMetrics::new(conn_gen)));
 
-        // Outbound writer task
+        // Outbound writer task: polls cancellation and priority control frames ahead of data.
         let closed_w = Arc::clone(&closed);
         tokio::spawn(async move {
-            while let Some(msg) = rx_out.recv().await {
-                let res = match msg {
-                    OutboundMsg::Text(t) => ws_sink.send(Message::Text(t.into())).await,
-                    OutboundMsg::Ping(p) => ws_sink.send(Message::Ping(p.into())).await,
-                    OutboundMsg::Close => {
-                        let _ = ws_sink.send(Message::Close(None)).await;
+            let mut send_close_frame = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel_rx_w) => {
+                        send_close_frame = true;
                         break;
                     }
-                };
-                if res.is_err() {
-                    break;
+                    maybe_ctrl = rx_ctrl.recv() => {
+                        match maybe_ctrl {
+                            Some(CtrlMsg::Ping(p)) => {
+                                let send_res = tokio::select! {
+                                    biased;
+                                    () = wait_cancelled(&mut cancel_rx_w) => {
+                                        send_close_frame = true;
+                                        break;
+                                    }
+                                    res = ws_sink.send(Message::Ping(p.into())) => res,
+                                };
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(CtrlMsg::Close) | None => {
+                                send_close_frame = true;
+                                break;
+                            }
+                        }
+                    }
+                    maybe_out = rx_out.recv() => {
+                        match maybe_out {
+                            Some(OutboundMsg::Text(t)) => {
+                                let send_res = tokio::select! {
+                                    biased;
+                                    () = wait_cancelled(&mut cancel_rx_w) => {
+                                        send_close_frame = true;
+                                        break;
+                                    }
+                                    res = ws_sink.send(Message::Text(t.into())) => res,
+                                };
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                            None => {
+                                send_close_frame = true;
+                                break;
+                            }
+                        }
+                    }
                 }
+            }
+            if send_close_frame {
+                let _ =
+                    tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None)))
+                        .await;
             }
             closed_w.store(true, Ordering::SeqCst);
         });
 
         // Inbound reader + Ping/Pong half-open connection watchdog task
-        let tx_out_hb = tx_out.clone();
+        let tx_ctrl_hb = tx_ctrl.clone();
+        let reader_shutdown_tx = cancel_tx.clone();
         let active_tg_r = Arc::clone(&active_turn_gen);
         let min_tg_r = Arc::clone(&min_valid_turn_gen);
         let closed_r = Arc::clone(&closed);
@@ -449,6 +647,7 @@ impl AiLiveClient {
 
         tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(ping_interval);
+            ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate tick at t=0
             ping_tick.tick().await;
             let mut awaiting_pong_deadline: Option<tokio::time::Instant> = None;
@@ -463,23 +662,49 @@ impl AiLiveClient {
                 };
 
                 tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel_rx_r) => {
+                        break;
+                    }
+                    () = tx_events.closed() => {
+                        break;
+                    }
                     () = pong_sleep => {
                         closed_r.store(true, Ordering::SeqCst);
-                        let _ = tx_events.send(TranslatorEvent::Disconnected {
+                        emit_disconnected(
+                            &tx_events,
+                            &mut cancel_rx_r,
                             conn_gen,
-                            reason: format!(
+                            format!(
                                 "heartbeat pong timeout after {} ms (half-open connection)",
                                 pong_timeout.as_millis()
                             ),
-                        }).await;
-                        let _ = tx_out_hb.try_send(OutboundMsg::Close);
+                        )
+                        .await;
+                        let _ = tx_ctrl_hb.try_send(CtrlMsg::Close);
                         break;
                     }
                     _ = ping_tick.tick() => {
-                        if awaiting_pong_deadline.is_none()
-                            && tx_out_hb.try_send(OutboundMsg::Ping(b"sonlo".to_vec())).is_ok()
-                        {
-                            awaiting_pong_deadline = Some(tokio::time::Instant::now() + pong_timeout);
+                        if awaiting_pong_deadline.is_none() {
+                            match tx_ctrl_hb.try_send(CtrlMsg::Ping(b"sonlo".to_vec())) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                                    // Even if control queue is full due to a stalled writer,
+                                    // arm the pong deadline so half-open detection still fires.
+                                    awaiting_pong_deadline =
+                                        Some(tokio::time::Instant::now() + pong_timeout);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    closed_r.store(true, Ordering::SeqCst);
+                                    emit_disconnected(
+                                        &tx_events,
+                                        &mut cancel_rx_r,
+                                        conn_gen,
+                                        "outbound writer task closed during heartbeat".into(),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
                         }
                     }
                     maybe_frame = ws_source.next() => {
@@ -494,10 +719,11 @@ impl AiLiveClient {
                                     &min_tg_r,
                                     &usage_r,
                                     &tx_events,
+                                    &mut cancel_rx_r,
                                 )
                                 .await
                                 {
-                                    return;
+                                    break;
                                 }
                             }
                             Some(Ok(Message::Binary(bin))) => {
@@ -513,10 +739,11 @@ impl AiLiveClient {
                                             &min_tg_r,
                                             &usage_r,
                                             &tx_events,
+                                            &mut cancel_rx_r,
                                         )
                                         .await
                                         {
-                                            return;
+                                            break;
                                         }
                                     }
                                     Err(err) => {
@@ -537,42 +764,48 @@ impl AiLiveClient {
                                     || "remote closed".into(),
                                     |f| format!("close code {}: {}", f.code, f.reason),
                                 );
-                                let _ = tx_events
-                                    .send(TranslatorEvent::Disconnected { conn_gen, reason })
+                                emit_disconnected(&tx_events, &mut cancel_rx_r, conn_gen, reason)
                                     .await;
                                 break;
                             }
                             Some(Ok(Message::Frame(_))) => {}
                             Some(Err(err)) => {
                                 closed_r.store(true, Ordering::SeqCst);
-                                let _ = tx_events
-                                    .send(TranslatorEvent::Disconnected {
-                                        conn_gen,
-                                        reason: err.to_string(),
-                                    })
-                                    .await;
+                                emit_disconnected(
+                                    &tx_events,
+                                    &mut cancel_rx_r,
+                                    conn_gen,
+                                    err.to_string(),
+                                )
+                                .await;
                                 break;
                             }
                             None => {
                                 closed_r.store(true, Ordering::SeqCst);
-                                let _ = tx_events
-                                    .send(TranslatorEvent::Disconnected {
-                                        conn_gen,
-                                        reason: "websocket stream ended".into(),
-                                    })
-                                    .await;
+                                emit_disconnected(
+                                    &tx_events,
+                                    &mut cancel_rx_r,
+                                    conn_gen,
+                                    "websocket stream ended".into(),
+                                )
+                                .await;
                                 break;
                             }
                         }
                     }
                 }
             }
+
+            closed_r.store(true, Ordering::SeqCst);
+            let _ = reader_shutdown_tx.send(true);
         });
 
         Ok(Self {
             conn_gen,
             endpointing_mode: cfg.endpointing_mode,
             tx_out,
+            tx_ctrl,
+            cancel_tx,
             rx_events: Some(rx_events),
             active_turn_gen,
             min_valid_turn_gen,
@@ -591,7 +824,10 @@ impl AiLiveClient {
 
     /// Starts a new speaking turn (sends `activityStart` in `ManualActivity` mode).
     pub async fn start_turn(&self, turn_gen: u64) -> Result<(), AiError> {
-        self.active_turn_gen.store(turn_gen, Ordering::SeqCst);
+        if turn_gen < self.min_valid_turn_gen.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.active_turn_gen.fetch_max(turn_gen, Ordering::SeqCst);
         if self.endpointing_mode == EndpointingMode::ManualActivity {
             self.send_json(&build_activity_start()).await?;
         }
@@ -610,7 +846,7 @@ impl AiLiveClient {
         if turn_gen < self.min_valid_turn_gen.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.active_turn_gen.store(turn_gen, Ordering::SeqCst);
+        self.active_turn_gen.fetch_max(turn_gen, Ordering::SeqCst);
         let payload = build_pcm16_audio_chunk(pcm_16k_mono);
         self.send_json(&payload).await?;
         if let Ok(mut m) = self.usage.lock() {
@@ -648,10 +884,16 @@ impl AiLiveClient {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AiError::Closed);
         }
-        self.tx_out
-            .send(OutboundMsg::Text(val.to_string()))
-            .await
-            .map_err(|_| AiError::Closed)
+        match tokio::time::timeout(
+            OUTBOUND_SEND_TIMEOUT,
+            self.tx_out.send(OutboundMsg::Text(val.to_string())),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(AiError::Closed),
+            Err(_) => Err(AiError::OutboundTimeout),
+        }
     }
 }
 
@@ -665,28 +907,29 @@ impl RealtimeTranslator for AiLiveClient {
             return;
         }
         let target = old_turn_gen.saturating_add(1);
-        let mut cur = self.min_valid_turn_gen.load(Ordering::SeqCst);
-        while cur < target {
-            match self.min_valid_turn_gen.compare_exchange(
-                cur,
-                target,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.min_valid_turn_gen.fetch_max(target, Ordering::SeqCst);
     }
 
     fn close_connection(&self, conn_gen: u64) {
         if conn_gen == self.conn_gen {
             self.closed.store(true, Ordering::SeqCst);
-            let _ = self.tx_out.try_send(OutboundMsg::Close);
+            let _ = self.tx_ctrl.try_send(CtrlMsg::Close);
+            let _ = self.cancel_tx.send(true);
         }
     }
 }
 
+fn is_stale_turn_event(ev: &TranslatorEvent, min_valid: u64) -> bool {
+    match ev {
+        TranslatorEvent::ModelAudioPcm24k { turn_gen: tg, .. }
+        | TranslatorEvent::InputTranscription { turn_gen: tg, .. }
+        | TranslatorEvent::OutputTranscription { turn_gen: tg, .. }
+        | TranslatorEvent::TurnComplete { turn_gen: tg, .. } => *tg < min_valid,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_json(
     text: &str,
     conn_gen: u64,
@@ -695,21 +938,14 @@ async fn handle_server_json(
     min_tg_r: &Arc<AtomicU64>,
     usage_r: &Arc<Mutex<SessionUsageMetrics>>,
     tx_events: &mpsc::Sender<TranslatorEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let turn_gen = active_tg_r.load(Ordering::SeqCst);
-    let min_valid = min_tg_r.load(Ordering::SeqCst);
     match parse_server_message(text, conn_gen, lang_ver, turn_gen) {
         Ok(events) => {
             for ev in events {
-                // TR20 Step 1: drop stale turn audio/transcripts/turnComplete at entry!
-                let is_stale = match &ev {
-                    TranslatorEvent::ModelAudioPcm24k { turn_gen: tg, .. }
-                    | TranslatorEvent::InputTranscription { turn_gen: tg, .. }
-                    | TranslatorEvent::OutputTranscription { turn_gen: tg, .. }
-                    | TranslatorEvent::TurnComplete { turn_gen: tg, .. } => *tg < min_valid,
-                    _ => false,
-                };
-                if is_stale {
+                // TR20 Step 1: reload min_valid per-event so concurrent barge-in drops stale events immediately.
+                if is_stale_turn_event(&ev, min_tg_r.load(Ordering::SeqCst)) {
                     continue;
                 }
 
@@ -734,8 +970,19 @@ async fn handle_server_json(
                     _ => {}
                 }
 
-                if tx_events.send(ev).await.is_err() {
-                    return false;
+                // Reload min_valid immediately before sending to close the accounting->send race window.
+                if is_stale_turn_event(&ev, min_tg_r.load(Ordering::SeqCst)) {
+                    continue;
+                }
+
+                tokio::select! {
+                    biased;
+                    () = wait_cancelled(cancel_rx) => return false,
+                    res = tx_events.send(ev) => {
+                        if res.is_err() {
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -787,5 +1034,101 @@ mod tests {
                 "HeaderMap Debug leaked key: {dbg}"
             );
         }
+    }
+
+    /// [TC-AI-015] [Security] [TR26]
+    #[test]
+    fn client_config_debug_redacts_resumption_handle_and_url_secrets() {
+        let cfg = AiClientConfig {
+            endpoint_url: "wss://alice:super-secret-pw@api.example.com/ws?key=AIzaSecretQuery#frag"
+                .into(),
+            enable_session_resumption: true,
+            resumption_handle: Some(Zeroizing::new("secret-resumption-handle-42".into())),
+            ..AiClientConfig::production("en", EndpointingMode::AutomaticWithStreamEnd)
+        };
+        let dbg = format!("{cfg:?}");
+        for secret in [
+            "alice",
+            "super-secret-pw",
+            "AIzaSecretQuery",
+            "frag",
+            "secret-resumption-handle-42",
+        ] {
+            assert!(
+                !dbg.contains(secret),
+                "AiClientConfig Debug leaked secret '{secret}': {dbg}"
+            );
+        }
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("wss://api.example.com/ws?<redacted>"));
+
+        let invalid_cfg = AiClientConfig {
+            endpoint_url: "not a url?key=LEAK_ME".into(),
+            ..AiClientConfig::production("en", EndpointingMode::AutomaticWithStreamEnd)
+        };
+        let invalid_dbg = format!("{invalid_cfg:?}");
+        assert!(!invalid_dbg.contains("LEAK_ME"));
+        assert!(invalid_dbg.contains("<invalid-url>"));
+    }
+
+    /// [TC-AI-016] [Security]
+    #[test]
+    fn endpoint_url_policy_rejects_userinfo_and_non_loopback_cleartext() {
+        assert!(validate_endpoint_url(DEFAULT_LIVE_WS_URL).is_ok());
+        assert!(validate_endpoint_url("ws://127.0.0.1:9000/ws").is_ok());
+        assert!(validate_endpoint_url("ws://[::1]:9000/ws").is_ok());
+        assert!(validate_endpoint_url("ws://localhost:9000/ws").is_ok());
+        assert!(validate_endpoint_url("ws://LOCALHOST:9000/ws").is_ok());
+
+        for bad_url in [
+            "ws://example.com/ws",
+            "ws://192.168.1.10:8080/ws",
+            "ws://127.0.0.2:8080/ws",
+            "http://localhost:8080/ws",
+            "https://example.com/ws",
+            "wss://user:pass@example.com/ws",
+            "wss://user@example.com/ws",
+            "wss://:pass@example.com/ws",
+            "ws://user@127.0.0.1:8080/ws",
+        ] {
+            let err = validate_endpoint_url(bad_url)
+                .expect_err(&format!("URL '{bad_url}' must be rejected by policy"));
+            assert!(
+                matches!(err, AiError::InvalidEndpoint(_)),
+                "expected InvalidEndpoint for '{bad_url}', got {err:?}"
+            );
+        }
+    }
+
+    /// [TC-AI-017] [Reliability]
+    #[tokio::test]
+    async fn zero_heartbeat_durations_rejected_before_connect() {
+        let zero_interval_cfg = AiClientConfig {
+            ping_interval: Duration::ZERO,
+            ..AiClientConfig::local_mock(
+                "ws://127.0.0.1:1/ws",
+                "en",
+                EndpointingMode::AutomaticWithStreamEnd,
+            )
+        };
+        let err1 = AiLiveClient::connect(1, 1, Zeroizing::new("k".into()), zero_interval_cfg)
+            .await
+            .err()
+            .expect("zero ping_interval must fail");
+        assert!(matches!(err1, AiError::InvalidConfig(_)));
+
+        let zero_timeout_cfg = AiClientConfig {
+            pong_timeout: Duration::ZERO,
+            ..AiClientConfig::local_mock(
+                "ws://127.0.0.1:1/ws",
+                "en",
+                EndpointingMode::AutomaticWithStreamEnd,
+            )
+        };
+        let err2 = AiLiveClient::connect(1, 1, Zeroizing::new("k".into()), zero_timeout_cfg)
+            .await
+            .err()
+            .expect("zero pong_timeout must fail");
+        assert!(matches!(err2, AiError::InvalidConfig(_)));
     }
 }

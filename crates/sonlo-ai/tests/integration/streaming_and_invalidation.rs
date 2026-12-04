@@ -83,3 +83,74 @@ async fn auto_stream_end_and_stale_turn_invalidation_blocks_late_packets() {
         "expected stale turn 1 audio/turnComplete to be dropped, got {ev:?}"
     );
 }
+
+/// [TC-AI-021] [TR20]
+#[tokio::test]
+async fn stale_start_turn_and_out_of_order_chunks_do_not_regress_turn_gen() {
+    let url = spawn_mock_ws_server(|mut ws, _| async move {
+        let _setup = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({"setupComplete": {}}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Expect ONLY one activityStart (for turn 2) and one audio chunk (for turn 2),
+        // followed by activityEnd (for turn 2). Stale turn 1 calls must not be sent.
+        let m1: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(m1["realtimeInput"].get("activityStart").is_some());
+
+        let m2: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(m2["realtimeInput"].get("audio").is_some());
+
+        let m3: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(m3["realtimeInput"].get("activityEnd").is_some());
+
+        ws.send(Message::Text(
+            json!({
+                "serverContent": {
+                    "outputTranscription": { "text": "Turn 2 reply", "finished": true },
+                    "turnComplete": true
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    })
+    .await;
+
+    let cfg = AiClientConfig::local_mock(url, "en", EndpointingMode::ManualActivity);
+    let mut client = AiLiveClient::connect(21, 1, Zeroizing::new("k".into()), cfg)
+        .await
+        .unwrap();
+    let _ = client.recv_event().await.unwrap();
+
+    // Invalidate turn 1, start turn 2, then attempt late turn 1 start/audio/end.
+    client.invalidate_turn(21, 1);
+    client.start_turn(2).await.unwrap();
+    client.start_turn(1).await.unwrap();
+    client.send_pcm16_chunk(1, &[50_i16; 320]).await.unwrap();
+    client.send_pcm16_chunk(2, &[75_i16; 320]).await.unwrap();
+    client.end_turn(1).await.unwrap();
+    client.end_turn(2).await.unwrap();
+
+    let ev = client.recv_event().await.unwrap();
+    match ev {
+        TranslatorEvent::OutputTranscription {
+            conn_gen,
+            turn_gen,
+            text,
+            ..
+        } => {
+            assert_eq!((conn_gen, turn_gen), (21, 2));
+            assert_eq!(text, "Turn 2 reply");
+        }
+        other => panic!("expected turn 2 OutputTranscription, got {other:?}"),
+    }
+}

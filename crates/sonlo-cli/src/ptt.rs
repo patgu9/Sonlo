@@ -28,9 +28,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use sonlo_ai::client::{
-    AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode, DEFAULT_LIVE_WS_URL,
-};
+use sonlo_ai::client::{AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode};
 use sonlo_ai::protocol::DEFAULT_LIVE_TRANSLATE_MODEL;
 use sonlo_audio::cutoff::OrderedTurnAudioQueue;
 use sonlo_audio::devices::enumerate_cpal_input_devices;
@@ -42,13 +40,15 @@ use sonlo_audio::virtual_mic::{
     inspect_virtual_mic_driver, pcm16_to_f32, StreamingVirtualMicPipeline,
 };
 use sonlo_audio::wav::{read_pcm16_wav, write_pcm16_wav};
-use sonlo_core::state_machine::{CoreEvent, CoreStateMachine, ModelConfigInput, PreflightInput};
+use sonlo_core::state_machine::{
+    CoreAction, CoreEvent, CoreStateMachine, ModelConfigInput, PreflightInput,
+};
 use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 use sonlo_core::transcript::merge_transcription_fragment;
 use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
 use crate::mock_server::{spawn_local_mock, MockBehavior};
-use crate::probes::load_provider_api_key;
+use crate::probes::{load_provider_api_key, resolve_provider_endpoint_url};
 use sonlo_ai::credentials::resolve_setting;
 
 /// Main PTT event-loop driver tick interval (ms), aligned with `StreamingMonoResampler` (20 ms)
@@ -132,10 +132,15 @@ struct PreconnectReady {
     connected_at: Instant,
 }
 
+const MAX_PENDING_UPLINK_CHUNKS: usize = 100;
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+const READY_CLIENT_MAX_AGE: Duration = Duration::from_secs(105);
+
 /// Independent per-turn state for both active capture and background draining turns (Solution A).
 struct TurnSession {
     turn_gen: u64,
     conn_gen: Option<u64>,
+    connected_at: Option<Instant>,
     client: Option<AiLiveClient>,
     pending_uplink: VecDeque<Vec<i16>>,
     sent_any_audio: bool,
@@ -162,6 +167,7 @@ impl TurnSession {
         Self {
             turn_gen,
             conn_gen: None,
+            connected_at: None,
             client: None,
             pending_uplink: VecDeque::new(),
             sent_any_audio: false,
@@ -187,9 +193,10 @@ impl TurnSession {
     async fn attach_client(
         &mut self,
         conn_gen: u64,
+        connected_at: Instant,
         mut client: AiLiveClient,
         tx_events: &mpsc::Sender<TaggedServerEvent>,
-    ) {
+    ) -> bool {
         if let Some(mut rx) = client.take_event_receiver() {
             let tx = tx_events.clone();
             tokio::spawn(async move {
@@ -207,29 +214,59 @@ impl TurnSession {
                 }
             });
         }
-        let _ = client.start_turn(self.turn_gen).await;
-        while let Some(chunk) = self.pending_uplink.pop_front() {
-            if client.send_pcm16_chunk(self.turn_gen, &chunk).await.is_ok() {
-                self.sent_any_audio = true;
+        let mut healthy =
+            tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, client.start_turn(self.turn_gen))
+                .await
+                .is_ok_and(|res| res.is_ok());
+        while healthy {
+            let Some(chunk) = self.pending_uplink.pop_front() else {
+                break;
+            };
+            match tokio::time::timeout(
+                OUTBOUND_SEND_TIMEOUT,
+                client.send_pcm16_chunk(self.turn_gen, &chunk),
+            )
+            .await
+            {
+                Ok(Ok(())) => self.sent_any_audio = true,
+                _ => healthy = false,
             }
         }
         self.conn_gen = Some(conn_gen);
+        self.connected_at = Some(connected_at);
         self.client = Some(client);
+        healthy
     }
 
-    async fn send_or_buffer_pcm16(&mut self, pcm16: Vec<i16>, record_dump: bool) {
+    /// Sends a PCM16 chunk with a tight bounded timeout so a blackholed outbound queue can never
+    /// freeze the main control loop (`SIGHUP`/`SIGINT`/PTT release). Returns `false` if the client
+    /// stalled or errored and should be treated as disconnected.
+    async fn send_or_buffer_pcm16(&mut self, pcm16: Vec<i16>, record_dump: bool) -> bool {
         if pcm16.is_empty() {
-            return;
+            return true;
         }
         if record_dump {
             self.dump_in_16k.extend_from_slice(&pcm16);
         }
         if let Some(ref client) = self.client {
-            if client.send_pcm16_chunk(self.turn_gen, &pcm16).await.is_ok() {
-                self.sent_any_audio = true;
+            match tokio::time::timeout(
+                OUTBOUND_SEND_TIMEOUT,
+                client.send_pcm16_chunk(self.turn_gen, &pcm16),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    self.sent_any_audio = true;
+                    true
+                }
+                _ => false,
             }
         } else {
+            while self.pending_uplink.len() >= MAX_PENDING_UPLINK_CHUNKS {
+                self.pending_uplink.pop_front();
+            }
             self.pending_uplink.push_back(pcm16);
+            true
         }
     }
 }
@@ -443,7 +480,7 @@ fn spawn_preconnect_task(
     lang_ver: u64,
     api_key: Zeroizing<String>,
     cfg: AiClientConfig,
-) -> oneshot::Receiver<Result<PreconnectReady, String>> {
+) -> oneshot::Receiver<Result<PreconnectReady, (u64, String)>> {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let res =
@@ -456,8 +493,10 @@ fn spawn_preconnect_task(
                     client,
                     connected_at: Instant::now(),
                 })
-                .map_err(|e| e.to_string());
-        let _ = tx.send(res);
+                .map_err(|e| (conn_gen, e.to_string()));
+        if let Err(Ok(ready)) = tx.send(res) {
+            ready.client.close_connection(ready.conn_gen);
+        }
     });
     rx
 }
@@ -519,10 +558,11 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     let endpoint_url = if opts.mock_local {
         spawn_local_mock(MockBehavior::NormalEchoAndTranscribe).await?
     } else {
-        opts.endpoint_url
-            .clone()
-            .or_else(|| resolve_setting("SONLO_AI_ENDPOINT_URL", opts.env_file.as_deref()))
-            .unwrap_or_else(|| DEFAULT_LIVE_WS_URL.to_string())
+        resolve_provider_endpoint_url(
+            opts.provider,
+            opts.endpoint_url.as_deref(),
+            opts.env_file.as_deref(),
+        )?
     };
 
     let manifest = load_device_manifest()?;
@@ -709,7 +749,11 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 
     let mut ready_client: Option<(u64, AiLiveClient, Instant)> =
         Some((initial_conn_gen, initial_client, Instant::now()));
-    let mut preconnect_rx: Option<oneshot::Receiver<Result<PreconnectReady, String>>> = None;
+    let mut preconnect_rx: Option<oneshot::Receiver<Result<PreconnectReady, (u64, String)>>> = None;
+    let mut preconnect_failures: u32 = 0;
+    let mut next_preconnect_at: Option<Instant> = None;
+    let mut screen_lock_key_zero_deadline: Option<Instant> = None;
+    let mut sm_tick_counter: u32 = 0;
 
     // Unified event channel multiplexing all active + draining turn connections.
     let (tx_srv, mut rx_srv) = mpsc::channel::<TaggedServerEvent>(512);
@@ -825,16 +869,50 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
             }
         }
 
-        // Ensure a fresh 0-cost standby connection is pre-warming whenever we don't hold a ready one.
-        if ready_client.is_none() && preconnect_rx.is_none() {
+        // Ensure a fresh 0-cost standby connection is pre-warming whenever we don't hold a ready one
+        // (with capped exponential backoff on failures to prevent tight retry storms).
+        if ready_client.is_none()
+            && preconnect_rx.is_none()
+            && next_preconnect_at.is_none_or(|t| Instant::now() >= t)
+        {
             next_conn_gen += 1;
+            let pre_cg = sm.standby_conn_gen().unwrap_or(next_conn_gen);
+            next_conn_gen = next_conn_gen.max(pre_cg);
             preconnect_rx = Some(spawn_preconnect_task(
-                next_conn_gen,
+                pre_cg,
                 current_lang.clone(),
                 lang_ver,
                 api_key.clone(),
                 make_client_cfg(&current_lang),
             ));
+        }
+
+        // If core degraded to PassthroughIdle while a fresh pre-warmed standby is ready, recover to Ready.
+        if sm.state() == TransportState::PassthroughIdle && draining_turns.is_empty() {
+            let ready_is_fresh = ready_client
+                .as_ref()
+                .is_some_and(|(_, _, ts)| ts.elapsed() < READY_CLIENT_MAX_AGE);
+            if ready_is_fresh {
+                if let Ok(rec_actions) = sm.reconnect(session_start.elapsed()) {
+                    if let Some(rec_cg) = rec_actions.iter().find_map(|a| match a {
+                        CoreAction::PrewarmStandby { conn_gen, .. } => Some(*conn_gen),
+                        _ => None,
+                    }) {
+                        let _ = sm.handle_event(
+                            CoreEvent::StandbySetupComplete {
+                                conn_gen: rec_cg,
+                                lang_ver: sm.requested_lang_ver(),
+                            },
+                            session_start.elapsed(),
+                        );
+                        state_transitions.push(sm.state().canonical_label().to_string());
+                        hud_log(&format!(
+                            "[恢复] 🟢 预热连接就绪，已从直通待机恢复至 {}",
+                            sm.state().canonical_label()
+                        ));
+                    }
+                }
+            }
         }
 
         tokio::select! {
@@ -879,13 +957,29 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                         last_space_key_at = None;
                         if ptt_is_down {
                             trigger_ptt_up = true;
+                        } else if sm.requires_key_zero_before_rearm() {
+                            // Physical key-up after screen lock re-arms PTT cleanly.
+                            sm.set_physical_hotkey_pressed(false);
+                            screen_lock_key_zero_deadline = None;
                         }
                     }
                     UserControl::SimulateScreenLock => {
                         // TR19 safety override: synchronously close SafetyGate BEFORE async/buffer teardown!
                         let _ = sm.force_release_ptt(ForceReleaseReason::ScreenLock, session_start.elapsed());
+                        let was_keyboard_hold = ptt_is_down
+                            && input_mode == PttInputMode::Hold
+                            && last_space_key_at.is_some();
                         ptt_is_down = false;
                         last_space_key_at = None;
+                        if was_keyboard_hold {
+                            // Raw TTY receives no OS key-up event; re-arm after hold-inactivity window.
+                            screen_lock_key_zero_deadline =
+                                Some(Instant::now() + Duration::from_millis(opts.hold_timeout_ms));
+                        } else {
+                            // Signal/Toggle mode or idle lock: re-arm cleanly once key-zero is known.
+                            sm.set_physical_hotkey_pressed(false);
+                            screen_lock_key_zero_deadline = None;
+                        }
                         mic_capture_active.store(false, Ordering::Release);
                         preroll.reset_idle();
                         if let Some(ref mut rs) = uplink_resampler {
@@ -918,26 +1012,46 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                                 .iter()
                                 .position(|&l| l == current_lang)
                                 .map_or(0, |i| (i + 1) % lang_cycle.len());
-                            current_lang = lang_cycle[next_idx].to_string();
-                            let _ = sm.set_target_language(&current_lang, session_start.elapsed());
-                            if let Some((cg, old_c, _)) = ready_client.take() {
-                                accumulate_conn_usage(&old_c);
-                                old_c.close_connection(cg);
+                            let next_lang = lang_cycle[next_idx].to_string();
+                            match sm.set_target_language(&next_lang, session_start.elapsed()) {
+                                Ok((new_lang_ver, lang_actions)) => {
+                                    current_lang = next_lang;
+                                    lang_ver = new_lang_ver;
+                                    if let Some((cg, old_c, _)) = ready_client.take() {
+                                        accumulate_conn_usage(&old_c);
+                                        old_c.close_connection(cg);
+                                    }
+                                    preconnect_failures = 0;
+                                    next_preconnect_at = None;
+                                    let standby_cg = lang_actions
+                                        .iter()
+                                        .find_map(|a| match a {
+                                            CoreAction::PrewarmStandby { conn_gen, .. } => {
+                                                Some(*conn_gen)
+                                            }
+                                            _ => None,
+                                        })
+                                        .or_else(|| sm.standby_conn_gen())
+                                        .unwrap_or_else(|| {
+                                            next_conn_gen += 1;
+                                            next_conn_gen
+                                        });
+                                    next_conn_gen = next_conn_gen.max(standby_cg);
+                                    preconnect_rx = Some(spawn_preconnect_task(
+                                        standby_cg,
+                                        current_lang.clone(),
+                                        lang_ver,
+                                        api_key.clone(),
+                                        make_client_cfg(&current_lang),
+                                    ));
+                                    hud_log(&format!(
+                                        "[语言] 正在异步切换目标语言 -> {current_lang} (ver={lang_ver}) ..."
+                                    ));
+                                }
+                                Err(err) => {
+                                    hud_log(&format!("[语言] ⚠️ 切换目标语言失败: {err}"));
+                                }
                             }
-                            preconnect_rx = None;
-                            next_conn_gen += 1;
-                            lang_ver += 1;
-                            hud_log(&format!("[语言] 正在切换目标语言 -> {current_lang} ..."));
-                            let (new_client, _) = AiLiveClient::connect_ready(
-                                next_conn_gen,
-                                lang_ver,
-                                Zeroizing::new(api_key.as_str().to_string()),
-                                make_client_cfg(&current_lang),
-                                Duration::from_secs(10),
-                            )
-                            .await?;
-                            ready_client = Some((next_conn_gen, new_client, Instant::now()));
-                            hud_log(&format!("[语言] 🟢 目标语言已切换为 {current_lang}，可立即按住空格说话"));
                         } else {
                             hud_log("[语言] 当前正在通话/尾音播报阶段，请待播报完成后再切换语言");
                         }
@@ -945,7 +1059,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                 }
             }
 
-            // Receive background pre-connect completion for the next turn
+            // Receive background pre-connect completion for the next turn or language switch
             pre_res = async {
                 if let Some(ref mut rx) = preconnect_rx {
                     rx.await
@@ -956,20 +1070,45 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                 preconnect_rx = None;
                 match pre_res {
                     Ok(Ok(ready)) if ready.lang == current_lang && ready.lang_ver == lang_ver => {
+                        preconnect_failures = 0;
+                        next_preconnect_at = None;
+                        // Notify CoreStateMachine if this preconnect corresponds to its pending standby!
+                        if sm.standby_conn_gen() == Some(ready.conn_gen) {
+                            let promo_actions = sm.handle_event(
+                                CoreEvent::StandbySetupComplete {
+                                    conn_gen: ready.conn_gen,
+                                    lang_ver: ready.lang_ver,
+                                },
+                                session_start.elapsed(),
+                            );
+                            if promo_actions.iter().any(|a| matches!(a, CoreAction::StateChanged(_))) {
+                                state_transitions.push(sm.state().canonical_label().to_string());
+                                hud_log(&format!(
+                                    "[语言] 🟢 目标语言 {current_lang} 已就绪，可立即按住空格说话"
+                                ));
+                            }
+                        }
                         // Attach immediately if an active capture or draining turn is waiting for a connection!
-                        if let Some(ref mut t) = active_turn {
-                            if t.client.is_none() {
-                                t.attach_client(ready.conn_gen, ready.client, &tx_srv).await;
-                            } else {
-                                ready_client = Some((ready.conn_gen, ready.client, ready.connected_at));
+                        if let Some(t) = active_turn.as_mut().filter(|t| t.client.is_none()) {
+                            if !t
+                                .attach_client(ready.conn_gen, ready.connected_at, ready.client, &tx_srv)
+                                .await
+                            {
+                                tracing::warn!(conn_gen = ready.conn_gen, "attached active turn failed initial flush");
                             }
                         } else if let Some(t) = draining_turns.iter_mut().find(|t| t.client.is_none()) {
-                            t.attach_client(ready.conn_gen, ready.client, &tx_srv).await;
-                            if opts.mock_local && !t.tail_end_turn_sent {
+                            let ok = t
+                                .attach_client(ready.conn_gen, ready.connected_at, ready.client, &tx_srv)
+                                .await;
+                            if ok && opts.mock_local && !t.tail_end_turn_sent {
                                 t.tail_end_turn_sent = true;
                                 t.tail_end_turn_sent_at = Some(Instant::now());
                                 if let Some(ref c) = t.client {
-                                    let _ = c.end_turn(t.turn_gen).await;
+                                    let _ = tokio::time::timeout(
+                                        OUTBOUND_SEND_TIMEOUT,
+                                        c.end_turn(t.turn_gen),
+                                    )
+                                    .await;
                                 }
                             }
                         } else {
@@ -979,8 +1118,26 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                     Ok(Ok(stale)) => {
                         stale.client.close_connection(stale.conn_gen);
                     }
-                    Ok(Err(err)) => {
-                        tracing::warn!(error = %err, "background pre-connect failed");
+                    Ok(Err((failed_cg, err))) => {
+                        preconnect_failures = preconnect_failures.saturating_add(1);
+                        let shift = preconnect_failures.saturating_sub(1).min(6);
+                        let backoff = Duration::from_millis(500u64.saturating_mul(1u64 << shift))
+                            .min(Duration::from_secs(30));
+                        next_preconnect_at = Some(Instant::now() + backoff);
+                        if sm.standby_conn_gen() == Some(failed_cg) {
+                            let _ = sm.handle_event(
+                                CoreEvent::ConnectionLost {
+                                    conn_gen: failed_cg,
+                                    reason: err.clone(),
+                                },
+                                session_start.elapsed(),
+                            );
+                        }
+                        tracing::warn!(
+                            error = %err,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "background pre-connect failed; backing off"
+                        );
                     }
                     Err(_) => {}
                 }
@@ -993,6 +1150,17 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                     enum TargetTurn {
                         Active,
                         Draining(usize),
+                    }
+                    // Evict recycled standby `ready_client` immediately if it disconnected while idle.
+                    if ready_client.as_ref().is_some_and(|(rcg, _, _)| *rcg == conn_gen)
+                        && matches!(event, TranslatorEvent::Disconnected { .. })
+                    {
+                        if let Some((rcg, old_c, _)) = ready_client.take() {
+                            accumulate_conn_usage(&old_c);
+                            old_c.close_connection(rcg);
+                            tracing::info!(conn_gen = rcg, "evicted disconnected recycled standby client");
+                        }
+                        continue;
                     }
                     let target = if active_turn.as_ref().is_some_and(|t| t.conn_gen == Some(conn_gen)) {
                         Some(TargetTurn::Active)
@@ -1162,6 +1330,16 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                             }
                         } else if let Some(reason) = disconnected_active_reason {
                             hud_log(&format!("[连接] ⚠️ 当前轮次 Sonlo AI 连接断开: {reason}"));
+                            // Tear down dead active turn & cancel its playback queue slot so it cannot
+                            // stall draining_turns for 15s on subsequent PTT release.
+                            if let Some(dead_turn) = active_turn.take() {
+                                let _ = playback_queue.cancel_turn(dead_turn.turn_gen);
+                                if let Some(c) = dead_turn.client {
+                                    accumulate_conn_usage(&c);
+                                    c.close_connection(c.conn_gen());
+                                }
+                            }
+                            output_pipeline.flush_barge_in();
                             let sm_cg = sm.active_conn_gen().unwrap_or(conn_gen);
                             let _ = sm.handle_event(
                                 CoreEvent::ConnectionLost {
@@ -1181,6 +1359,22 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
             }
 
             _ = tick.tick() => {
+                // 0. Periodic CoreStateMachine tick (every 100ms) for PendingTurn/TTL/GoAway timers
+                //    and Hold-mode key-zero re-arm after screen lock.
+                sm_tick_counter = sm_tick_counter.wrapping_add(1);
+                if sm_tick_counter % 5 == 0 {
+                    let tick_actions = sm.handle_event(CoreEvent::Tick, session_start.elapsed());
+                    if tick_actions.iter().any(|a| matches!(a, CoreAction::StateChanged(_))) {
+                        state_transitions.push(sm.state().canonical_label().to_string());
+                    }
+                }
+                if let Some(deadline) = screen_lock_key_zero_deadline {
+                    if Instant::now() >= deadline {
+                        screen_lock_key_zero_deadline = None;
+                        sm.set_physical_hotkey_pressed(false);
+                    }
+                }
+
                 // 1. In HOLD mode, detect Spacebar release via key-repeat inactivity window.
                 if input_mode == PttInputMode::Hold && ptt_is_down {
                     if let Some(last_sp) = last_space_key_at {
@@ -1263,8 +1457,36 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                             }
                             if let Some(ref mut turn) = active_turn {
                                 let record_dump = opts.dump_audio_dir.is_some();
+                                let mut send_ok = true;
                                 for pcm16 in chunks_to_send {
-                                    turn.send_or_buffer_pcm16(pcm16, record_dump).await;
+                                    if !turn.send_or_buffer_pcm16(pcm16, record_dump).await {
+                                        send_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !send_ok {
+                                    let stalled_cg = turn.conn_gen.unwrap_or(0);
+                                    if let Some(dead_turn) = active_turn.take() {
+                                        let _ = playback_queue.cancel_turn(dead_turn.turn_gen);
+                                        if let Some(c) = dead_turn.client {
+                                            accumulate_conn_usage(&c);
+                                            c.close_connection(c.conn_gen());
+                                        }
+                                    }
+                                    output_pipeline.flush_barge_in();
+                                    let sm_cg = sm.active_conn_gen().unwrap_or(stalled_cg);
+                                    let _ = sm.handle_event(
+                                        CoreEvent::ConnectionLost {
+                                            conn_gen: sm_cg,
+                                            reason: "outbound backpressure timeout".into(),
+                                        },
+                                        session_start.elapsed(),
+                                    );
+                                    state_transitions.push(sm.state().canonical_label().to_string());
+                                    hud_log(&format!(
+                                        "[降级] 🔀 上行背压超时，已自动切换至 {}",
+                                        sm.state().canonical_label()
+                                    ));
                                 }
                             }
                         }
@@ -1284,7 +1506,11 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 
                         if turn.tail_silence_chunks_remaining > 0 || model_still_speaking {
                             let flush_chunk = comfort_flush_chunk_20ms(turn.tail_silence_chunks_sent);
-                            let _ = client.send_pcm16_chunk(turn.turn_gen, &flush_chunk).await;
+                            let _ = tokio::time::timeout(
+                                OUTBOUND_SEND_TIMEOUT,
+                                client.send_pcm16_chunk(turn.turn_gen, &flush_chunk),
+                            )
+                            .await;
                             turn.tail_silence_chunks_remaining =
                                 turn.tail_silence_chunks_remaining.saturating_sub(1);
                             turn.tail_silence_chunks_sent += 1;
@@ -1292,7 +1518,11 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                             turn.tail_end_turn_sent = true;
                             turn.tail_end_turn_sent_at = Some(Instant::now());
                             turn.consecutive_silent_samples_24k = 0;
-                            let _ = client.end_turn(turn.turn_gen).await;
+                            let _ = tokio::time::timeout(
+                                OUTBOUND_SEND_TIMEOUT,
+                                client.end_turn(turn.turn_gen),
+                            )
+                            .await;
                         }
                     }
 
@@ -1407,55 +1637,71 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                 state_transitions.push(sm.state().canonical_label().to_string());
             }
 
-            if sm.on_ptt_down(session_start.elapsed()).is_ok() {
-                ptt_is_down = true;
-                press_seq = sm.active_press_id().unwrap_or(press_seq + 1);
-                let new_turn_gen = sm.active_turn_gen();
-                speech_confirmed_notified = false;
-                wav_cursor = 0;
+            match sm.on_ptt_down(session_start.elapsed()) {
+                Ok(_) => {
+                    ptt_is_down = true;
+                    press_seq = sm.active_press_id().unwrap_or(press_seq + 1);
+                    let new_turn_gen = sm.active_turn_gen();
+                    speech_confirmed_notified = false;
+                    wav_cursor = 0;
 
-                // Strictly isolate physical mic capture & resampler state from any previous turn.
-                if let Some(ref mut cons) = mic_cons {
-                    while cons.try_pop().is_some() {}
+                    // Strictly isolate physical mic capture & resampler state from any previous turn.
+                    if let Some(ref mut cons) = mic_cons {
+                        while cons.try_pop().is_some() {}
+                    }
+                    if let Some(ref mut rs) = uplink_resampler {
+                        rs.reset();
+                    }
+                    preroll.begin_press(press_seq);
+                    mic_capture_active.store(true, Ordering::Release);
+
+                    if sm.state() == TransportState::Translating {
+                        // Register this turn in strict FIFO playback order behind any draining turn.
+                        playback_queue.enqueue_turn(new_turn_gen);
+
+                        let mut turn = TurnSession::new(new_turn_gen);
+                        if let Some((cg, client, connected_at)) = ready_client.take() {
+                            if opts.mock_local || connected_at.elapsed() < READY_CLIENT_MAX_AGE {
+                                let _ = turn.attach_client(cg, connected_at, client, &tx_srv).await;
+                            } else {
+                                accumulate_conn_usage(&client);
+                                client.close_connection(cg);
+                            }
+                        }
+                        active_turn = Some(turn);
+                    }
+
+                    // Immediately kick off background pre-warm for the NEXT turn (0 cost while idle).
+                    if preconnect_rx.is_none()
+                        && next_preconnect_at.is_none_or(|t| Instant::now() >= t)
+                    {
+                        next_conn_gen += 1;
+                        let pre_cg = sm.standby_conn_gen().unwrap_or(next_conn_gen);
+                        next_conn_gen = next_conn_gen.max(pre_cg);
+                        preconnect_rx = Some(spawn_preconnect_task(
+                            pre_cg,
+                            current_lang.clone(),
+                            lang_ver,
+                            api_key.clone(),
+                            make_client_cfg(&current_lang),
+                        ));
+                    }
+
+                    state_transitions.push(sm.state().canonical_label().to_string());
+                    if draining_turns.is_empty() {
+                        hud_log(&format!(
+                            "[状态] 🎙️ {} (turn={new_turn_gen}, lang={current_lang}) — 请说话...",
+                            sm.state().canonical_label()
+                        ));
+                    } else {
+                        hud_log(&format!(
+                            "[状态] 🎙️ {} (turn={new_turn_gen}, lang={current_lang}) — 请说话（前段仍在后台继续播报，不打断）...",
+                            sm.state().canonical_label()
+                        ));
+                    }
                 }
-                if let Some(ref mut rs) = uplink_resampler {
-                    rs.reset();
-                }
-                preroll.begin_press(press_seq);
-                mic_capture_active.store(true, Ordering::Release);
-
-                // Register this turn in strict FIFO playback order behind any draining turn.
-                playback_queue.enqueue_turn(new_turn_gen);
-
-                let mut turn = TurnSession::new(new_turn_gen);
-                if let Some((cg, client, _)) = ready_client.take() {
-                    turn.attach_client(cg, client, &tx_srv).await;
-                }
-                active_turn = Some(turn);
-
-                // Immediately kick off background pre-warm for the NEXT turn (0 cost while idle).
-                if preconnect_rx.is_none() {
-                    next_conn_gen += 1;
-                    preconnect_rx = Some(spawn_preconnect_task(
-                        next_conn_gen,
-                        current_lang.clone(),
-                        lang_ver,
-                        api_key.clone(),
-                        make_client_cfg(&current_lang),
-                    ));
-                }
-
-                state_transitions.push(sm.state().canonical_label().to_string());
-                if draining_turns.is_empty() {
-                    hud_log(&format!(
-                        "[状态] 🎙️ {} (turn={new_turn_gen}, lang={current_lang}) — 请说话...",
-                        sm.state().canonical_label()
-                    ));
-                } else {
-                    hud_log(&format!(
-                        "[状态] 🎙️ {} (turn={new_turn_gen}, lang={current_lang}) — 请说话（前段仍在后台继续播报，不打断）...",
-                        sm.state().canonical_label()
-                    ));
+                Err(err) => {
+                    hud_log(&format!("[控制] ⚠️ 无法开始发言: {err}"));
                 }
             }
         }
@@ -1465,6 +1711,29 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
             trigger_ptt_up = false;
             ptt_is_down = false;
             mic_capture_active.store(false, Ordering::Release);
+
+            // TR19/F4-AC3: PassthroughLive release must stop raw mic audio immediately with zero tail!
+            if sm.state() == TransportState::PassthroughLive {
+                let _ = sm.on_ptt_up(session_start.elapsed());
+                output_pipeline.flush_barge_in();
+                preroll.reset_idle();
+                if let Some(ref mut rs) = uplink_resampler {
+                    rs.reset();
+                }
+                if let Some(dead) = active_turn.take() {
+                    let _ = playback_queue.cancel_turn(dead.turn_gen);
+                    if let Some(c) = dead.client {
+                        accumulate_conn_usage(&c);
+                        c.close_connection(c.conn_gen());
+                    }
+                }
+                state_transitions.push(sm.state().canonical_label().to_string());
+                hud_log(&format!(
+                    "[状态] 🔇 {} — 原声直通已瞬时静音截断",
+                    sm.state().canonical_label()
+                ));
+                continue;
+            }
 
             // Drain any remaining raw mic samples & flush anti-aliased resampler tail before finish_press.
             let rem_16k: Vec<f32> = if let Some(ref mut cons) = mic_cons {
@@ -1507,11 +1776,14 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                             output_pipeline.push_pcm24k_mono(&ch);
                         }
                     }
-                    // Recycle untouched connection cleanly if no audio was sent!
+                    // Recycle untouched connection cleanly if no audio was sent (preserving original connected_at TTL)!
                     if !discarded.sent_any_audio {
                         if let (Some(cg), Some(client)) = (discarded.conn_gen, discarded.client) {
-                            if ready_client.is_none() {
-                                ready_client = Some((cg, client, Instant::now()));
+                            let original_ts = discarded.connected_at.unwrap_or_else(Instant::now);
+                            if ready_client.is_none()
+                                && (opts.mock_local || original_ts.elapsed() < READY_CLIENT_MAX_AGE)
+                            {
+                                ready_client = Some((cg, client, original_ts));
                             } else {
                                 client.close_connection(cg);
                             }
@@ -1547,7 +1819,11 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                         if let Some(ref c) = turn.client {
                             turn.tail_end_turn_sent = true;
                             turn.tail_end_turn_sent_at = Some(Instant::now());
-                            let _ = c.end_turn(turn.turn_gen).await;
+                            let _ = tokio::time::timeout(
+                                OUTBOUND_SEND_TIMEOUT,
+                                c.end_turn(turn.turn_gen),
+                            )
+                            .await;
                         } else {
                             turn.tail_end_turn_sent = false;
                         }

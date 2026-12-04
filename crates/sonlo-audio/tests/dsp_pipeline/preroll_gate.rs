@@ -133,3 +133,31 @@ fn trailing_partial_chunk_flushed_and_pre_press_isolated() {
         + finish.trailing_chunks.iter().map(Vec::len).sum::<usize>();
     assert_eq!(total_samples, speech.len());
 }
+
+/// [TC-AUD-021] [P0-5] [TR23]
+#[test]
+fn preroll_zero_chunk_ms_and_zero_preroll_ms_terminate_without_leak() {
+    let mut cfg = PreRollConfig::default_16k();
+    cfg.chunk_ms = 0;
+    cfg.preroll_ms = 0;
+    cfg.frame_ms = 0;
+    assert_eq!(cfg.chunk_samples(), 1);
+    assert_eq!(cfg.preroll_capacity_samples(), 0);
+    assert_eq!(cfg.frame_samples(), 1);
+
+    let mut engine = RollingPreRollEngine::new(cfg);
+    engine.begin_press(99);
+
+    // Push 1s of silence: preroll_ms == 0 must not accumulate unboundedly
+    let silence = silence_samples(SR_16K, 1000);
+    assert!(engine.push_samples(&silence).is_empty());
+
+    // Followed by short speech: must confirm and terminate cleanly without infinite loop
+    let speech = voiced_tone(SR_16K, 40, 300.0, 0.25);
+    let emitted = engine.push_samples(&speech);
+    assert!(!emitted.is_empty());
+    let finish = engine.finish_press(engine.current_cap_seq());
+    assert_eq!(finish.decision, SpeechDecision::ConfirmedSpeech);
+    // Must not have leaked the 16_000 silent samples into uplink
+    assert!(finish.total_uplink_samples <= speech.len());
+}

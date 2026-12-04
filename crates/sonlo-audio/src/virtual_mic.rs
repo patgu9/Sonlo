@@ -120,6 +120,19 @@ impl JitterPlaybackGate {
         }
     }
 
+    /// Records a mid-callback underrun (ring emptied mid-frame while `!draining`),
+    /// unpriming the gate so playback re-buffers to `rebuffer_samples` before resuming.
+    pub fn on_underrun(&mut self) {
+        self.primed = false;
+        self.has_played_once = true;
+    }
+
+    /// Records normal end-of-utterance drain completion (ring emptied while `draining`).
+    pub fn on_drain_complete(&mut self) {
+        self.primed = false;
+        self.has_played_once = false;
+    }
+
     pub fn reset(&mut self) {
         self.primed = false;
         self.has_played_once = false;
@@ -127,6 +140,108 @@ impl JitterPlaybackGate {
 
     pub fn is_primed(&self) -> bool {
         self.primed
+    }
+}
+
+fn validate_sample_rate(rate: u32, label: &str) -> Result<u32, SonloError> {
+    if (8_000..=384_000).contains(&rate) {
+        Ok(rate)
+    } else {
+        Err(SonloError::Audio(format!(
+            "invalid {label} sample rate: {rate} Hz (expected 8000..=384000)"
+        )))
+    }
+}
+
+fn fade_samples_for_rate(sample_rate: u32) -> usize {
+    (((u64::from(sample_rate) * 3) / 1000) as usize).clamp(16, 256)
+}
+
+/// Real-time lock-free sample puller for a single output callback invocation.
+/// Detects both callback-boundary and mid-callback underruns, unprimes `JitterPlaybackGate`,
+/// and smoothly fades remaining samples down to `0.0` before silence.
+struct CallbackUnderrunPuller {
+    playing: bool,
+    draining: bool,
+    fade_samples: usize,
+    fade_rem: usize,
+    fade_total: usize,
+    fade_start: f32,
+}
+
+impl CallbackUnderrunPuller {
+    fn begin(
+        available_samples: usize,
+        draining: bool,
+        total_frames: usize,
+        fade_samples: usize,
+        last_sample: f32,
+        jitter_gate: &mut JitterPlaybackGate,
+        underruns: &AtomicUsize,
+    ) -> Self {
+        let (playing, boundary_underrun) = jitter_gate.should_play(available_samples, draining);
+        let mut fade_rem = 0usize;
+        let mut fade_total = 0usize;
+        let mut fade_start = 0.0_f32;
+        if boundary_underrun {
+            underruns.fetch_add(1, Ordering::Relaxed);
+            if last_sample.abs() > 1e-6 && total_frames > 0 {
+                fade_total = total_frames.min(fade_samples);
+                fade_rem = fade_total;
+                fade_start = last_sample;
+            }
+        }
+        Self {
+            playing,
+            draining,
+            fade_samples,
+            fade_rem,
+            fade_total,
+            fade_start,
+        }
+    }
+
+    #[inline]
+    fn next_sample(
+        &mut self,
+        remaining_frames: usize,
+        cons: &mut ringbuf::HeapCons<f32>,
+        last_sample: &mut f32,
+        jitter_gate: &mut JitterPlaybackGate,
+        underruns: &AtomicUsize,
+    ) -> f32 {
+        if self.playing {
+            if let Some(v) = cons.try_pop() {
+                *last_sample = v;
+                return v;
+            }
+            self.playing = false;
+            if self.draining {
+                jitter_gate.on_drain_complete();
+            } else {
+                underruns.fetch_add(1, Ordering::Relaxed);
+                jitter_gate.on_underrun();
+            }
+            if last_sample.abs() > 1e-6 && remaining_frames > 0 {
+                self.fade_total = remaining_frames.min(self.fade_samples);
+                self.fade_rem = self.fade_total;
+                self.fade_start = *last_sample;
+            } else {
+                *last_sample = 0.0;
+                return 0.0;
+            }
+        }
+
+        if self.fade_rem > 0 {
+            self.fade_rem -= 1;
+            let gain = self.fade_rem as f32 / self.fade_total as f32;
+            let v = self.fade_start * gain;
+            *last_sample = v;
+            v
+        } else {
+            *last_sample = 0.0;
+            0.0
+        }
     }
 }
 
@@ -173,8 +288,8 @@ pub fn play_mono_to_default_speakers(
     let cfg = dev
         .default_output_config()
         .map_err(|e| SonloError::Audio(format!("default_output_config failed: {e}")))?;
-    let out_rate = cfg.sample_rate().0;
-    let out_channels = cfg.channels() as usize;
+    let out_rate = validate_sample_rate(cfg.sample_rate().0, "default speaker output")?;
+    let out_channels = (cfg.channels() as usize).max(1);
 
     let resampled = resample_linear_mono(samples, sample_rate, out_rate);
     let total_frames = resampled.len();
@@ -231,9 +346,10 @@ pub fn play_mono_to_default_speakers(
 #[cfg(target_os = "macos")]
 mod macos_hal {
     use super::{
-        resample_linear_mono, Arc, AtomicBool, AtomicU64, AtomicUsize, Consumer, DeviceManifest,
-        DeviceTrait, Duration, HeapRb, HostTrait, JitterPlaybackGate, LoopbackVerificationReport,
-        Mutex, Observer, Ordering, Producer, SonloError, Split, StreamTrait,
+        fade_samples_for_rate, resample_linear_mono, validate_sample_rate, Arc, AtomicBool,
+        AtomicU64, AtomicUsize, CallbackUnderrunPuller, Consumer, DeviceManifest, DeviceTrait,
+        Duration, HeapRb, HostTrait, JitterPlaybackGate, LoopbackVerificationReport, Observer,
+        Ordering, Producer, SonloError, Split, StreamTrait, StreamingMonoResampler,
         VirtualMicDriverInspection,
     };
     use core_foundation_sys::base::{kCFAllocatorDefault, CFRelease, OSStatus};
@@ -243,14 +359,16 @@ mod macos_hal {
     };
     use coreaudio_sys::{
         kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate,
-        kAudioDevicePropertyStreamConfiguration, kAudioHardwarePropertyDefaultInputDevice,
+        kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyStreamFormat,
+        kAudioFormatFlagIsFloat, kAudioFormatLinearPCM, kAudioHardwarePropertyDefaultInputDevice,
         kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
         kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
         kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioObjectUnknown,
-        AudioBufferList, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceID,
-        AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop, AudioObjectGetPropertyData,
-        AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress, AudioTimeStamp,
+        AudioBuffer, AudioBufferList, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID,
+        AudioDeviceID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
+        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
+        AudioStreamBasicDescription, AudioTimeStamp,
     };
     use std::ffi::c_void;
     use std::ptr;
@@ -361,6 +479,8 @@ mod macos_hal {
         if status != 0 {
             return Vec::new();
         }
+        let returned_count = ((size as usize) / std::mem::size_of::<AudioDeviceID>()).min(count);
+        ids.truncate(returned_count);
         ids
     }
 
@@ -424,6 +544,10 @@ mod macos_hal {
     }
 
     fn get_channel_count(device_id: AudioDeviceID, scope: u32) -> u32 {
+        const {
+            assert!(std::mem::align_of::<AudioBufferList>() <= std::mem::align_of::<u64>());
+        }
+        let header_size = std::mem::offset_of!(AudioBufferList, mBuffers);
         let addr = AudioObjectPropertyAddress {
             mSelector: kAudioDevicePropertyStreamConfiguration,
             mScope: scope,
@@ -440,12 +564,14 @@ mod macos_hal {
                 ptr::from_mut(&mut size),
             )
         };
-        if status != 0 || (size as usize) < std::mem::size_of::<AudioBufferList>() {
+        if status != 0 || (size as usize) < header_size {
             return 0;
         }
         // Use 8-byte aligned backing storage so casting to `*const AudioBufferList` satisfies alignment.
-        let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+        let alloc_bytes = (size as usize).max(std::mem::size_of::<AudioBufferList>());
+        let words = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
         let mut raw = vec![0u64; words];
+        let raw_bytes = raw.len() * std::mem::size_of::<u64>();
         // SAFETY: `raw` is 8-byte aligned and holds at least `size` bytes for CoreAudio to fill.
         let status = unsafe {
             AudioObjectGetPropertyData(
@@ -457,17 +583,61 @@ mod macos_hal {
                 raw.as_mut_ptr().cast::<c_void>(),
             )
         };
-        if status != 0 {
+        let returned = size as usize;
+        if status != 0 || returned < header_size || returned > raw_bytes {
             return 0;
         }
-        // SAFETY: CoreAudio populated `raw` with a valid, properly aligned `AudioBufferList`
-        // whose trailing `mBuffers` array has `mNumberBuffers` elements within `size` bytes.
-        unsafe {
-            let list = &*raw.as_ptr().cast::<AudioBufferList>();
-            let buffers =
-                std::slice::from_raw_parts(list.mBuffers.as_ptr(), list.mNumberBuffers as usize);
-            buffers.iter().map(|b| b.mNumberChannels).sum()
+        let max_bufs = (returned - header_size) / std::mem::size_of::<AudioBuffer>();
+        let abl_ptr = raw.as_ptr().cast::<AudioBufferList>();
+        // SAFETY: `abl_ptr` is 8-byte aligned and points to `returned >= header_size` initialized
+        // bytes; raw pointer projection avoids constructing `&AudioBufferList` over the flexible array.
+        let num_bufs = unsafe { ptr::addr_of!((*abl_ptr).mNumberBuffers).read() } as usize;
+        if num_bufs == 0 || num_bufs > max_bufs {
+            return 0;
         }
+        // SAFETY: `num_bufs <= max_bufs` guarantees `num_bufs` `AudioBuffer` entries fit strictly
+        // within the `returned` bytes populated by CoreAudio at `mBuffers`.
+        let buffers = unsafe {
+            let bufs_ptr = ptr::addr_of!((*abl_ptr).mBuffers).cast::<AudioBuffer>();
+            std::slice::from_raw_parts(bufs_ptr, num_bufs)
+        };
+        buffers.iter().map(|b| b.mNumberChannels).sum()
+    }
+
+    fn verify_output_float32_format(device_id: AudioDeviceID) -> Result<(), SonloError> {
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut asbd = AudioStreamBasicDescription::default();
+        let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+        // SAFETY: `addr`, `size`, and `asbd` are valid stack pointers matching `AudioStreamBasicDescription`.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                ptr::from_ref(&addr),
+                0,
+                ptr::null(),
+                ptr::from_mut(&mut size),
+                ptr::from_mut(&mut asbd).cast::<c_void>(),
+            )
+        };
+        if status != 0 || (size as usize) < std::mem::size_of::<AudioStreamBasicDescription>() {
+            return Err(SonloError::Audio(format!(
+                "failed to query CoreAudio output stream format on device {device_id}: OSStatus {status}"
+            )));
+        }
+        if asbd.mFormatID != kAudioFormatLinearPCM
+            || (asbd.mFormatFlags & kAudioFormatFlagIsFloat) == 0
+            || asbd.mBitsPerChannel != 32
+        {
+            return Err(SonloError::Audio(format!(
+                "unsupported CoreAudio output stream format on device {device_id}: format_id={}, flags={:#x}, bits={}",
+                asbd.mFormatID, asbd.mFormatFlags, asbd.mBitsPerChannel
+            )));
+        }
+        Ok(())
     }
 
     fn get_nominal_sample_rate(device_id: AudioDeviceID) -> Option<u32> {
@@ -489,7 +659,7 @@ mod macos_hal {
                 ptr::from_mut(&mut rate).cast::<c_void>(),
             )
         };
-        if status == 0 && rate > 0.0 {
+        if status == 0 && rate.is_finite() && (8_000.0..=384_000.0).contains(&rate) {
             Some(rate.round() as u32)
         } else {
             None
@@ -580,19 +750,25 @@ mod macos_hal {
         _in_output_time: *const AudioTimeStamp,
         in_client_data: *mut c_void,
     ) -> OSStatus {
-        if out_output_data.is_null() || in_client_data.is_null() {
+        if out_output_data.is_null()
+            || in_client_data.is_null()
+            || (out_output_data as usize) % std::mem::align_of::<AudioBufferList>() != 0
+        {
             return 0;
         }
         // SAFETY: `in_client_data` points to the live `WriterCtx` registered with `AudioDeviceCreateIOProcID`
         // (freed only after `AudioDeviceStop` + `AudioDeviceDestroyIOProcID`), and `out_output_data` is a
-        // valid CoreAudio-owned `AudioBufferList` for the duration of this IOProc callback.
+        // valid aligned CoreAudio-owned `AudioBufferList`. Raw pointer projection avoids forming
+        // `&mut AudioBufferList` over the flexible array member.
         let (ctx, buffers) = unsafe {
             let ctx = &*in_client_data.cast::<WriterCtx>();
-            let list = &mut *out_output_data;
-            let buffers = std::slice::from_raw_parts_mut(
-                list.mBuffers.as_mut_ptr(),
-                list.mNumberBuffers as usize,
-            );
+            let num_bufs = ptr::addr_of!((*out_output_data).mNumberBuffers).read() as usize;
+            let bufs_ptr = ptr::addr_of_mut!((*out_output_data).mBuffers).cast::<AudioBuffer>();
+            let buffers = if num_bufs == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(bufs_ptr, num_bufs)
+            };
             (ctx, buffers)
         };
         if buffers.is_empty() {
@@ -603,13 +779,19 @@ mod macos_hal {
         let frames_written: usize;
 
         if buffers.len() == 1 {
-            // Interleaved stereo/mono f32 buffer
-            let ch = buffers[0].mNumberChannels.max(1) as usize;
-            let total_floats = buffers[0].mDataByteSize as usize / std::mem::size_of::<f32>();
-            // SAFETY: CoreAudio guarantees `mData` is valid for `mDataByteSize` writable `f32` bytes.
-            let slice = unsafe {
-                std::slice::from_raw_parts_mut(buffers[0].mData.cast::<f32>(), total_floats)
-            };
+            let b = &mut buffers[0];
+            let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
+            if b.mData.is_null()
+                || (b.mData as usize) % std::mem::align_of::<f32>() != 0
+                || b_floats == 0
+            {
+                return 0;
+            }
+            let ch = (b.mNumberChannels as usize).max(1);
+            // SAFETY: `b.mData` is non-null and `f32`-aligned, and CoreAudio grants exclusive
+            // writable access to `b.mDataByteSize` bytes (`>= b_floats * size_of::<f32>()`) for
+            // this IOProc callback.
+            let slice = unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
             let mut idx = start_idx;
             for frame in slice.chunks_mut(ch) {
                 let s = if idx < ctx.samples.len() {
@@ -626,26 +808,44 @@ mod macos_hal {
             }
             frames_written = idx - start_idx;
         } else {
-            // Non-interleaved buffers (one per channel)
-            let n_frames = buffers[0].mDataByteSize as usize / std::mem::size_of::<f32>();
+            // Non-interleaved buffers: validate and bound every buffer independently by its own size.
+            let mut max_frames = 0usize;
             for b in buffers.iter_mut() {
-                // SAFETY: CoreAudio provides each channel buffer with `n_frames` writable `f32` samples.
+                let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
+                if b.mData.is_null()
+                    || (b.mData as usize) % std::mem::align_of::<f32>() != 0
+                    || b_floats == 0
+                {
+                    continue;
+                }
+                let ch = (b.mNumberChannels as usize).max(1);
+                // SAFETY: `b.mData` is verified non-null and `f32`-aligned with `b_floats` writable
+                // `f32` elements owned by CoreAudio for this callback.
                 let slice =
-                    unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), n_frames) };
-                for (i, slot) in slice.iter_mut().enumerate() {
-                    let idx = start_idx + i;
-                    *slot = if idx < ctx.samples.len() {
+                    unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
+                let mut local_frames = 0usize;
+                for frame in slice.chunks_mut(ch) {
+                    let idx = start_idx + local_frames;
+                    let s = if idx < ctx.samples.len() {
                         ctx.samples[idx]
                     } else {
                         0.0
                     };
+                    for slot in frame.iter_mut() {
+                        *slot = s;
+                    }
+                    local_frames += 1;
                 }
+                max_frames = max_frames.max(local_frames);
             }
-            if start_idx + n_frames >= ctx.samples.len() {
+            if max_frames == 0 {
+                return 0;
+            }
+            if start_idx + max_frames >= ctx.samples.len() {
                 ctx.done.store(true, Ordering::Release);
                 frames_written = ctx.samples.len().saturating_sub(start_idx);
             } else {
-                frames_written = n_frames;
+                frames_written = max_frames;
             }
         }
 
@@ -667,6 +867,7 @@ mod macos_hal {
                 manifest.mirror_device_uid
             ))
         })?;
+        verify_output_float32_format(writer_id)?;
         let driver_rate = inspection.hidden_writer_sample_rate.unwrap_or(48_000);
         let write_samples = resample_linear_mono(input_mono, input_sample_rate, driver_rate);
         let written_mono_samples = write_samples.len();
@@ -686,22 +887,24 @@ mod macos_hal {
         let mic_cfg = mic_dev.default_input_config().map_err(|e| {
             SonloError::Audio(format!("virtual mic default_input_config failed: {e}"))
         })?;
-        let mic_channels = mic_cfg.channels() as usize;
-        let mic_rate = mic_cfg.sample_rate().0;
+        let mic_channels = (mic_cfg.channels() as usize).max(1);
+        let mic_rate = validate_sample_rate(mic_cfg.sample_rate().0, "virtual mic input")?;
 
-        let captured = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let cap_clone = Arc::clone(&captured);
+        // Lock-free SPSC ring: RT mic input callback pushes raw mono samples with zero locks/allocs;
+        // non-RT polling thread drains, records `captured`, and resamples to speaker monitor.
+        let cap_rb = HeapRb::<f32>::new((mic_rate as usize) * 8);
+        let (mut cap_prod, mut cap_cons) = cap_rb.split();
 
-        // Optional real-time test-mode speaker monitor: routes captured virtual mic input to default speakers!
-        let (monitor_prod, monitor_stream) = if monitor_speakers {
+        // Optional real-time test-mode speaker monitor: routes captured virtual mic input to default speakers.
+        let (mut monitor_prod, mut monitor_resampler, monitor_stream) = if monitor_speakers {
             let spk = host.default_output_device().ok_or_else(|| {
                 SonloError::Audio("no default output speakers for monitor".into())
             })?;
             let spk_cfg = spk
                 .default_output_config()
                 .map_err(|e| SonloError::Audio(format!("default_output_config failed: {e}")))?;
-            let spk_channels = spk_cfg.channels() as usize;
-            let spk_rate = spk_cfg.sample_rate().0;
+            let spk_channels = (spk_cfg.channels() as usize).max(1);
+            let spk_rate = validate_sample_rate(spk_cfg.sample_rate().0, "speaker monitor output")?;
             let rb = HeapRb::<f32>::new((spk_rate as usize) * 4);
             let (prod, mut cons) = rb.split();
             let stream = spk
@@ -722,31 +925,27 @@ mod macos_hal {
             stream
                 .play()
                 .map_err(|e| SonloError::Audio(format!("speaker monitor play failed: {e}")))?;
-            (Some(Arc::new(Mutex::new((prod, spk_rate)))), Some(stream))
+            (
+                Some(prod),
+                Some(StreamingMonoResampler::new(mic_rate, spk_rate)),
+                Some(stream),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let mon_clone = monitor_prod.clone();
         let mic_stream = mic_dev
             .build_input_stream(
                 &mic_cfg.into(),
                 move |data: &[f32], _| {
-                    let mono = crate::devices::extract_channel_zero(data, mic_channels);
-                    if let Ok(mut buf) = cap_clone.lock() {
-                        buf.extend_from_slice(&mono);
-                    }
-                    if let Some(mon) = &mon_clone {
-                        if let Ok(mut guard) = mon.lock() {
-                            let (ref mut prod, spk_rate) = *guard;
-                            let out = if spk_rate == mic_rate {
-                                mono
-                            } else {
-                                resample_linear_mono(&mono, mic_rate, spk_rate)
-                            };
-                            for s in out {
-                                let _ = prod.try_push(s);
-                            }
+                    // Lock-free, allocation-free RT input callback
+                    if mic_channels <= 1 {
+                        for &x in data {
+                            let _ = cap_prod.try_push(x);
+                        }
+                    } else {
+                        for frame in data.chunks_exact(mic_channels) {
+                            let _ = cap_prod.try_push(frame[0]);
                         }
                     }
                 },
@@ -798,6 +997,25 @@ mod macos_hal {
             )));
         }
 
+        let mut captured = Vec::<f32>::new();
+        let mut scratch = Vec::<f32>::with_capacity(2048);
+        let mut drain_captured = || {
+            scratch.clear();
+            while let Some(s) = cap_cons.try_pop() {
+                scratch.push(s);
+            }
+            if scratch.is_empty() {
+                return;
+            }
+            captured.extend_from_slice(&scratch);
+            if let (Some(prod), Some(rs)) = (monitor_prod.as_mut(), monitor_resampler.as_mut()) {
+                let out = rs.push(&scratch);
+                for s in out {
+                    let _ = prod.try_push(s);
+                }
+            }
+        };
+
         let duration_ms =
             ((written_mono_samples as u64 * 1000) / u64::from(driver_rate.max(1))) + 400;
         let wait_start = std::time::Instant::now();
@@ -805,11 +1023,16 @@ mod macos_hal {
         while !unsafe { (*ctx_ptr).done.load(Ordering::Acquire) }
             && wait_start.elapsed() < Duration::from_millis(duration_ms + 2000)
         {
-            std::thread::sleep(Duration::from_millis(25));
+            drain_captured();
+            std::thread::sleep(Duration::from_millis(10));
         }
         // Let the hidden writer continue feeding zeros briefly so BlackHole's internal ring
         // flushes the final audio frames completely into the visible virtual mic capture stream.
-        std::thread::sleep(Duration::from_millis(350));
+        let flush_start = std::time::Instant::now();
+        while flush_start.elapsed() < Duration::from_millis(350) {
+            drain_captured();
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // SAFETY: Stop and destroy the IOProc first so CoreAudio invokes no further callbacks
         // referencing `ctx_ptr`, then reclaim `ctx_ptr`.
@@ -819,14 +1042,20 @@ mod macos_hal {
             drop(Box::from_raw(ctx_ptr));
         }
         drop(mic_stream);
+        drain_captured();
+
+        if let (Some(prod), Some(rs)) = (monitor_prod.as_mut(), monitor_resampler.as_mut()) {
+            for s in rs.flush() {
+                let _ = prod.try_push(s);
+            }
+        }
 
         // Drain the test-mode speaker monitor ring buffer completely before closing speakers
         // so the last syllable is never cut off by early stream teardown.
-        if let Some(mon) = &monitor_prod {
+        if let Some(prod) = &monitor_prod {
             let drain_start = std::time::Instant::now();
             while drain_start.elapsed() < Duration::from_secs(3) {
-                let remaining = mon.lock().map_or(0, |g| g.0.occupied_len());
-                if remaining == 0 {
+                if prod.occupied_len() == 0 {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -836,12 +1065,11 @@ mod macos_hal {
         }
         drop(monitor_stream);
 
-        let cap = captured.lock().map(|g| g.clone()).unwrap_or_default();
-        let captured_peak = cap.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-        let captured_rms = if cap.is_empty() {
+        let captured_peak = captured.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let captured_rms = if captured.is_empty() {
             0.0
         } else {
-            (cap.iter().map(|s| s * s).sum::<f32>() / cap.len() as f32).sqrt()
+            (captured.iter().map(|s| s * s).sum::<f32>() / captured.len() as f32).sqrt()
         };
         let non_zero_loopback = captured_peak > 0.01 && captured_rms > 0.002;
 
@@ -849,7 +1077,7 @@ mod macos_hal {
             inspection,
             driver_sample_rate: driver_rate,
             written_mono_samples,
-            captured_mono_samples: cap.len(),
+            captured_mono_samples: captured.len(),
             captured_rms,
             captured_peak,
             non_zero_loopback,
@@ -864,6 +1092,8 @@ mod macos_hal {
         draining: Arc<AtomicBool>,
         jitter_gate: JitterPlaybackGate,
         underruns: Arc<AtomicUsize>,
+        fade_samples: usize,
+        last_sample: f32,
     }
 
     unsafe extern "C" fn stream_writer_io_proc(
@@ -875,19 +1105,25 @@ mod macos_hal {
         _in_output_time: *const AudioTimeStamp,
         in_client_data: *mut c_void,
     ) -> OSStatus {
-        if out_output_data.is_null() || in_client_data.is_null() {
+        if out_output_data.is_null()
+            || in_client_data.is_null()
+            || (out_output_data as usize) % std::mem::align_of::<AudioBufferList>() != 0
+        {
             return 0;
         }
         // SAFETY: CoreAudio serializes invocations of a single IOProc; `in_client_data` points
         // to the `StreamWriterCtx` owned by `LiveHalWriter` (freed only in `Drop` after stop +
-        // destroy), and `out_output_data` is a valid CoreAudio-owned `AudioBufferList`.
+        // destroy), and `out_output_data` is a valid aligned CoreAudio-owned `AudioBufferList`.
+        // Raw pointer projection avoids constructing `&mut AudioBufferList` over the flexible array.
         let (ctx, buffers) = unsafe {
             let ctx = &mut *in_client_data.cast::<StreamWriterCtx>();
-            let list = &mut *out_output_data;
-            let buffers = std::slice::from_raw_parts_mut(
-                list.mBuffers.as_mut_ptr(),
-                list.mNumberBuffers as usize,
-            );
+            let num_bufs = ptr::addr_of!((*out_output_data).mNumberBuffers).read() as usize;
+            let bufs_ptr = ptr::addr_of_mut!((*out_output_data).mBuffers).cast::<AudioBuffer>();
+            let buffers = if num_bufs == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(bufs_ptr, num_bufs)
+            };
             (ctx, buffers)
         };
         let cur_epoch = ctx.flush_epoch.load(Ordering::Acquire);
@@ -895,6 +1131,7 @@ mod macos_hal {
             ctx.seen_flush_epoch = cur_epoch;
             while ctx.cons.try_pop().is_some() {}
             ctx.jitter_gate.reset();
+            ctx.last_sample = 0.0;
         }
 
         if buffers.is_empty() {
@@ -902,43 +1139,99 @@ mod macos_hal {
         }
 
         let draining = ctx.draining.load(Ordering::Acquire);
-        let (play_now, underrun) = ctx
-            .jitter_gate
-            .should_play(ctx.cons.occupied_len(), draining);
-        if underrun {
-            ctx.underruns.fetch_add(1, Ordering::Relaxed);
-        }
 
         if buffers.len() == 1 {
-            let ch = buffers[0].mNumberChannels.max(1) as usize;
-            let total_floats = buffers[0].mDataByteSize as usize / std::mem::size_of::<f32>();
-            // SAFETY: CoreAudio guarantees `mData` is valid for `total_floats` writable `f32`s.
-            let slice = unsafe {
-                std::slice::from_raw_parts_mut(buffers[0].mData.cast::<f32>(), total_floats)
-            };
-            for frame in slice.chunks_mut(ch) {
-                let s = if play_now {
-                    ctx.cons.try_pop().unwrap_or(0.0)
-                } else {
-                    0.0
-                };
+            let b = &mut buffers[0];
+            let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
+            if b.mData.is_null()
+                || (b.mData as usize) % std::mem::align_of::<f32>() != 0
+                || b_floats == 0
+            {
+                return 0;
+            }
+            let ch = (b.mNumberChannels as usize).max(1);
+            let total_frames = b_floats.div_ceil(ch);
+            let mut puller = CallbackUnderrunPuller::begin(
+                ctx.cons.occupied_len(),
+                draining,
+                total_frames,
+                ctx.fade_samples,
+                ctx.last_sample,
+                &mut ctx.jitter_gate,
+                &ctx.underruns,
+            );
+            // SAFETY: `b.mData` is verified non-null and `f32`-aligned, and CoreAudio grants
+            // writable access to `b_floats` `f32` samples for this IOProc.
+            let slice = unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
+            for (frame_idx, frame) in slice.chunks_mut(ch).enumerate() {
+                let s = puller.next_sample(
+                    total_frames - frame_idx,
+                    &mut ctx.cons,
+                    &mut ctx.last_sample,
+                    &mut ctx.jitter_gate,
+                    &ctx.underruns,
+                );
                 for slot in frame.iter_mut() {
                     *slot = s;
                 }
             }
         } else {
-            let n_frames = buffers[0].mDataByteSize as usize / std::mem::size_of::<f32>();
-            for i in 0..n_frames {
-                let s = if play_now {
-                    ctx.cons.try_pop().unwrap_or(0.0)
-                } else {
-                    0.0
-                };
+            // Compute max valid frame count across all non-null, aligned, non-empty buffers.
+            let mut max_frames = 0usize;
+            for b in buffers.iter() {
+                let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
+                if b.mData.is_null()
+                    || (b.mData as usize) % std::mem::align_of::<f32>() != 0
+                    || b_floats == 0
+                {
+                    continue;
+                }
+                let ch = (b.mNumberChannels as usize).max(1);
+                max_frames = max_frames.max(b_floats.div_ceil(ch));
+            }
+            if max_frames == 0 {
+                return 0;
+            }
+
+            let mut puller = CallbackUnderrunPuller::begin(
+                ctx.cons.occupied_len(),
+                draining,
+                max_frames,
+                ctx.fade_samples,
+                ctx.last_sample,
+                &mut ctx.jitter_gate,
+                &ctx.underruns,
+            );
+
+            for frame_idx in 0..max_frames {
+                let s = puller.next_sample(
+                    max_frames - frame_idx,
+                    &mut ctx.cons,
+                    &mut ctx.last_sample,
+                    &mut ctx.jitter_gate,
+                    &ctx.underruns,
+                );
                 for b in buffers.iter_mut() {
-                    // SAFETY: CoreAudio provides each channel buffer with `n_frames` writable `f32`s.
+                    let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
+                    if b.mData.is_null()
+                        || (b.mData as usize) % std::mem::align_of::<f32>() != 0
+                        || b_floats == 0
+                    {
+                        continue;
+                    }
+                    let ch = (b.mNumberChannels as usize).max(1);
+                    let base = frame_idx.saturating_mul(ch);
+                    if base >= b_floats {
+                        continue;
+                    }
+                    let end = base.saturating_add(ch).min(b_floats);
+                    // SAFETY: `b.mData` is verified non-null and `f32`-aligned, and `end <= b_floats`
+                    // keeps every write strictly inside this buffer's own `mDataByteSize`.
                     let slice =
-                        unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), n_frames) };
-                    slice[i] = s;
+                        unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
+                    for slot in &mut slice[base..end] {
+                        *slot = s;
+                    }
                 }
             }
         }
@@ -960,6 +1253,7 @@ mod macos_hal {
             draining: Arc<AtomicBool>,
             underruns: Arc<AtomicUsize>,
         ) -> Result<Self, SonloError> {
+            verify_output_float32_format(writer_id)?;
             let seen_flush_epoch = flush_epoch.load(Ordering::Acquire);
             let ctx_ptr = Box::into_raw(Box::new(StreamWriterCtx {
                 cons,
@@ -968,6 +1262,8 @@ mod macos_hal {
                 draining,
                 jitter_gate: JitterPlaybackGate::for_sample_rate(sample_rate),
                 underruns,
+                fade_samples: fade_samples_for_rate(sample_rate),
+                last_sample: 0.0,
             }));
             let mut io_proc_id: AudioDeviceIOProcID = None;
             // SAFETY: `ctx_ptr` is a valid heap allocation kept alive until `LiveHalWriter::drop`.
@@ -1186,28 +1482,38 @@ impl StreamingVirtualMicPipeline {
                     let mut monitor_stream: Option<cpal::Stream> = None;
                     let mut monitor_pump_thread: Option<std::thread::JoinHandle<()>> = None;
                     let mut mic_to_pump_prod: Option<ringbuf::HeapProd<f32>> = None;
+                    let mut pending_pump_args: Option<(
+                        u32,
+                        u32,
+                        ringbuf::HeapCons<f32>,
+                        ringbuf::HeapProd<f32>,
+                    )> = None;
 
                     let mic_stream = if let Some(mdev) = mic_dev {
                         let mcfg = mdev.default_input_config().map_err(|e| {
                             SonloError::Audio(format!("virtual mic input config failed: {e}"))
                         })?;
-                        let mic_channels = mcfg.channels() as usize;
-                        let mic_rate = mcfg.sample_rate().0;
+                        let mic_channels = (mcfg.channels() as usize).max(1);
+                        let mic_rate =
+                            validate_sample_rate(mcfg.sample_rate().0, "virtual mic input")?;
 
                         if monitor_speakers {
                             if let Some(spk) = host.default_output_device() {
                                 let spk_cfg = spk.default_output_config().map_err(|e| {
                                     SonloError::Audio(format!("default_output_config failed: {e}"))
                                 })?;
-                                let spk_channels = spk_cfg.channels() as usize;
-                                let spk_rate = spk_cfg.sample_rate().0;
+                                let spk_channels = (spk_cfg.channels() as usize).max(1);
+                                let spk_rate = validate_sample_rate(
+                                    spk_cfg.sample_rate().0,
+                                    "speaker monitor output",
+                                )?;
 
                                 // Stage 1 SPSC: virtual mic RT callback -> pump thread
                                 let stage1 = HeapRb::<f32>::new((mic_rate as usize) * 8);
-                                let (s1_prod, mut s1_cons) = stage1.split();
+                                let (s1_prod, s1_cons) = stage1.split();
                                 // Stage 2 SPSC: pump thread -> speaker RT callback
                                 let stage2 = HeapRb::<f32>::new((spk_rate as usize) * 24);
-                                let (mut s2_prod, mut s2_cons) = stage2.split();
+                                let (s2_prod, mut s2_cons) = stage2.split();
 
                                 let mflush_spk = Arc::clone(&flush_epoch);
                                 let mut seen_mflush_spk = mflush_spk.load(Ordering::Acquire);
@@ -1239,60 +1545,14 @@ impl StreamingVirtualMicPipeline {
                                     SonloError::Audio(format!("speaker monitor play failed: {e}"))
                                 })?;
 
-                                // Background pump thread handles stateful anti-aliased resampling
-                                // (e.g. Virtual Mic 48 kHz -> AirPods HFP 24 kHz) completely off
-                                // CoreAudio's real-time threads.
-                                let stop_flag = Arc::clone(&monitor_pump_stop);
-                                let flush_pump = Arc::clone(&flush_epoch);
-                                let pending_counter = Arc::clone(&monitor_pending_samples);
-                                let handle = std::thread::Builder::new()
-                                    .name("sonlo-spk-monitor-pump".into())
-                                    .spawn(move || {
-                                        let mut rs =
-                                            StreamingMonoResampler::new(mic_rate, spk_rate);
-                                        let mut seen_epoch = flush_pump.load(Ordering::Acquire);
-                                        let mut scratch = Vec::<f32>::with_capacity(2048);
-                                        while !stop_flag.load(Ordering::Acquire) {
-                                            let cur_epoch = flush_pump.load(Ordering::Acquire);
-                                            if cur_epoch != seen_epoch {
-                                                seen_epoch = cur_epoch;
-                                                while s1_cons.try_pop().is_some() {}
-                                                rs.reset();
-                                                pending_counter.store(0, Ordering::Relaxed);
-                                            }
-                                            scratch.clear();
-                                            while let Some(s) = s1_cons.try_pop() {
-                                                scratch.push(s);
-                                                if scratch.len() >= 2048 {
-                                                    break;
-                                                }
-                                            }
-                                            if scratch.is_empty() {
-                                                std::thread::sleep(Duration::from_millis(4));
-                                            } else {
-                                                let out = rs.push(&scratch);
-                                                for s in out {
-                                                    let _ = s2_prod.try_push(s);
-                                                }
-                                            }
-                                            pending_counter.store(
-                                                s1_cons.occupied_len() + s2_prod.occupied_len(),
-                                                Ordering::Relaxed,
-                                            );
-                                        }
-                                    })
-                                    .map_err(|e| {
-                                        SonloError::Audio(format!(
-                                            "failed to spawn speaker monitor pump thread: {e}"
-                                        ))
-                                    })?;
-
                                 mic_to_pump_prod = Some(s1_prod);
                                 monitor_stream = Some(stream);
-                                monitor_pump_thread = Some(handle);
+                                pending_pump_args = Some((mic_rate, spk_rate, s1_cons, s2_prod));
                             }
                         }
 
+                        // Build and start `mic_stream` BEFORE spawning `monitor_pump_thread` so
+                        // any early failure here cannot leak a detached background thread.
                         let cap_count = Arc::clone(&loopback_captured_samples);
                         let peak_bits = Arc::clone(&loopback_peak_bits);
                         let s = mdev
@@ -1349,6 +1609,69 @@ impl StreamingVirtualMicPipeline {
                         s.play().map_err(|e| {
                             SonloError::Audio(format!("virtual mic stream play failed: {e}"))
                         })?;
+
+                        if let Some((mic_rate, spk_rate, mut s1_cons, mut s2_prod)) =
+                            pending_pump_args.take()
+                        {
+                            // Background pump thread handles stateful anti-aliased resampling
+                            // (e.g. Virtual Mic 48 kHz -> AirPods HFP 24 kHz) completely off
+                            // CoreAudio's real-time threads.
+                            let stop_flag = Arc::clone(&monitor_pump_stop);
+                            let flush_pump = Arc::clone(&flush_epoch);
+                            let pending_counter = Arc::clone(&monitor_pending_samples);
+                            let handle = std::thread::Builder::new()
+                                .name("sonlo-spk-monitor-pump".into())
+                                .spawn(move || {
+                                    let mut rs = StreamingMonoResampler::new(mic_rate, spk_rate);
+                                    let mut seen_epoch = flush_pump.load(Ordering::Acquire);
+                                    let mut scratch = Vec::<f32>::with_capacity(2048);
+                                    while !stop_flag.load(Ordering::Acquire) {
+                                        let cur_epoch = flush_pump.load(Ordering::Acquire);
+                                        if cur_epoch != seen_epoch {
+                                            seen_epoch = cur_epoch;
+                                            while s1_cons.try_pop().is_some() {}
+                                            rs.reset();
+                                            pending_counter.store(0, Ordering::Relaxed);
+                                        }
+                                        scratch.clear();
+                                        while let Some(sample) = s1_cons.try_pop() {
+                                            scratch.push(sample);
+                                            if scratch.len() >= 2048 {
+                                                break;
+                                            }
+                                        }
+                                        if scratch.is_empty() {
+                                            std::thread::sleep(Duration::from_millis(4));
+                                        } else {
+                                            let epoch_before = seen_epoch;
+                                            let out = rs.push(&scratch);
+                                            // Re-check flush epoch before pushing resampled audio
+                                            // into stage 2 so barge-in flushed samples never leak.
+                                            let epoch_after = flush_pump.load(Ordering::Acquire);
+                                            if epoch_after != epoch_before {
+                                                seen_epoch = epoch_after;
+                                                while s1_cons.try_pop().is_some() {}
+                                                rs.reset();
+                                                pending_counter.store(0, Ordering::Relaxed);
+                                                continue;
+                                            }
+                                            for sample in out {
+                                                let _ = s2_prod.try_push(sample);
+                                            }
+                                        }
+                                        pending_counter.store(
+                                            s1_cons.occupied_len() + s2_prod.occupied_len(),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                })
+                                .map_err(|e| {
+                                    SonloError::Audio(format!(
+                                        "failed to spawn speaker monitor pump thread: {e}"
+                                    ))
+                                })?;
+                            monitor_pump_thread = Some(handle);
+                        }
                         Some(s)
                     } else {
                         None
@@ -1390,8 +1713,9 @@ impl StreamingVirtualMicPipeline {
                 let spk_cfg = spk
                     .default_output_config()
                     .map_err(|e| SonloError::Audio(format!("default_output_config failed: {e}")))?;
-                let spk_channels = spk_cfg.channels() as usize;
-                let spk_rate = spk_cfg.sample_rate().0;
+                let spk_channels = (spk_cfg.channels() as usize).max(1);
+                let spk_rate =
+                    validate_sample_rate(spk_cfg.sample_rate().0, "direct speaker output")?;
                 let rb = HeapRb::<f32>::new((spk_rate as usize) * 24);
                 let (prod, mut cons) = rb.split();
                 let flush_cb = Arc::clone(&flush_epoch);
@@ -1399,6 +1723,8 @@ impl StreamingVirtualMicPipeline {
                 let underruns_cb = Arc::clone(&output_underruns);
                 let mut seen_flush = flush_cb.load(Ordering::Acquire);
                 let mut jitter_gate = JitterPlaybackGate::for_sample_rate(spk_rate);
+                let fade_samples = fade_samples_for_rate(spk_rate);
+                let mut last_sample = 0.0_f32;
                 let stream = spk
                     .build_output_stream(
                         &spk_cfg.into(),
@@ -1408,18 +1734,27 @@ impl StreamingVirtualMicPipeline {
                                 seen_flush = cur_epoch;
                                 while cons.try_pop().is_some() {}
                                 jitter_gate.reset();
+                                last_sample = 0.0;
                             }
-                            let (play_now, underrun) = jitter_gate
-                                .should_play(cons.occupied_len(), drain_cb.load(Ordering::Acquire));
-                            if underrun {
-                                underruns_cb.fetch_add(1, Ordering::Relaxed);
-                            }
-                            for frame in buf.chunks_mut(spk_channels) {
-                                let s = if play_now {
-                                    cons.try_pop().unwrap_or(0.0)
-                                } else {
-                                    0.0
-                                };
+                            let total_frames = buf.len().div_ceil(spk_channels);
+                            let draining = drain_cb.load(Ordering::Acquire);
+                            let mut puller = CallbackUnderrunPuller::begin(
+                                cons.occupied_len(),
+                                draining,
+                                total_frames,
+                                fade_samples,
+                                last_sample,
+                                &mut jitter_gate,
+                                &underruns_cb,
+                            );
+                            for (frame_idx, frame) in buf.chunks_mut(spk_channels).enumerate() {
+                                let s = puller.next_sample(
+                                    total_frames - frame_idx,
+                                    &mut cons,
+                                    &mut last_sample,
+                                    &mut jitter_gate,
+                                    &underruns_cb,
+                                );
                                 for ch in frame.iter_mut() {
                                     *ch = s;
                                 }
@@ -1493,9 +1828,9 @@ impl StreamingVirtualMicPipeline {
         if samples.is_empty() {
             return;
         }
-        // Active audio is streaming: keep jitter gate armed for cold starts (does not pause
-        // already-primed playback).
-        self.turn_draining.store(false, Ordering::Release);
+        // Capture flush epoch BEFORE resampling so any concurrent `flush_barge_in` invalidates
+        // this in-flight resampled chunk before it can be pushed into `out_prod`.
+        let epoch = self.flush_epoch.load(Ordering::Acquire);
         let resampled = if src_rate == self.output_sample_rate {
             samples.to_vec()
         } else if let Ok(mut rs_guard) = self.out_resampler.lock() {
@@ -1512,14 +1847,24 @@ impl StreamingVirtualMicPipeline {
         if resampled.is_empty() {
             return;
         }
-        self.pushed_samples
-            .fetch_add(resampled.len(), Ordering::Relaxed);
         if let Some(prod) = &self.out_prod {
             if let Ok(mut guard) = prod.lock() {
+                if self.flush_epoch.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                // Active audio is streaming: keep jitter gate armed for cold starts (does not
+                // pause already-primed playback).
+                self.turn_draining.store(false, Ordering::Release);
+                self.pushed_samples
+                    .fetch_add(resampled.len(), Ordering::Relaxed);
                 for s in resampled {
                     let _ = guard.try_push(s);
                 }
             }
+        } else if self.flush_epoch.load(Ordering::Acquire) == epoch {
+            self.turn_draining.store(false, Ordering::Release);
+            self.pushed_samples
+                .fetch_add(resampled.len(), Ordering::Relaxed);
         }
     }
 
@@ -1532,6 +1877,7 @@ impl StreamingVirtualMicPipeline {
     /// Flushes residual resampler tail at turn boundary and appends a short silence separator
     /// (in ms) into the FIFO output buffer so sequential turns sound natural and crisp.
     pub fn finish_turn_boundary(&self, pause_ms: u32) {
+        let epoch = self.flush_epoch.load(Ordering::Acquire);
         let mut flushed = Vec::new();
         if let Ok(mut rs_guard) = self.out_resampler.lock() {
             if let Some(rs) = rs_guard.as_mut() {
@@ -1540,10 +1886,13 @@ impl StreamingVirtualMicPipeline {
         }
         let pause_samples = (self.output_sample_rate as usize * pause_ms as usize) / 1000;
         let total_len = flushed.len() + pause_samples;
-        if total_len > 0 {
-            self.pushed_samples.fetch_add(total_len, Ordering::Relaxed);
-            if let Some(prod) = &self.out_prod {
-                if let Ok(mut guard) = prod.lock() {
+        if let Some(prod) = &self.out_prod {
+            if let Ok(mut guard) = prod.lock() {
+                if self.flush_epoch.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                if total_len > 0 {
+                    self.pushed_samples.fetch_add(total_len, Ordering::Relaxed);
                     for s in flushed {
                         let _ = guard.try_push(s);
                     }
@@ -1551,19 +1900,32 @@ impl StreamingVirtualMicPipeline {
                         let _ = guard.try_push(0.0);
                     }
                 }
+                // Release jitter pre-buffer immediately in case this was a short utterance (<120 ms).
+                self.turn_draining.store(true, Ordering::Release);
             }
+        } else if self.flush_epoch.load(Ordering::Acquire) == epoch {
+            if total_len > 0 {
+                self.pushed_samples.fetch_add(total_len, Ordering::Relaxed);
+            }
+            self.turn_draining.store(true, Ordering::Release);
         }
-        // Release jitter pre-buffer immediately in case this was a short utterance (<120 ms).
-        self.turn_draining.store(true, Ordering::Release);
     }
 
-    /// Instant safety cutoff (TR19): bumps monotonic `flush_epoch` so EVERY output consumer
-    /// (HAL writer, speaker monitor, direct speaker fallback) independently discards queued
-    /// audio without racing on a single cleared boolean flag.
+    /// Instant safety cutoff (TR19): bumps monotonic `flush_epoch` while serialized against
+    /// `out_prod` so EVERY output consumer (HAL writer, speaker monitor, direct speaker fallback)
+    /// independently discards queued audio and no in-flight `push_f32_mono` / `finish_turn_boundary`
+    /// can race stale samples into the ring after the cutoff.
     pub fn flush_barge_in(&self) {
         if let Ok(mut rs_guard) = self.out_resampler.lock() {
             if let Some(rs) = rs_guard.as_mut() {
                 rs.reset();
+            }
+        }
+        if let Some(prod) = &self.out_prod {
+            if let Ok(_guard) = prod.lock() {
+                self.turn_draining.store(false, Ordering::Release);
+                self.flush_epoch.fetch_add(1, Ordering::AcqRel);
+                return;
             }
         }
         self.turn_draining.store(false, Ordering::Release);
@@ -1637,5 +1999,57 @@ mod tests {
         assert!((upsampled[0] - 0.0).abs() < 1e-6);
         assert!((upsampled[1] - 0.5).abs() < 1e-6);
         assert!((upsampled[2] - 1.0).abs() < 1e-6);
+    }
+
+    /// [TC-AUD-026] [TR20]
+    #[test]
+    fn callback_underrun_puller_detects_mid_callback_underrun_and_fades_smoothly() {
+        let rb = HeapRb::<f32>::new(512);
+        let (mut prod, mut cons) = rb.split();
+        for _ in 0..100 {
+            let _ = prod.try_push(1.0);
+        }
+
+        let mut gate = JitterPlaybackGate::with_thresholds(64, 64);
+        let underruns = AtomicUsize::new(0);
+        let mut last_sample = 0.0_f32;
+        let total_frames = 256;
+        let fade_samples = 32;
+
+        let mut puller = CallbackUnderrunPuller::begin(
+            cons.occupied_len(),
+            false,
+            total_frames,
+            fade_samples,
+            last_sample,
+            &mut gate,
+            &underruns,
+        );
+        assert!(gate.is_primed());
+
+        let mut out = Vec::with_capacity(total_frames);
+        for frame_idx in 0..total_frames {
+            let s = puller.next_sample(
+                total_frames - frame_idx,
+                &mut cons,
+                &mut last_sample,
+                &mut gate,
+                &underruns,
+            );
+            out.push(s);
+        }
+
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        assert!(
+            !gate.is_primed(),
+            "mid-callback underrun must unprime JitterPlaybackGate"
+        );
+        assert!(out[..100].iter().all(|&v| (v - 1.0).abs() < 1e-6));
+        // Fade region (frames 100..132) decreases monotonically to 0.0
+        for w in out[100..132].windows(2) {
+            assert!(w[0] > w[1], "fade must decrease monotonically: {w:?}");
+        }
+        assert!((out[131] - 0.0).abs() < 1e-6);
+        assert!(out[132..].iter().all(|&v| v == 0.0));
     }
 }

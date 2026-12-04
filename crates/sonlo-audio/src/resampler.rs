@@ -18,15 +18,29 @@ pub struct StreamingMonoResampler {
     chunk_size_in: usize,
     resampler: Option<SincFixedIn<f32>>,
     input_accum: Vec<f32>,
+    read_pos: usize,
+    has_pushed: bool,
+    invalid_rates: bool,
 }
 
 impl StreamingMonoResampler {
     /// Creates a new stateful mono resampler from `src_rate` to `dst_rate`.
     /// When `src_rate == dst_rate`, operates as a zero-overhead passthrough.
+    /// Zero rates or extreme ratios outside `[1/32, 32]` degrade safely to a no-op without OOM.
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
         let chunk_size_in = ((src_rate as usize) / 50).clamp(160, 2048); // ~20 ms blocks
-        let resampler = if src_rate > 0 && dst_rate > 0 && src_rate != dst_rate {
-            Some(Self::build_sinc(src_rate, dst_rate, chunk_size_in))
+        let mut invalid_rates = if src_rate == 0 || dst_rate == 0 {
+            true
+        } else {
+            let ratio = f64::from(dst_rate) / f64::from(src_rate);
+            !(1.0 / 32.0..=32.0).contains(&ratio)
+        };
+        let resampler = if !invalid_rates && src_rate != dst_rate {
+            let built = Self::try_build_sinc(src_rate, dst_rate, chunk_size_in);
+            if built.is_none() {
+                invalid_rates = true;
+            }
+            built
         } else {
             None
         };
@@ -36,10 +50,17 @@ impl StreamingMonoResampler {
             chunk_size_in,
             resampler,
             input_accum: Vec::with_capacity(chunk_size_in * 2),
+            read_pos: 0,
+            has_pushed: false,
+            invalid_rates,
         }
     }
 
-    fn build_sinc(src_rate: u32, dst_rate: u32, chunk_size_in: usize) -> SincFixedIn<f32> {
+    fn try_build_sinc(
+        src_rate: u32,
+        dst_rate: u32,
+        chunk_size_in: usize,
+    ) -> Option<SincFixedIn<f32>> {
         let params = SincInterpolationParameters {
             sinc_len: 64,
             f_cutoff: 0.92,
@@ -48,8 +69,7 @@ impl StreamingMonoResampler {
             window: WindowFunction::BlackmanHarris2,
         };
         let ratio = f64::from(dst_rate) / f64::from(src_rate);
-        SincFixedIn::<f32>::new(ratio, 1.05, params, chunk_size_in, 1)
-            .expect("valid SincFixedIn resampler parameters")
+        SincFixedIn::<f32>::new(ratio, 1.05, params, chunk_size_in, 1).ok()
     }
 
     pub fn src_rate(&self) -> u32 {
@@ -62,9 +82,10 @@ impl StreamingMonoResampler {
 
     /// Pushes arbitrary-length mono `f32` samples and returns all newly resampled output frames.
     pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
-        if samples.is_empty() {
+        if samples.is_empty() || self.invalid_rates {
             return Vec::new();
         }
+        self.has_pushed = true;
         let Some(ref mut rs) = self.resampler else {
             return samples.to_vec();
         };
@@ -72,12 +93,26 @@ impl StreamingMonoResampler {
         self.input_accum.extend_from_slice(samples);
         let mut out = Vec::new();
 
-        while self.input_accum.len() >= self.chunk_size_in {
-            let block: Vec<f32> = self.input_accum.drain(..self.chunk_size_in).collect();
+        while self.input_accum.len().saturating_sub(self.read_pos) >= self.chunk_size_in {
+            let end = self.read_pos + self.chunk_size_in;
+            let block = &self.input_accum[self.read_pos..end];
+            self.read_pos = end;
             if let Ok(resampled) = rs.process(&[block], None) {
                 if let Some(mono) = resampled.into_iter().next() {
                     out.extend_from_slice(&mono);
                 }
+            }
+        }
+
+        if self.read_pos > 0 {
+            if self.read_pos >= self.input_accum.len() {
+                self.input_accum.clear();
+                self.read_pos = 0;
+            } else if self.read_pos >= self.chunk_size_in * 4 {
+                let rem = self.input_accum.len() - self.read_pos;
+                self.input_accum.copy_within(self.read_pos.., 0);
+                self.input_accum.truncate(rem);
+                self.read_pos = 0;
             }
         }
         out
@@ -86,20 +121,28 @@ impl StreamingMonoResampler {
     /// Flushes any residual buffered samples and filter delay tail at turn end, trimming extra
     /// zero-padding added by `rubato::process_partial`, then resets internal state cleanly.
     pub fn flush(&mut self) -> Vec<f32> {
+        if !self.has_pushed || self.invalid_rates {
+            self.input_accum.clear();
+            self.read_pos = 0;
+            self.has_pushed = false;
+            return Vec::new();
+        }
         let Some(ref mut rs) = self.resampler else {
             self.input_accum.clear();
+            self.read_pos = 0;
+            self.has_pushed = false;
             return Vec::new();
         };
 
-        let rem_len = self.input_accum.len();
+        let rem = &self.input_accum[self.read_pos..];
+        let rem_len = rem.len();
         let delay = rs.output_delay();
         let expected_out = ((rem_len as u64 * u64::from(self.dst_rate))
             .div_ceil(u64::from(self.src_rate))) as usize
             + delay;
 
         let mut out = Vec::new();
-        if !self.input_accum.is_empty() {
-            let rem = std::mem::take(&mut self.input_accum);
+        if !rem.is_empty() {
             if let Ok(resampled) = rs.process_partial(Some(&[rem]), None) {
                 if let Some(mono) = resampled.into_iter().next() {
                     out.extend_from_slice(&mono);
@@ -107,7 +150,7 @@ impl StreamingMonoResampler {
             }
         }
         if out.len() < expected_out {
-            if let Ok(tail) = rs.process_partial::<Vec<f32>>(None, None) {
+            if let Ok(tail) = rs.process_partial::<&[f32]>(None, None) {
                 if let Some(mono) = tail.into_iter().next() {
                     out.extend_from_slice(&mono);
                 }
@@ -118,15 +161,13 @@ impl StreamingMonoResampler {
         out
     }
 
-    /// Discards buffered input and rebuilds filter state so zero samples leak across turns.
+    /// Discards buffered input and resets filter state so zero samples leak across turns.
     pub fn reset(&mut self) {
         self.input_accum.clear();
-        if self.resampler.is_some() {
-            self.resampler = Some(Self::build_sinc(
-                self.src_rate,
-                self.dst_rate,
-                self.chunk_size_in,
-            ));
+        self.read_pos = 0;
+        self.has_pushed = false;
+        if let Some(ref mut rs) = self.resampler {
+            Resampler::reset(rs);
         }
     }
 }
@@ -164,5 +205,23 @@ mod tests {
             silence_out.iter().all(|&s| s.abs() < 1e-6),
             "reset() must clear all prior filter state"
         );
+    }
+
+    /// [TC-AUD-022] [Anti-Aliasing Resampler]
+    #[test]
+    fn resampler_handles_zero_rate_extreme_ratio_and_idle_flush_safely() {
+        // 1. Zero rates & extreme ratios do not panic or OOM
+        for (src, dst) in [(0, 16_000), (48_000, 0), (1, 1_000_000), (1_000_000, 1)] {
+            let mut rs = StreamingMonoResampler::new(src, dst);
+            assert!(rs.push(&[0.5_f32; 512]).is_empty());
+            assert!(rs.flush().is_empty());
+        }
+
+        // 2. Idle flush before any push (and immediately after reset) emits zero samples
+        let mut rs = StreamingMonoResampler::new(24_000, 48_000);
+        assert!(rs.flush().is_empty());
+        let _ = rs.push(&[0.25_f32; 600]);
+        rs.reset();
+        assert!(rs.flush().is_empty());
     }
 }

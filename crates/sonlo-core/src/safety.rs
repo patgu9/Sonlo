@@ -142,7 +142,9 @@ impl SafetyGate {
         self.update_word(|p| {
             p.capture_open = false;
             p.capture_gen = (p.capture_gen.wrapping_add(1)) & (CAPTURE_GEN_MASK as u32);
-            if is_passthrough_live {
+            // Also inspect live atomic `output_mode` so a race with mid-turn disconnect
+            // (`Translating -> PassthroughLive`) still closes passthrough output atomically.
+            if is_passthrough_live || p.output_mode == OutputGateMode::Passthrough {
                 p.safety_gen = p.safety_gen.wrapping_add(1);
                 p.output_mode = OutputGateMode::Silence;
             }
@@ -250,13 +252,18 @@ mod tests {
     fn safety_gate_concurrent_force_close_never_allows_stale_reopen() {
         let gate = Arc::new(SafetyGate::new());
         let (stale_s, stale_c) = gate.snapshot_gens();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
 
         let closer_gate = Arc::clone(&gate);
+        let closer_barrier = Arc::clone(&barrier);
         let closer = thread::spawn(move || {
+            closer_barrier.wait();
             for _ in 0..500 {
                 closer_gate.sync_force_close_all();
             }
         });
+        barrier.wait();
+        let _race_attempt = gate.try_open_gate(stale_s, stale_c, true, OutputGateMode::Passthrough);
         closer.join().expect("closer thread panicked");
 
         assert_eq!(gate.safety_gen(), stale_s + 500);
@@ -264,6 +271,15 @@ mod tests {
             gate.try_open_gate(stale_s, stale_c, true, OutputGateMode::Passthrough),
             Err(GateOpenRejected::StaleSafetyGen)
         );
+        assert_eq!(gate.output_mode(), OutputGateMode::Silence);
+        assert!(!gate.is_capture_open());
+
+        // Racing sync_on_ptt_up(false) after Translating -> PassthroughLive must still silence output.
+        let (s2, c2) = gate.snapshot_gens();
+        gate.try_open_gate(s2, c2, true, OutputGateMode::Passthrough)
+            .expect("open passthrough");
+        let (s3, _c3) = gate.sync_on_ptt_up(false);
+        assert_eq!(s3, s2 + 1);
         assert_eq!(gate.output_mode(), OutputGateMode::Silence);
         assert!(!gate.is_capture_open());
     }

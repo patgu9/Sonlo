@@ -48,9 +48,8 @@ impl AudioBackend for CpalAudioBackend {
     fn refresh_devices(&self) -> AudioDeviceSnapshot {
         let raw = devices::enumerate_cpal_input_devices();
         let qualified = devices::qualify_input_devices(&raw, &self.manifest);
-        let virtual_mic_ready = raw.iter().any(|d| {
-            d.uid == self.manifest.main_device_uid || d.name == self.manifest.visible_device_name
-        });
+        let virtual_mic_ready =
+            virtual_mic::inspect_virtual_mic_driver(&self.manifest).tr24_isolation_passed;
 
         AudioDeviceSnapshot {
             physical_mics: qualified

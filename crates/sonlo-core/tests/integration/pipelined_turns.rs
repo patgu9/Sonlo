@@ -3,7 +3,7 @@ use std::time::Duration;
 use sonlo_core::state_machine::{CoreAction, CoreEvent, CoreStateMachine};
 use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
-use crate::common::boot_to_ready;
+use crate::common::{boot_to_ready, ready_preflight};
 
 /// [TC-CORE-020] [F3-AC4] [F3-E5] [TR20]
 #[test]
@@ -51,6 +51,20 @@ fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override()
         a,
         CoreAction::AbortDownlinkTurn { .. } | CoreAction::InvalidateTranslatorTurn { .. }
     )));
+
+    // SetupComplete arriving for pipelined fresh conn2 during Translating MUST NOT self-destruct!
+    let setup2_actions = sm.handle_event(
+        CoreEvent::SetupComplete {
+            conn_gen: conn2,
+            lang_ver: sm.active_lang_ver(),
+            preflight_recheck: ready_preflight(),
+        },
+        Duration::from_millis(1650),
+    );
+    assert!(!setup2_actions
+        .iter()
+        .any(|a| matches!(a, CoreAction::CloseConnection { conn_gen } if *conn_gen == conn2)));
+    assert_eq!(sm.active_conn_gen(), Some(conn2));
 
     // Late Turn 1 transcript stays on Turn 1; Turn 2 transcript opens its own entry.
     let _ = sm.handle_event(

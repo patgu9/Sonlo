@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Pre-commit hook for Sonlo.
+# Enable locally with: git config core.hooksPath .githooks
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+exec "${ROOT}/scripts/lint.sh"

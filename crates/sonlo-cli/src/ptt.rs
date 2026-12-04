@@ -1,0 +1,1644 @@
+//! Phase 0 Interactive & Signal-Driven Full-Chain CLI PTT Simulator (`sonlo-cli ptt`).
+//!
+//! Exercises the complete real-time Sonlo pipeline end-to-end (Solution A: non-interrupting
+//! pipelined dual-connection turns + ordered FIFO playback):
+//! - Physical mic capture (`cpal` lock-free SPSC ring buffer) or `--input-wav`
+//!   -> stateful anti-aliased `StreamingMonoResampler` (`rubato::SincFixedIn` -> 16 kHz)
+//!   -> `RollingPreRollEngine` (300 ms pre-roll + onset gate)
+//! - `CoreStateMachine` (7 canonical states, non-interrupting `DetachTailForDrain`) + `SafetyGate`
+//! - Isolated per-turn `AiLiveClient` connections with zero-cost background pre-warm + proactive
+//!   105 s idle refresh (eliminates cross-turn context/tail bleed and `turn_gen` misattribution)
+//! - `OrderedTurnAudioQueue` -> `StreamingVirtualMicPipeline` (hidden `Sonlo Virtual Mic Writer`
+//!   -> visible `Sonlo Virtual Mic` -> optional live `--monitor-speakers` audible feedback)
+//! - Spacebar hold/toggle hotkeys (raw TTY) + Unix signals (`SIGUSR1` PTT Down, `SIGUSR2` PTT Up,
+//!   `SIGHUP` Lock Screen forced release, `SIGINT`/`SIGTERM` clean exit).
+
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::HeapRb;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
+
+use sonlo_ai::client::{
+    AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode, DEFAULT_LIVE_WS_URL,
+};
+use sonlo_ai::protocol::DEFAULT_LIVE_TRANSLATE_MODEL;
+use sonlo_audio::cutoff::OrderedTurnAudioQueue;
+use sonlo_audio::devices::enumerate_cpal_input_devices;
+use sonlo_audio::devices::qualify_input_devices;
+use sonlo_audio::manifest::load_device_manifest;
+use sonlo_audio::preroll::{PreRollConfig, RollingPreRollEngine, SpeechDecision};
+use sonlo_audio::resampler::StreamingMonoResampler;
+use sonlo_audio::virtual_mic::{
+    inspect_virtual_mic_driver, pcm16_to_f32, StreamingVirtualMicPipeline,
+};
+use sonlo_audio::wav::{read_pcm16_wav, write_pcm16_wav};
+use sonlo_core::state_machine::{CoreEvent, CoreStateMachine, ModelConfigInput, PreflightInput};
+use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
+use sonlo_core::transcript::merge_transcription_fragment;
+use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
+
+use crate::mock_server::{spawn_local_mock, MockBehavior};
+use crate::probes::load_provider_api_key;
+use sonlo_ai::credentials::resolve_setting;
+
+/// Main PTT event-loop driver tick interval (ms), aligned with `StreamingMonoResampler` (20 ms)
+/// and `PreRollConfig::default_16k().chunk_ms` (40 ms) to minimize uplink packing latency.
+const PTT_TICK_MS: u64 = 20;
+/// 16 kHz mono samples per driver tick (20 ms = 320 samples).
+const PTT_TICK_SAMPLES_16K: usize = (16_000 * PTT_TICK_MS as usize) / 1000;
+/// Minimum 20 ms comfort-noise flush chunks appended after PTT Up in live mode (90 * 20 ms = 1.8 s)
+/// so the simultaneous translation model's lookahead window always flushes the final words cleanly.
+const LIVE_TAIL_FLUSH_CHUNKS: u32 = 90;
+/// Upper bound on adaptive comfort-noise flush chunks (350 * 20 ms = 7.0 s) while the model is
+/// still actively speaking (prevents premature `audioStreamEnd` truncation on word-order-inverted
+/// translations like ZH->EN where modifiers move to the end of the English sentence).
+const LIVE_TAIL_MAX_FLUSH_CHUNKS: u32 = 350;
+/// Hold `audioStreamEnd` as long as audible translated speech arrived within this window (ms).
+const LIVE_TAIL_SPEECH_ACTIVE_HOLD_MS: u64 = 1200;
+/// Continuous 24 kHz silence duration required after `audioStreamEnd` before declaring tail converged
+/// (1.5 s = 36,000 samples @ 24 kHz; avoids cutting off mid-sentence translation pauses).
+const LIVE_TAIL_SILENCE_CONVERGE_SAMPLES_24K: usize = 36_000;
+/// Short silence separator (ms) written into the FIFO output ring between consecutive turns.
+const INTER_TURN_PAUSE_MS: u32 = 150;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttInputMode {
+    Hold,
+    Toggle,
+}
+
+impl PttInputMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "HOLD (按住空格说话，松开结束)",
+            Self::Toggle => "TOGGLE (按一次空格开始，再按一次结束)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PttCliOptions {
+    pub provider: AiProviderKind,
+    pub model: Option<String>,
+    pub endpoint_url: Option<String>,
+    pub target_lang: String,
+    pub source_lang: Option<String>,
+    pub input_device: Option<String>,
+    pub dump_audio_dir: Option<PathBuf>,
+    pub api_key_file: Option<PathBuf>,
+    pub env_file: Option<PathBuf>,
+    pub mock_local: bool,
+    pub monitor_speakers: bool,
+    pub mode: PttInputMode,
+    pub hold_timeout_ms: u64,
+    pub input_wav: Option<PathBuf>,
+    pub auto_exit_after_turns: Option<usize>,
+}
+
+#[derive(Debug)]
+enum UserControl {
+    PttDown,
+    PttUp,
+    SpaceKeyEvent,
+    ToggleMode,
+    CycleLanguage,
+    SimulateScreenLock,
+    Quit,
+}
+
+/// Multiplexed inbound event tagged with the connection that emitted it.
+#[derive(Debug)]
+struct TaggedServerEvent {
+    conn_gen: u64,
+    event: TranslatorEvent,
+}
+
+/// Result of a background pre-connect task for the next clean per-turn session.
+struct PreconnectReady {
+    conn_gen: u64,
+    lang: String,
+    lang_ver: u64,
+    client: AiLiveClient,
+    connected_at: Instant,
+}
+
+/// Independent per-turn state for both active capture and background draining turns (Solution A).
+struct TurnSession {
+    turn_gen: u64,
+    conn_gen: Option<u64>,
+    client: Option<AiLiveClient>,
+    pending_uplink: VecDeque<Vec<i16>>,
+    sent_any_audio: bool,
+    started_at: Instant,
+    first_audio_latency_ms: Option<u64>,
+    last_audible_audio_at: Option<Instant>,
+    non_silent_downlink_frames: u32,
+    consecutive_silent_samples_24k: usize,
+    tail_silence_chunks_remaining: u32,
+    tail_silence_chunks_sent: u32,
+    tail_end_turn_sent: bool,
+    tail_end_turn_sent_at: Option<Instant>,
+    tail_entered_at: Option<Instant>,
+    input_buf: String,
+    output_buf: String,
+    input_finished: bool,
+    output_finished: bool,
+    dump_in_16k: Vec<i16>,
+    dump_out_24k: Vec<i16>,
+}
+
+impl TurnSession {
+    fn new(turn_gen: u64) -> Self {
+        Self {
+            turn_gen,
+            conn_gen: None,
+            client: None,
+            pending_uplink: VecDeque::new(),
+            sent_any_audio: false,
+            started_at: Instant::now(),
+            first_audio_latency_ms: None,
+            last_audible_audio_at: None,
+            non_silent_downlink_frames: 0,
+            consecutive_silent_samples_24k: 0,
+            tail_silence_chunks_remaining: 0,
+            tail_silence_chunks_sent: 0,
+            tail_end_turn_sent: false,
+            tail_end_turn_sent_at: None,
+            tail_entered_at: None,
+            input_buf: String::new(),
+            output_buf: String::new(),
+            input_finished: false,
+            output_finished: false,
+            dump_in_16k: Vec::new(),
+            dump_out_24k: Vec::new(),
+        }
+    }
+
+    async fn attach_client(
+        &mut self,
+        conn_gen: u64,
+        mut client: AiLiveClient,
+        tx_events: &mpsc::Sender<TaggedServerEvent>,
+    ) {
+        if let Some(mut rx) = client.take_event_receiver() {
+            let tx = tx_events.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if tx
+                        .send(TaggedServerEvent {
+                            conn_gen,
+                            event: ev,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        let _ = client.start_turn(self.turn_gen).await;
+        while let Some(chunk) = self.pending_uplink.pop_front() {
+            if client.send_pcm16_chunk(self.turn_gen, &chunk).await.is_ok() {
+                self.sent_any_audio = true;
+            }
+        }
+        self.conn_gen = Some(conn_gen);
+        self.client = Some(client);
+    }
+
+    async fn send_or_buffer_pcm16(&mut self, pcm16: Vec<i16>, record_dump: bool) {
+        if pcm16.is_empty() {
+            return;
+        }
+        if record_dump {
+            self.dump_in_16k.extend_from_slice(&pcm16);
+        }
+        if let Some(ref client) = self.client {
+            if client.send_pcm16_chunk(self.turn_gen, &pcm16).await.is_ok() {
+                self.sent_any_audio = true;
+            }
+        } else {
+            self.pending_uplink.push_back(pcm16);
+        }
+    }
+}
+
+/// Generates a 20 ms (320 samples @ 16 kHz) ultra-quiet deterministic comfort-noise chunk
+/// (~-84 dBFS, peak ±2 LSB) to flush the model's lookahead window without digital-zero step
+/// discontinuities that can trigger trailing ASR hallucinations.
+fn comfort_flush_chunk_20ms(chunk_idx: u32) -> [i16; PTT_TICK_SAMPLES_16K] {
+    let mut buf = [0i16; PTT_TICK_SAMPLES_16K];
+    let mut state = chunk_idx.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1234;
+    for s in &mut buf {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let r = ((state >> 29) & 0b11) as i16; // 0..=3
+        *s = r - 1; // -1..=+2 LSB (~-84 dBFS, inaudible comfort floor)
+    }
+    buf
+}
+
+/// RAII raw-terminal guard so stdin/stdout terminal flags are always restored on exit.
+struct RawTermGuard {
+    fd: libc::c_int,
+    orig: libc::termios,
+    active: bool,
+}
+
+impl RawTermGuard {
+    fn enable_if_tty() -> Self {
+        let fd = libc::STDIN_FILENO;
+        if !io::stdin().is_terminal() {
+            return Self {
+                fd,
+                // SAFETY: `libc::termios` is a plain C struct; zero-initialization is valid
+                // and `orig` is never read when `active == false`.
+                orig: unsafe { std::mem::zeroed() },
+                active: false,
+            };
+        }
+        // SAFETY: `fd` is `STDIN_FILENO` verified to be a TTY; `orig` and `raw` are valid
+        // stack-allocated `libc::termios` structs passed by pointer to POSIX `tcgetattr`/`tcsetattr`.
+        unsafe {
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, std::ptr::from_mut(&mut orig)) != 0 {
+                return Self {
+                    fd,
+                    orig,
+                    active: false,
+                };
+            }
+            let mut raw = orig;
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_cc[libc::VMIN] = 0;
+            raw.c_cc[libc::VTIME] = 1; // 100 ms read poll timeout
+            if libc::tcsetattr(fd, libc::TCSANOW, std::ptr::from_ref(&raw)) != 0 {
+                return Self {
+                    fd,
+                    orig,
+                    active: false,
+                };
+            }
+            Self {
+                fd,
+                orig,
+                active: true,
+            }
+        }
+    }
+}
+
+impl Drop for RawTermGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: `self.orig` was populated by a successful `tcgetattr` on `self.fd`.
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, std::ptr::from_ref(&self.orig));
+            }
+        }
+    }
+}
+
+fn hud_log(msg: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{msg}");
+    let _ = err.flush();
+}
+
+struct BannerInfo<'a> {
+    pid: u32,
+    provider: AiProviderKind,
+    credential_source: &'a str,
+    model_id: &'a str,
+    source_lang: Option<&'a str>,
+    source_lang_mode: SourceLangDeliveryMode,
+    target_lang: &'a str,
+    mode: PttInputMode,
+    route: &'a str,
+    input_source: &'a str,
+    bluetooth_mic_warning: bool,
+    mock_local: bool,
+    monitor_speakers: bool,
+}
+
+fn print_banner(info: &BannerInfo<'_>) {
+    hud_log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    hud_log("  Sonlo AI — Phase 0 全链路交互式 PTT 模拟测试 (sonlo-cli ptt)");
+    hud_log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    hud_log(&format!("  PID           : {}", info.pid));
+    hud_log(&format!(
+        "  AI Provider   : {} ({}) [key: {}]",
+        if info.mock_local {
+            "local-mock"
+        } else {
+            info.provider.as_str()
+        },
+        info.model_id,
+        info.credential_source
+    ));
+    hud_log(&format!(
+        "  输入语言提示  : {} ({})",
+        info.source_lang.unwrap_or("自动检测"),
+        info.source_lang_mode.label()
+    ));
+    hud_log(&format!("  目标语言      : {}", info.target_lang));
+    hud_log(&format!("  音频输入源    : {}", info.input_source));
+    hud_log(&format!("  音频输出路由  : {}", info.route));
+    hud_log(&format!("  交互模式      : {}", info.mode.label()));
+    hud_log("  播报策略      : 双连接流水线队列 + 120ms 抗抖动起播缓冲（不打断前段输出）");
+    if info.bluetooth_mic_warning && !info.mock_local {
+        hud_log("  蓝牙麦提示    : ⚠️ 当前输入为蓝牙 HFP 麦克风（<=24kHz），易导致音质压缩与切 HFP 卡顿；");
+        hud_log("                  建议用 --input-device \"MacBook Pro\" 拾音，同时保持耳机 48kHz A2DP 听译音");
+    }
+    if info.monitor_speakers && !info.mock_local {
+        hud_log("  回声提示      : ⚠️ 已开启扬声器监听，请佩戴耳机以避免外放译音被麦克风二次拾入");
+    }
+    hud_log("  快捷键 (TTY)  : [Space] 说话  |  [m] 切换 Hold/Toggle  |  [l] 切换语言  |  [x] 模拟锁屏  |  [q] 退出");
+    hud_log(&format!(
+        "  Unix 信号     : kill -USR1 {} (按下说话) | kill -USR2 {} (松开结束) | kill -HUP {} (模拟锁屏) | Ctrl+C 退出",
+        info.pid, info.pid, info.pid
+    ));
+    hud_log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+}
+
+fn dump_turn_audio_if_enabled(dir: Option<&PathBuf>, turn: &TurnSession) {
+    let Some(dir) = dir else {
+        return;
+    };
+    if !turn.dump_in_16k.is_empty() {
+        let p = dir.join(format!("turn_{}_in_16k.wav", turn.turn_gen));
+        if let Err(e) = write_pcm16_wav(&p, 16_000, &turn.dump_in_16k) {
+            tracing::warn!(error = %e, path = %p.display(), "failed to dump turn input WAV");
+        }
+    }
+    if !turn.dump_out_24k.is_empty() {
+        let p = dir.join(format!("turn_{}_out_24k.wav", turn.turn_gen));
+        if let Err(e) = write_pcm16_wav(&p, 24_000, &turn.dump_out_24k) {
+            tracing::warn!(error = %e, path = %p.display(), "failed to dump turn output WAV");
+        }
+    }
+}
+
+/// Completes `done_tg` in `playback_queue` and flushes turn boundaries on `output_pipeline`
+/// ONLY when `done_tg` (or any newly-unblocked already-completed follower) was the active head
+/// streaming into `output_pipeline`. Prevents an early-completing Turn N+1 from flushing/resetting
+/// Turn N's live resampler mid-sentence!
+fn flush_completed_turn_to_output(
+    done_tg: u64,
+    has_follower: bool,
+    playback_queue: &mut OrderedTurnAudioQueue,
+    output_pipeline: &StreamingVirtualMicPipeline,
+) {
+    let was_head = playback_queue.head_turn_gen() == Some(done_tg);
+    let unblocked = playback_queue.mark_turn_complete(done_tg);
+
+    if was_head {
+        let followed_by_audio = !unblocked.is_empty() || has_follower;
+        output_pipeline.finish_turn_boundary(if followed_by_audio {
+            INTER_TURN_PAUSE_MS
+        } else {
+            0
+        });
+    }
+
+    let current_head = playback_queue.head_turn_gen();
+    let total_unblocked = unblocked.len();
+    for (idx, (next_tg, chunks)) in unblocked.into_iter().enumerate() {
+        if !chunks.is_empty() {
+            hud_log(&format!(
+                "[译音] ▶️ 前段 turn={done_tg} 播报完成，无缝衔接播放 turn={next_tg}（{} 个缓冲分片）",
+                chunks.len()
+            ));
+            for ch in chunks {
+                output_pipeline.push_pcm24k_mono(&ch);
+            }
+        }
+        // If `next_tg` had ALREADY completed while queued (so it was popped and is no longer head),
+        // flush its resampler boundary cleanly before the next turn (or final drain).
+        let next_already_completed = current_head != Some(next_tg);
+        if next_already_completed {
+            let more_follow = idx + 1 < total_unblocked || current_head.is_some() || has_follower;
+            output_pipeline.finish_turn_boundary(if more_follow { INTER_TURN_PAUSE_MS } else { 0 });
+        }
+    }
+
+    if !has_follower && playback_queue.is_empty() {
+        output_pipeline.mark_turn_draining();
+    }
+}
+
+fn spawn_preconnect_task(
+    conn_gen: u64,
+    lang: String,
+    lang_ver: u64,
+    api_key: String,
+    cfg: AiClientConfig,
+) -> oneshot::Receiver<Result<PreconnectReady, String>> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let res = AiLiveClient::connect_ready(
+            conn_gen,
+            lang_ver,
+            Zeroizing::new(api_key),
+            cfg,
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|(client, _mode)| PreconnectReady {
+            conn_gen,
+            lang,
+            lang_ver,
+            client,
+            connected_at: Instant::now(),
+        })
+        .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
+    // Register control channel & Unix signal handlers IMMEDIATELY so early SIGUSR1/SIGUSR2
+    // signals never terminate the process with default Unix signal disposition.
+    let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<UserControl>(64);
+    {
+        let tx_sig = tx_ctrl.clone();
+        let mut s_usr1 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
+        let mut s_usr2 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).ok();
+        let mut s_hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        let mut s_term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut s_int =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = async { if let Some(ref mut s) = s_usr1 { s.recv().await } else { std::future::pending().await } } => {
+                        let _ = tx_sig.send(UserControl::PttDown).await;
+                    }
+                    _ = async { if let Some(ref mut s) = s_usr2 { s.recv().await } else { std::future::pending().await } } => {
+                        let _ = tx_sig.send(UserControl::PttUp).await;
+                    }
+                    _ = async { if let Some(ref mut s) = s_hup { s.recv().await } else { std::future::pending().await } } => {
+                        let _ = tx_sig.send(UserControl::SimulateScreenLock).await;
+                    }
+                    _ = async { if let Some(ref mut s) = s_term { s.recv().await } else { std::future::pending().await } } => {
+                        let _ = tx_sig.send(UserControl::Quit).await;
+                        break;
+                    }
+                    _ = async { if let Some(ref mut s) = s_int { s.recv().await } else { std::future::pending().await } } => {
+                        let _ = tx_sig.send(UserControl::Quit).await;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let resolved_key = load_provider_api_key(
+        opts.provider,
+        opts.api_key_file.as_ref(),
+        opts.env_file.as_ref(),
+        opts.mock_local,
+    )?;
+    let api_key = resolved_key.key;
+    let credential_source = resolved_key.source.label();
+    let model_id = opts
+        .model
+        .clone()
+        .or_else(|| resolve_setting("SONLO_AI_MODEL", opts.env_file.as_deref()))
+        .unwrap_or_else(|| DEFAULT_LIVE_TRANSLATE_MODEL.to_string());
+    let endpoint_url = if opts.mock_local {
+        spawn_local_mock(MockBehavior::NormalEchoAndTranscribe).await?
+    } else {
+        opts.endpoint_url
+            .clone()
+            .or_else(|| resolve_setting("SONLO_AI_ENDPOINT_URL", opts.env_file.as_deref()))
+            .unwrap_or_else(|| DEFAULT_LIVE_WS_URL.to_string())
+    };
+
+    let manifest = load_device_manifest()?;
+    let driver_inspection = inspect_virtual_mic_driver(&manifest);
+    let raw_inputs = enumerate_cpal_input_devices();
+    let qualified = qualify_input_devices(&raw_inputs, &manifest);
+
+    if let Some(ref dir) = opts.dump_audio_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create --dump-audio-dir {}", dir.display()))?;
+    }
+
+    // Prepare audio input source FIRST (before opening output monitor stream!) so that if the
+    // selected physical mic is a Bluetooth HFP device (e.g. AirPods Max), macOS CoreAudio settles
+    // its HFP/A2DP output sample rate BEFORE StreamingVirtualMicPipeline queries default_output_config().
+    let scripted_wav_16k: Option<Vec<f32>> = if let Some(ref wav_path) = opts.input_wav {
+        let (sr, pcm16) = read_pcm16_wav(wav_path)?;
+        let f32_samples = pcm16_to_f32(&pcm16);
+        Some(if sr == 16_000 {
+            f32_samples
+        } else {
+            let mut rs = StreamingMonoResampler::new(sr, 16_000);
+            let mut out = rs.push(&f32_samples);
+            out.extend(rs.flush());
+            out
+        })
+    } else {
+        None
+    };
+
+    let mic_capture_active = Arc::new(AtomicBool::new(false));
+    let mut mic_cons: Option<ringbuf::HeapCons<f32>> = None;
+    let mut uplink_resampler: Option<StreamingMonoResampler> = None;
+    let mut input_source_label = String::from("synthetic (fallback)");
+    let mut bluetooth_mic_warning = false;
+    let mut mic_stream: Option<cpal::Stream> = None;
+
+    if let Some(ref wav_path) = opts.input_wav {
+        input_source_label = format!("WAV file ({})", wav_path.display());
+    } else if !opts.mock_local {
+        let host = cpal::default_host();
+        let chosen_dev = if let Some(ref filter) = opts.input_device {
+            let needle = filter.to_ascii_lowercase();
+            let found = host.input_devices().ok().and_then(|mut it| {
+                it.find(|d| {
+                    d.name().is_ok_and(|n| {
+                        n != manifest.visible_device_name
+                            && n != manifest.hidden_writer_name
+                            && n.to_ascii_lowercase().contains(&needle)
+                    })
+                })
+            });
+            if found.is_none() {
+                let avail: Vec<String> = qualified
+                    .physical_mics
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                anyhow::bail!(
+                    "no physical input device matching --input-device '{filter}'. Available: {avail:?}"
+                );
+            }
+            found
+        } else {
+            host.default_input_device()
+        };
+
+        if let Some(dev) = chosen_dev {
+            let dev_name = dev.name().unwrap_or_else(|_| "unknown".into());
+            let cfg = dev.default_input_config()?;
+            let channels = cfg.channels() as usize;
+            let sr = cfg.sample_rate().0;
+            let rb = HeapRb::<f32>::new((sr as usize) * 4);
+            let (mut prod, cons) = rb.split();
+            let active_flag = Arc::clone(&mic_capture_active);
+            // Real-time CoreAudio callback: lock-free, allocation-free channel-0 push!
+            let stream = dev.build_input_stream(
+                &cfg.into(),
+                move |data: &[f32], _| {
+                    if !active_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if channels <= 1 {
+                        let _ = prod.push_slice(data);
+                    } else {
+                        for frame in data.chunks_exact(channels) {
+                            let _ = prod.try_push(frame[0]);
+                        }
+                    }
+                },
+                |err| tracing::warn!(error = %err, "physical mic capture error"),
+                None,
+            )?;
+            stream.play()?;
+            let lower_name = dev_name.to_ascii_lowercase();
+            if sr <= 24_000
+                || lower_name.contains("airpods")
+                || lower_name.contains("bluetooth")
+                || lower_name.contains("hands-free")
+            {
+                bluetooth_mic_warning = true;
+                // Allow macOS Bluetooth HFP profile negotiation to settle before opening speaker monitor.
+                tokio::time::sleep(Duration::from_millis(180)).await;
+            }
+            input_source_label = format!("{dev_name} ({sr} Hz -> 16 kHz rubato SincFixedIn)");
+            mic_cons = Some(cons);
+            uplink_resampler = Some(StreamingMonoResampler::new(sr, 16_000));
+            mic_stream = Some(stream);
+        }
+    } else {
+        input_source_label = "mock synthetic voice (16 kHz)".into();
+    }
+
+    // Start continuous real-time virtual mic + optional speaker monitor output pipeline AFTER
+    // physical mic initialization so output stream sample rates match settled CoreAudio state.
+    let output_pipeline = StreamingVirtualMicPipeline::start(
+        &manifest,
+        opts.monitor_speakers,
+        opts.mock_local && !opts.monitor_speakers,
+    )?;
+
+    // Initialize CoreStateMachine with real preflight state.
+    let mut sm = CoreStateMachine::new();
+    let pf = PreflightInput {
+        mic_permission_granted: true,
+        input_monitoring_ready: true,
+        virtual_mic_ready: driver_inspection.tr24_isolation_passed
+            || opts.mock_local
+            || opts.monitor_speakers,
+        physical_mic_valid: !qualified.physical_mics.is_empty()
+            || opts.input_wav.is_some()
+            || opts.mock_local,
+        physical_mic_count: qualified.physical_mics.len().max(1),
+        default_mic_loopback: qualified.default_input_error.is_some(),
+        hotkey_bound: true,
+    };
+
+    let session_start = Instant::now();
+    let mut current_lang = opts.target_lang.clone();
+    let mut state_transitions = vec![sm.state().canonical_label().to_string()];
+
+    let _ = sm.start_session(
+        pf.clone(),
+        ModelConfigInput {
+            has_api_key: true,
+            target_language: Some(current_lang.clone()),
+        },
+        session_start.elapsed(),
+    )?;
+    state_transitions.push(sm.state().canonical_label().to_string());
+
+    let make_client_cfg = |lang: &str| AiClientConfig {
+        provider: opts.provider,
+        model: model_id.clone(),
+        endpoint_url: endpoint_url.clone(),
+        source_language: opts.source_lang.clone(),
+        ..AiClientConfig::production(lang, EndpointingMode::AutomaticWithStreamEnd)
+    };
+
+    let mut next_conn_gen = sm.active_conn_gen().unwrap_or(1);
+    let mut lang_ver = 1u64;
+
+    // Connect initial clean ready session (with automatic 1007 downgrade fallback for source_lang hints).
+    let initial_conn_gen = next_conn_gen;
+    let (initial_client, source_lang_mode) = AiLiveClient::connect_ready(
+        initial_conn_gen,
+        lang_ver,
+        Zeroizing::new(api_key.as_str().to_string()),
+        make_client_cfg(&current_lang),
+        Duration::from_secs(10),
+    )
+    .await
+    .context("failed to connect to Sonlo AI live endpoint")?;
+
+    let _ = sm.handle_event(
+        CoreEvent::SetupComplete {
+            conn_gen: initial_conn_gen,
+            lang_ver,
+            preflight_recheck: pf.clone(),
+        },
+        session_start.elapsed(),
+    );
+    state_transitions.push(sm.state().canonical_label().to_string());
+
+    let mut ready_client: Option<(u64, AiLiveClient, Instant)> =
+        Some((initial_conn_gen, initial_client, Instant::now()));
+    let mut preconnect_rx: Option<oneshot::Receiver<Result<PreconnectReady, String>>> = None;
+
+    // Unified event channel multiplexing all active + draining turn connections.
+    let (tx_srv, mut rx_srv) = mpsc::channel::<TaggedServerEvent>(512);
+
+    let mut input_mode = opts.mode;
+    let pid = std::process::id();
+    print_banner(&BannerInfo {
+        pid,
+        provider: opts.provider,
+        credential_source: &credential_source,
+        model_id: &model_id,
+        source_lang: opts.source_lang.as_deref(),
+        source_lang_mode,
+        target_lang: &current_lang,
+        mode: input_mode,
+        route: output_pipeline.route(),
+        input_source: &input_source_label,
+        bluetooth_mic_warning,
+        mock_local: opts.mock_local,
+        monitor_speakers: opts.monitor_speakers,
+    });
+    hud_log(&format!(
+        "[状态] 🟢 {} — 等待按下空格或发送 SIGUSR1 开始说话",
+        sm.state().canonical_label()
+    ));
+
+    // Enable raw TTY keyboard reader when stdin is a terminal.
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let _raw_guard = RawTermGuard::enable_if_tty();
+
+    if io::stdin().is_terminal() {
+        let tx_kb = tx_ctrl.clone();
+        let stop_kb = Arc::clone(&stop_reader);
+        std::thread::spawn(move || {
+            let mut stdin = io::stdin();
+            let mut byte = [0u8; 1];
+            while !stop_kb.load(Ordering::Relaxed) {
+                match stdin.read(&mut byte) {
+                    Ok(1) => match byte[0] {
+                        b' ' => {
+                            let _ = tx_kb.blocking_send(UserControl::SpaceKeyEvent);
+                        }
+                        b'm' | b'M' => {
+                            let _ = tx_kb.blocking_send(UserControl::ToggleMode);
+                        }
+                        b'l' | b'L' => {
+                            let _ = tx_kb.blocking_send(UserControl::CycleLanguage);
+                        }
+                        b'x' | b'X' => {
+                            let _ = tx_kb.blocking_send(UserControl::SimulateScreenLock);
+                        }
+                        b'q' | b'Q' | 0x03 | 0x04 => {
+                            let _ = tx_kb.blocking_send(UserControl::Quit);
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+    }
+
+    // Core interactive loop state
+    let mut preroll = RollingPreRollEngine::new(PreRollConfig::default_16k());
+    let mut playback_queue = OrderedTurnAudioQueue::new();
+    let mut active_turn: Option<TurnSession> = None;
+    let mut draining_turns: VecDeque<TurnSession> = VecDeque::new();
+    // Set when the final turn finished server generation and we are waiting non-blockingly for
+    // CoreAudio output buffers to drain before closing output gate to Silence & returning Ready.
+    let mut final_hw_drain: Option<(u64, Instant, Option<Instant>)> = None;
+
+    let mut press_seq = 0u64;
+    let mut speech_confirmed_notified = false;
+    let mut turns_completed = 0usize;
+    let mut ptt_is_down = false;
+    let mut last_space_key_at: Option<Instant> = None;
+    let mut wav_cursor = 0usize;
+    let mut all_input_transcripts = Vec::<String>::new();
+    let mut all_output_transcripts = Vec::<String>::new();
+    let mut total_prompt_audio_tokens = 0u64;
+    let mut total_response_audio_tokens = 0u64;
+    let mut total_cost_usd = 0.0_f64;
+
+    let mut tick = tokio::time::interval(Duration::from_millis(PTT_TICK_MS));
+    let lang_cycle = ["en", "ja", "es", "fr", "zh"];
+
+    let mut accumulate_conn_usage = |c: &AiLiveClient| {
+        let m = c.usage_metrics();
+        if opts.mock_local {
+            total_prompt_audio_tokens += m.prompt_audio_tokens;
+            total_response_audio_tokens += m.response_audio_tokens;
+            total_cost_usd += m.estimated_audio_cost_usd();
+        } else {
+            total_prompt_audio_tokens += m.incremental_prompt_audio_tokens;
+            total_response_audio_tokens += m.incremental_response_audio_tokens;
+            total_cost_usd += m.estimated_incremental_audio_cost_usd();
+        }
+    };
+
+    let mut start_ptt_down = false;
+    let mut trigger_ptt_up = false;
+
+    loop {
+        if let Some(limit) = opts.auto_exit_after_turns {
+            if turns_completed >= limit
+                && sm.state() == TransportState::Ready
+                && draining_turns.is_empty()
+                && final_hw_drain.is_none()
+            {
+                break;
+            }
+        }
+
+        // Ensure a fresh 0-cost standby connection is pre-warming whenever we don't hold a ready one.
+        if ready_client.is_none() && preconnect_rx.is_none() {
+            next_conn_gen += 1;
+            preconnect_rx = Some(spawn_preconnect_task(
+                next_conn_gen,
+                current_lang.clone(),
+                lang_ver,
+                api_key.as_str().to_string(),
+                make_client_cfg(&current_lang),
+            ));
+        }
+
+        tokio::select! {
+            maybe_ctrl = rx_ctrl.recv() => {
+                let Some(ctrl) = maybe_ctrl else { break; };
+                match ctrl {
+                    UserControl::Quit => {
+                        hud_log("[控制] 收到退出指令，正在安全关闭会话...");
+                        break;
+                    }
+                    UserControl::ToggleMode => {
+                        input_mode = match input_mode {
+                            PttInputMode::Hold => PttInputMode::Toggle,
+                            PttInputMode::Toggle => PttInputMode::Hold,
+                        };
+                        hud_log(&format!("[模式] 已切换为: {}", input_mode.label()));
+                    }
+                    UserControl::SpaceKeyEvent => {
+                        match input_mode {
+                            PttInputMode::Hold => {
+                                last_space_key_at = Some(Instant::now());
+                                if !ptt_is_down {
+                                    start_ptt_down = true;
+                                }
+                            }
+                            PttInputMode::Toggle => {
+                                if ptt_is_down {
+                                    trigger_ptt_up = true;
+                                } else {
+                                    start_ptt_down = true;
+                                }
+                            }
+                        }
+                    }
+                    UserControl::PttDown => {
+                        last_space_key_at = None;
+                        if !ptt_is_down {
+                            start_ptt_down = true;
+                        }
+                    }
+                    UserControl::PttUp => {
+                        last_space_key_at = None;
+                        if ptt_is_down {
+                            trigger_ptt_up = true;
+                        }
+                    }
+                    UserControl::SimulateScreenLock => {
+                        // TR19 safety override: immediately silence & abort ALL active + draining turns!
+                        ptt_is_down = false;
+                        last_space_key_at = None;
+                        mic_capture_active.store(false, Ordering::Release);
+                        preroll.reset_idle();
+                        if let Some(ref mut rs) = uplink_resampler {
+                            rs.reset();
+                        }
+                        playback_queue.clear_all();
+                        output_pipeline.flush_barge_in();
+                        final_hw_drain = None;
+                        if let Some(t) = active_turn.take() {
+                            if let Some(c) = t.client {
+                                accumulate_conn_usage(&c);
+                                c.close_connection(c.conn_gen());
+                            }
+                        }
+                        while let Some(t) = draining_turns.pop_front() {
+                            if let Some(c) = t.client {
+                                accumulate_conn_usage(&c);
+                                c.close_connection(c.conn_gen());
+                            }
+                        }
+                        let _ = sm.force_release_ptt(ForceReleaseReason::ScreenLock, session_start.elapsed());
+                        state_transitions.push(sm.state().canonical_label().to_string());
+                        hud_log(&format!(
+                            "[安全] 🔒 模拟锁屏强制松键 -> {}（已瞬时静音截断全部轮次）",
+                            sm.state().canonical_label()
+                        ));
+                    }
+                    UserControl::CycleLanguage => {
+                        if sm.state() == TransportState::Ready && draining_turns.is_empty() && final_hw_drain.is_none() {
+                            let next_idx = lang_cycle
+                                .iter()
+                                .position(|&l| l == current_lang)
+                                .map_or(0, |i| (i + 1) % lang_cycle.len());
+                            current_lang = lang_cycle[next_idx].to_string();
+                            let _ = sm.set_target_language(&current_lang, session_start.elapsed());
+                            if let Some((cg, old_c, _)) = ready_client.take() {
+                                accumulate_conn_usage(&old_c);
+                                old_c.close_connection(cg);
+                            }
+                            preconnect_rx = None;
+                            next_conn_gen += 1;
+                            lang_ver += 1;
+                            hud_log(&format!("[语言] 正在切换目标语言 -> {current_lang} ..."));
+                            let (new_client, _) = AiLiveClient::connect_ready(
+                                next_conn_gen,
+                                lang_ver,
+                                Zeroizing::new(api_key.as_str().to_string()),
+                                make_client_cfg(&current_lang),
+                                Duration::from_secs(10),
+                            )
+                            .await?;
+                            ready_client = Some((next_conn_gen, new_client, Instant::now()));
+                            hud_log(&format!("[语言] 🟢 目标语言已切换为 {current_lang}，可立即按住空格说话"));
+                        } else {
+                            hud_log("[语言] 当前正在通话/尾音播报阶段，请待播报完成后再切换语言");
+                        }
+                    }
+                }
+            }
+
+            // Receive background pre-connect completion for the next turn
+            pre_res = async {
+                if let Some(ref mut rx) = preconnect_rx {
+                    rx.await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                preconnect_rx = None;
+                match pre_res {
+                    Ok(Ok(ready)) if ready.lang == current_lang && ready.lang_ver == lang_ver => {
+                        // Attach immediately if an active capture or draining turn is waiting for a connection!
+                        if let Some(ref mut t) = active_turn {
+                            if t.client.is_none() {
+                                t.attach_client(ready.conn_gen, ready.client, &tx_srv).await;
+                            } else {
+                                ready_client = Some((ready.conn_gen, ready.client, ready.connected_at));
+                            }
+                        } else if let Some(t) = draining_turns.iter_mut().find(|t| t.client.is_none()) {
+                            t.attach_client(ready.conn_gen, ready.client, &tx_srv).await;
+                            if opts.mock_local && !t.tail_end_turn_sent {
+                                t.tail_end_turn_sent = true;
+                                t.tail_end_turn_sent_at = Some(Instant::now());
+                                if let Some(ref c) = t.client {
+                                    let _ = c.end_turn(t.turn_gen).await;
+                                }
+                            }
+                        } else {
+                            ready_client = Some((ready.conn_gen, ready.client, ready.connected_at));
+                        }
+                    }
+                    Ok(Ok(stale)) => {
+                        stale.client.close_connection(stale.conn_gen);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "background pre-connect failed");
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            // Receive multiplexed events from ALL active + draining turn WebSocket connections!
+            maybe_tagged = rx_srv.recv() => {
+                if let Some(TaggedServerEvent { conn_gen, event }) = maybe_tagged {
+                    // Locate which turn owns `conn_gen` (either a draining turn or the active turn).
+                    enum TargetTurn {
+                        Active,
+                        Draining(usize),
+                    }
+                    let target = if active_turn.as_ref().is_some_and(|t| t.conn_gen == Some(conn_gen)) {
+                        Some(TargetTurn::Active)
+                    } else {
+                        draining_turns
+                            .iter()
+                            .position(|t| t.conn_gen == Some(conn_gen))
+                            .map(TargetTurn::Draining)
+                    };
+
+                    if let Some(target_loc) = target {
+                        let mut finished_draining_idx: Option<(usize, &'static str)> = None;
+                        let mut disconnected_active_reason: Option<String> = None;
+
+                        let maybe_turn = match target_loc {
+                            TargetTurn::Active => active_turn.as_mut(),
+                            TargetTurn::Draining(idx) => draining_turns.get_mut(idx),
+                        };
+                        if let Some(turn) = maybe_turn {
+                            let tg = turn.turn_gen;
+
+                            match event {
+                                TranslatorEvent::ModelAudioPcm24k { pcm_samples, .. } => {
+                                    if opts.dump_audio_dir.is_some() {
+                                        turn.dump_out_24k.extend_from_slice(&pcm_samples);
+                                    }
+                                    let peak = pcm_samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                                    let is_audible = peak > 32;
+                                    if is_audible {
+                                        if turn.first_audio_latency_ms.is_none() {
+                                            turn.first_audio_latency_ms =
+                                                Some(turn.started_at.elapsed().as_millis() as u64);
+                                            let queued_note = if playback_queue.head_turn_gen() == Some(tg) {
+                                                format!("正在写入 {}", output_pipeline.route())
+                                            } else {
+                                                format!(
+                                                    "前段 turn={} 仍在播报，已进入有序队列等待衔接",
+                                                    playback_queue.head_turn_gen().unwrap_or(0)
+                                                )
+                                            };
+                                            hud_log(&format!(
+                                                "[译音] 🔊 turn={} 首包实时译音到达 (latency={} ms) -> {}",
+                                                tg,
+                                                turn.first_audio_latency_ms.unwrap_or(0),
+                                                queued_note
+                                            ));
+                                        }
+                                        turn.last_audible_audio_at = Some(Instant::now());
+                                        turn.non_silent_downlink_frames += 1;
+                                        turn.consecutive_silent_samples_24k = 0;
+                                    } else if turn.tail_end_turn_sent && turn.non_silent_downlink_frames > 0 {
+                                        turn.consecutive_silent_samples_24k += pcm_samples.len();
+                                    }
+
+                                    if sm.safety_gate().output_mode() == OutputGateMode::Translated {
+                                        let ready_chunks = playback_queue.push_audio(tg, pcm_samples);
+                                        for chunk in ready_chunks {
+                                            output_pipeline.push_pcm24k_mono(&chunk);
+                                        }
+                                    }
+                                }
+                                TranslatorEvent::InputTranscription {
+                                    text,
+                                    language_code,
+                                    finished,
+                                    ..
+                                } => {
+                                    let changed = merge_transcription_fragment(
+                                        &mut turn.input_buf,
+                                        &mut turn.input_finished,
+                                        &text,
+                                        finished,
+                                    );
+                                    if changed && !turn.input_buf.is_empty() {
+                                        let lang_tag = language_code
+                                            .as_deref()
+                                            .map(|l| format!(" lang={l}"))
+                                            .unwrap_or_default();
+                                        let done_tag = if turn.input_finished { " [完成]" } else { "" };
+                                        hud_log(&format!(
+                                            "  [原文 turn={tg}{lang_tag}] {}{done_tag}",
+                                            turn.input_buf
+                                        ));
+                                    }
+                                }
+                                TranslatorEvent::OutputTranscription {
+                                    text,
+                                    language_code,
+                                    finished,
+                                    ..
+                                } => {
+                                    let changed = merge_transcription_fragment(
+                                        &mut turn.output_buf,
+                                        &mut turn.output_finished,
+                                        &text,
+                                        finished,
+                                    );
+                                    if changed && !turn.output_buf.is_empty() {
+                                        let lang_tag = language_code
+                                            .as_deref()
+                                            .map(|l| format!(" lang={l}"))
+                                            .unwrap_or_default();
+                                        let done_tag = if turn.output_finished { " [完成]" } else { "" };
+                                        hud_log(&format!(
+                                            "  [译文 turn={tg}{lang_tag}] {}{done_tag}",
+                                            turn.output_buf
+                                        ));
+                                    }
+                                }
+                                TranslatorEvent::TurnComplete { .. } => {
+                                    if let TargetTurn::Draining(idx) = target_loc {
+                                        finished_draining_idx = Some((idx, "服务端完成"));
+                                    }
+                                }
+                                TranslatorEvent::Disconnected { reason, .. } => {
+                                    match target_loc {
+                                        TargetTurn::Draining(idx) => {
+                                            hud_log(&format!(
+                                                "[连接] ⚠️ 后台尾音轮次 turn={tg} 连接结束: {reason}"
+                                            ));
+                                            finished_draining_idx = Some((idx, "连接断开"));
+                                        }
+                                        TargetTurn::Active => {
+                                            disconnected_active_reason = Some(reason);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        if let Some((idx, reason_label)) = finished_draining_idx {
+                            if let Some(done_turn) = draining_turns.remove(idx) {
+                                let done_tg = done_turn.turn_gen;
+                                dump_turn_audio_if_enabled(opts.dump_audio_dir.as_ref(), &done_turn);
+                                if let Some(c) = done_turn.client {
+                                    accumulate_conn_usage(&c);
+                                    c.close_connection(c.conn_gen());
+                                }
+                                if !done_turn.input_buf.is_empty() {
+                                    all_input_transcripts.push(done_turn.input_buf);
+                                }
+                                if !done_turn.output_buf.is_empty() {
+                                    all_output_transcripts.push(done_turn.output_buf);
+                                }
+                                turns_completed += 1;
+
+                                let has_follower = active_turn.is_some() || !draining_turns.is_empty();
+                                flush_completed_turn_to_output(
+                                    done_tg,
+                                    has_follower,
+                                    &mut playback_queue,
+                                    &output_pipeline,
+                                );
+
+                                if has_follower {
+                                    let _ = sm.handle_event(
+                                        CoreEvent::TailRenderConfirmed { turn_gen: done_tg },
+                                        session_start.elapsed(),
+                                    );
+                                    hud_log(&format!(
+                                        "[状态] ✅ 第 {done_tg} 轮后台尾音收尾完成（{reason_label}），不打断当前轮次"
+                                    ));
+                                } else {
+                                    final_hw_drain = Some((done_tg, Instant::now(), None));
+                                }
+                            }
+                        } else if let Some(reason) = disconnected_active_reason {
+                            hud_log(&format!("[连接] ⚠️ 当前轮次 Sonlo AI 连接断开: {reason}"));
+                            let sm_cg = sm.active_conn_gen().unwrap_or(conn_gen);
+                            let _ = sm.handle_event(
+                                CoreEvent::ConnectionLost {
+                                    conn_gen: sm_cg,
+                                    reason,
+                                },
+                                session_start.elapsed(),
+                            );
+                            state_transitions.push(sm.state().canonical_label().to_string());
+                            hud_log(&format!(
+                                "[降级] 🔀 已自动切换至 {}",
+                                sm.state().canonical_label()
+                            ));
+                        }
+                    }
+                }
+            }
+
+            _ = tick.tick() => {
+                // 1. In HOLD mode, detect Spacebar release via key-repeat inactivity window.
+                if input_mode == PttInputMode::Hold && ptt_is_down {
+                    if let Some(last_sp) = last_space_key_at {
+                        if last_sp.elapsed() >= Duration::from_millis(opts.hold_timeout_ms) {
+                            trigger_ptt_up = true;
+                            last_space_key_at = None;
+                        }
+                    }
+                }
+
+                // 2. Proactive zero-cost idle refresh at 105 s (before server's 120 s 1008 close).
+                if !opts.mock_local
+                    && sm.state() == TransportState::Ready
+                    && draining_turns.is_empty()
+                    && active_turn.is_none()
+                {
+                    let should_refresh = ready_client
+                        .as_ref()
+                        .is_some_and(|(_, _, ts)| ts.elapsed() >= Duration::from_secs(105));
+                    if should_refresh {
+                        if let Some((cg, old_c, _)) = ready_client.take() {
+                            accumulate_conn_usage(&old_c);
+                            old_c.close_connection(cg);
+                        }
+                        next_conn_gen += 1;
+                        preconnect_rx = Some(spawn_preconnect_task(
+                            next_conn_gen,
+                            current_lang.clone(),
+                            lang_ver,
+                            api_key.as_str().to_string(),
+                            make_client_cfg(&current_lang),
+                        ));
+                        hud_log("[连接] ↻ 105s 零成本预防性后台换连启动（规避 120s 空闲超时）");
+                    }
+                }
+
+                // 3. Stream active capture chunks while PTT is down (anti-aliased 16 kHz PCM).
+                if ptt_is_down
+                    && (sm.state() == TransportState::Translating
+                        || sm.state() == TransportState::PassthroughLive)
+                {
+                    let chunk_f32: Vec<f32> = if let Some(ref wav) = scripted_wav_16k {
+                        let take = PTT_TICK_SAMPLES_16K.min(wav.len().saturating_sub(wav_cursor)); // 20 ms @ 16 kHz
+                        let slice = wav[wav_cursor..wav_cursor + take].to_vec();
+                        wav_cursor += take;
+                        slice
+                    } else if opts.mock_local {
+                        (0..PTT_TICK_SAMPLES_16K)
+                            .map(|i| {
+                                0.2 * (2.0 * std::f32::consts::PI * 240.0 * (i as f32 / 16000.0)).sin()
+                            })
+                            .collect()
+                    } else if let Some(ref mut cons) = mic_cons {
+                        let mut raw = Vec::new();
+                        while let Some(s) = cons.try_pop() {
+                            raw.push(s);
+                        }
+                        if raw.is_empty() {
+                            Vec::new()
+                        } else if let Some(ref mut rs) = uplink_resampler {
+                            rs.push(&raw)
+                        } else {
+                            raw
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !chunk_f32.is_empty() {
+                        if sm.state() == TransportState::PassthroughLive {
+                            output_pipeline.push_f32_mono(&chunk_f32, 16_000);
+                        } else {
+                            let chunks_to_send = preroll.push_samples(&chunk_f32);
+                            if !chunks_to_send.is_empty() && !speech_confirmed_notified {
+                                speech_confirmed_notified = true;
+                                let _ = sm.handle_event(
+                                    CoreEvent::SpeechConfirmed { press_id: press_seq },
+                                    session_start.elapsed(),
+                                );
+                            }
+                            if let Some(ref mut turn) = active_turn {
+                                let record_dump = opts.dump_audio_dir.is_some();
+                                for pcm16 in chunks_to_send {
+                                    turn.send_or_buffer_pcm16(pcm16, record_dump).await;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Advance ALL background draining turns independently (never interrupted by Turn N+1!).
+                let mut completed_indices: Vec<usize> = Vec::new();
+                for (idx, turn) in draining_turns.iter_mut().enumerate() {
+                    if let Some(ref client) = turn.client {
+                        let model_still_speaking = !opts.mock_local
+                            && !turn.tail_end_turn_sent
+                            && turn.tail_silence_chunks_sent < LIVE_TAIL_MAX_FLUSH_CHUNKS
+                            && turn.last_audible_audio_at.is_some_and(|t| {
+                                t.elapsed() < Duration::from_millis(LIVE_TAIL_SPEECH_ACTIVE_HOLD_MS)
+                            });
+
+                        if turn.tail_silence_chunks_remaining > 0 || model_still_speaking {
+                            let flush_chunk = comfort_flush_chunk_20ms(turn.tail_silence_chunks_sent);
+                            let _ = client.send_pcm16_chunk(turn.turn_gen, &flush_chunk).await;
+                            turn.tail_silence_chunks_remaining =
+                                turn.tail_silence_chunks_remaining.saturating_sub(1);
+                            turn.tail_silence_chunks_sent += 1;
+                        } else if !turn.tail_end_turn_sent {
+                            turn.tail_end_turn_sent = true;
+                            turn.tail_end_turn_sent_at = Some(Instant::now());
+                            turn.consecutive_silent_samples_24k = 0;
+                            let _ = client.end_turn(turn.turn_gen).await;
+                        }
+                    }
+
+                    // Duration-based silence convergence (1.5 s continuous 24 kHz silence AFTER
+                    // audioStreamEnd, plus a minimum 800 ms RTT grace window so in-flight silent
+                    // frames cannot close the turn before the server flushes final words) + TR20
+                    // dual timeouts (3.0 s idle since last audible chunk, 15.0 s absolute deadline).
+                    let silence_converged = !opts.mock_local
+                        && turn.tail_end_turn_sent
+                        && turn
+                            .tail_end_turn_sent_at
+                            .is_some_and(|t_end| t_end.elapsed() >= Duration::from_millis(800))
+                        && turn.non_silent_downlink_frames > 0
+                        && turn.consecutive_silent_samples_24k >= LIVE_TAIL_SILENCE_CONVERGE_SAMPLES_24K;
+                    let idle_timed_out = !opts.mock_local
+                        && turn.tail_end_turn_sent
+                        && turn.tail_end_turn_sent_at.is_some_and(|t_end| {
+                            let anchor = turn
+                                .last_audible_audio_at
+                                .map_or(t_end, |t_aud| t_aud.max(t_end));
+                            anchor.elapsed() >= Duration::from_secs(3)
+                        });
+                    let absolute_timed_out = turn.tail_entered_at.is_some_and(|t| {
+                        t.elapsed() >= Duration::from_secs(if opts.mock_local { 3 } else { 15 })
+                    });
+
+                    if silence_converged || idle_timed_out || absolute_timed_out {
+                        completed_indices.push(idx);
+                    }
+                }
+
+                // Finalize completed draining turns from back to front so indices remain valid.
+                for idx in completed_indices.into_iter().rev() {
+                    let Some(done_turn) = draining_turns.remove(idx) else {
+                        continue;
+                    };
+                    let done_tg = done_turn.turn_gen;
+                    dump_turn_audio_if_enabled(opts.dump_audio_dir.as_ref(), &done_turn);
+                    if let Some(c) = done_turn.client {
+                        accumulate_conn_usage(&c);
+                        c.close_connection(c.conn_gen());
+                    }
+                    if !done_turn.input_buf.is_empty() {
+                        all_input_transcripts.push(done_turn.input_buf);
+                    }
+                    if !done_turn.output_buf.is_empty() {
+                        all_output_transcripts.push(done_turn.output_buf);
+                    }
+                    turns_completed += 1;
+
+                    let has_follower = active_turn.is_some() || !draining_turns.is_empty();
+                    flush_completed_turn_to_output(
+                        done_tg,
+                        has_follower,
+                        &mut playback_queue,
+                        &output_pipeline,
+                    );
+
+                    if has_follower {
+                        let _ = sm.handle_event(
+                            CoreEvent::TailRenderConfirmed { turn_gen: done_tg },
+                            session_start.elapsed(),
+                        );
+                        hud_log(&format!(
+                            "[状态] ✅ 第 {done_tg} 轮后台尾音已完整排空，继续当前轮次"
+                        ));
+                    } else {
+                        final_hw_drain = Some((done_tg, Instant::now(), None));
+                    }
+                }
+
+                // 5. Non-blocking hardware ring drain check before returning Tail -> Ready (Silence).
+                if let Some((done_tg, started_wait, ref mut drained_at)) = final_hw_drain {
+                    let ring_empty = output_pipeline.is_drained();
+                    let timed_out = started_wait.elapsed() >= Duration::from_secs(4);
+                    if ring_empty && drained_at.is_none() {
+                        *drained_at = Some(Instant::now());
+                    }
+                    // 350 ms hardware margin covers Bluetooth A2DP/HFP output buffers cleanly.
+                    let hw_margin_ok =
+                        drained_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
+
+                    if (ring_empty && hw_margin_ok) || timed_out {
+                        final_hw_drain = None;
+                        let _ = sm.handle_event(
+                            CoreEvent::TailRenderConfirmed { turn_gen: done_tg },
+                            session_start.elapsed(),
+                        );
+                        state_transitions.push(sm.state().canonical_label().to_string());
+                        hud_log(&format!(
+                            "[状态] 🟢 {} — 第 {} 轮翻译完成（尾音已完整排空）",
+                            sm.state().canonical_label(),
+                            turns_completed
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Execute deferred PTT Down transition (Solution A: NEVER interrupts earlier draining turn!)
+        if start_ptt_down {
+            start_ptt_down = false;
+
+            // If the previous turn already finished server generation and was only waiting on final
+            // hardware drain, confirm its logical completion without flushing hardware audio so its
+            // last syllables still finish playing smoothly ahead of the new turn!
+            if let Some((done_tg, _, _)) = final_hw_drain.take() {
+                let _ = sm.handle_event(
+                    CoreEvent::TailRenderConfirmed { turn_gen: done_tg },
+                    session_start.elapsed(),
+                );
+                state_transitions.push(sm.state().canonical_label().to_string());
+            }
+
+            if sm.on_ptt_down(session_start.elapsed()).is_ok() {
+                ptt_is_down = true;
+                press_seq = sm.active_press_id().unwrap_or(press_seq + 1);
+                let new_turn_gen = sm.active_turn_gen();
+                speech_confirmed_notified = false;
+                wav_cursor = 0;
+
+                // Strictly isolate physical mic capture & resampler state from any previous turn.
+                if let Some(ref mut cons) = mic_cons {
+                    while cons.try_pop().is_some() {}
+                }
+                if let Some(ref mut rs) = uplink_resampler {
+                    rs.reset();
+                }
+                preroll.begin_press(press_seq);
+                mic_capture_active.store(true, Ordering::Release);
+
+                // Register this turn in strict FIFO playback order behind any draining turn.
+                playback_queue.enqueue_turn(new_turn_gen);
+
+                let mut turn = TurnSession::new(new_turn_gen);
+                if let Some((cg, client, _)) = ready_client.take() {
+                    turn.attach_client(cg, client, &tx_srv).await;
+                }
+                active_turn = Some(turn);
+
+                // Immediately kick off background pre-warm for the NEXT turn (0 cost while idle).
+                if preconnect_rx.is_none() {
+                    next_conn_gen += 1;
+                    preconnect_rx = Some(spawn_preconnect_task(
+                        next_conn_gen,
+                        current_lang.clone(),
+                        lang_ver,
+                        api_key.as_str().to_string(),
+                        make_client_cfg(&current_lang),
+                    ));
+                }
+
+                state_transitions.push(sm.state().canonical_label().to_string());
+                if draining_turns.is_empty() {
+                    hud_log(&format!(
+                        "[状态] 🎙️ {} (turn={new_turn_gen}, lang={current_lang}) — 请说话...",
+                        sm.state().canonical_label()
+                    ));
+                } else {
+                    hud_log(&format!(
+                        "[状态] 🎙️ {} (turn={new_turn_gen}, lang={current_lang}) — 请说话（前段仍在后台继续播报，不打断）...",
+                        sm.state().canonical_label()
+                    ));
+                }
+            }
+        }
+
+        // Execute deferred PTT Up transition
+        if trigger_ptt_up {
+            trigger_ptt_up = false;
+            ptt_is_down = false;
+            mic_capture_active.store(false, Ordering::Release);
+
+            // Drain any remaining raw mic samples & flush anti-aliased resampler tail before finish_press.
+            let rem_16k: Vec<f32> = if let Some(ref mut cons) = mic_cons {
+                let mut raw = Vec::new();
+                while let Some(s) = cons.try_pop() {
+                    raw.push(s);
+                }
+                if let Some(ref mut rs) = uplink_resampler {
+                    let mut out = rs.push(&raw);
+                    out.extend(rs.flush());
+                    out
+                } else {
+                    raw
+                }
+            } else {
+                Vec::new()
+            };
+
+            let record_dump = opts.dump_audio_dir.is_some();
+            if !rem_16k.is_empty() {
+                let chunks = preroll.push_samples(&rem_16k);
+                if let Some(ref mut turn) = active_turn {
+                    for pcm16 in chunks {
+                        turn.send_or_buffer_pcm16(pcm16, record_dump).await;
+                    }
+                }
+            }
+            let finish = preroll.finish_press(preroll.current_cap_seq());
+            if let Some(ref mut turn) = active_turn {
+                for pcm16 in &finish.trailing_chunks {
+                    turn.send_or_buffer_pcm16(pcm16.clone(), record_dump).await;
+                }
+            }
+
+            if finish.decision == SpeechDecision::SilentDiscard {
+                if let Some(discarded) = active_turn.take() {
+                    let unblocked = playback_queue.cancel_turn(discarded.turn_gen);
+                    for (_, chunks) in unblocked {
+                        for ch in chunks {
+                            output_pipeline.push_pcm24k_mono(&ch);
+                        }
+                    }
+                    // Recycle untouched connection cleanly if no audio was sent!
+                    if !discarded.sent_any_audio {
+                        if let (Some(cg), Some(client)) = (discarded.conn_gen, discarded.client) {
+                            if ready_client.is_none() {
+                                ready_client = Some((cg, client, Instant::now()));
+                            } else {
+                                client.close_connection(cg);
+                            }
+                        }
+                    } else if let Some(c) = discarded.client {
+                        accumulate_conn_usage(&c);
+                        c.close_connection(c.conn_gen());
+                    }
+                }
+                let _ = sm.on_ptt_up(session_start.elapsed());
+                state_transitions.push(sm.state().canonical_label().to_string());
+                hud_log(&format!(
+                    "[状态] 🟢 {} — 未检测到有效人声（300ms 前导门控静音丢弃，0 上行计费）",
+                    sm.state().canonical_label()
+                ));
+            } else {
+                if !speech_confirmed_notified {
+                    speech_confirmed_notified = true;
+                    let _ = sm.handle_event(
+                        CoreEvent::SpeechConfirmed {
+                            press_id: press_seq,
+                        },
+                        session_start.elapsed(),
+                    );
+                }
+                let _ = sm.on_ptt_up(session_start.elapsed());
+                state_transitions.push(sm.state().canonical_label().to_string());
+
+                if let Some(mut turn) = active_turn.take() {
+                    turn.tail_entered_at = Some(Instant::now());
+                    if opts.mock_local {
+                        turn.tail_silence_chunks_remaining = 0;
+                        if let Some(ref c) = turn.client {
+                            turn.tail_end_turn_sent = true;
+                            turn.tail_end_turn_sent_at = Some(Instant::now());
+                            let _ = c.end_turn(turn.turn_gen).await;
+                        } else {
+                            turn.tail_end_turn_sent = false;
+                        }
+                    } else {
+                        // 90 x 20 ms = 1.8 s comfort-noise flush to preserve last words without
+                        // pure-zero ASR hallucination.
+                        turn.tail_silence_chunks_remaining = LIVE_TAIL_FLUSH_CHUNKS;
+                        turn.tail_end_turn_sent = false;
+                    }
+                    let tg = turn.turn_gen;
+                    draining_turns.push_back(turn);
+                    hud_log(&format!(
+                        "[状态] 🔊 {} (turn={tg}) — 松键收尾中（独立连接后台冲刷并播完尾音，此时按空格说下一段不会打断本段）...",
+                        sm.state().canonical_label()
+                    ));
+                }
+            }
+        }
+    }
+
+    stop_reader.store(true, Ordering::Release);
+    mic_capture_active.store(false, Ordering::Release);
+    output_pipeline.wait_for_drain(Duration::from_secs(2));
+    if let Some(t) = active_turn.take() {
+        if let Some(c) = t.client {
+            accumulate_conn_usage(&c);
+            c.close_connection(c.conn_gen());
+        }
+    }
+    while let Some(t) = draining_turns.pop_front() {
+        if let Some(c) = t.client {
+            accumulate_conn_usage(&c);
+            c.close_connection(c.conn_gen());
+        }
+    }
+    if let Some((cg, c, _)) = ready_client.take() {
+        accumulate_conn_usage(&c);
+        c.close_connection(cg);
+    }
+    let _ = sm.stop_session(session_start.elapsed());
+    drop(mic_stream);
+    state_transitions.push(sm.state().canonical_label().to_string());
+
+    let pipeline_stats = output_pipeline.stats();
+    hud_log(&format!(
+        "[结束] 会话已安全停止 | 完成轮次: {turns_completed} | 音频 token: {total_prompt_audio_tokens}+{total_response_audio_tokens} | 预估费用: ${total_cost_usd:.6}"
+    ));
+
+    Ok(json!({
+        "probe": "P0-PTT-E2E",
+        "mock_local": opts.mock_local,
+        "provider": if opts.mock_local { "local-mock" } else { opts.provider.as_str() },
+        "credential_source": credential_source,
+        "model": model_id,
+        "source_lang": opts.source_lang,
+        "source_lang_mode": source_lang_mode.label(),
+        "target_lang": current_lang,
+        "input_source": input_source_label,
+        "turns_completed": turns_completed,
+        "state_transitions": state_transitions,
+        "input_transcripts": all_input_transcripts,
+        "output_transcripts": all_output_transcripts,
+        "prompt_audio_tokens": total_prompt_audio_tokens,
+        "response_audio_tokens": total_response_audio_tokens,
+        "estimated_audio_cost_usd": total_cost_usd,
+        "driver_tr24_isolation_passed": driver_inspection.tr24_isolation_passed,
+        "audio_pipeline": pipeline_stats,
+        "passed": turns_completed >= 1 && sm.state() == TransportState::Disconnected
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [TC-CLI-L0-001] [P0-A] [Comfort Noise]
+    #[test]
+    fn comfort_flush_chunk_is_deterministic_inaudible_and_exact_20ms_frame() {
+        let a = comfort_flush_chunk_20ms(0);
+        let b = comfort_flush_chunk_20ms(0);
+        let c = comfort_flush_chunk_20ms(1);
+        assert_eq!(a.len(), PTT_TICK_SAMPLES_16K);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.iter().all(|&s| (-1..=2).contains(&s)));
+        assert!(PttInputMode::Hold.label().contains("HOLD"));
+        assert!(PttInputMode::Toggle.label().contains("TOGGLE"));
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "sonlo-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AudioBackend implementation with rolling pre-roll buffer, upstream-first cutoff, async resampling, and device qualification"
+
+[features]
+default = ["mock-manifest"]
+mock-manifest = []
+
+[dependencies]
+sonlo-core.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
+rubato.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys.workspace = true
+coreaudio-sys.workspace = true
+
+[lints]
+workspace = true

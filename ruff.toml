@@ -1,0 +1,12 @@
+# Ruff configuration for Python helper and fixture scripts (tests/, scripts/).
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

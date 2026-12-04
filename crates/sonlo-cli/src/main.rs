@@ -1,0 +1,310 @@
+//! `sonlo-cli` — Phase 0 Risk Probe & Interactive PTT E2E Runner (`P0-1`..`P0-6`, `devices`, `ptt`).
+
+mod mock_server;
+mod probes;
+mod ptt;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sonlo-cli",
+    version,
+    about = "Sonlo Phase 0 Risk Probes (P0-1, P0-2, P0-3, P0-5, P0-6)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// P0-1: Endpointing mode comparison (activityStart/End vs audioStreamEnd), voiceprint & echo.
+    #[command(name = "p0-1")]
+    P01 {
+        /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long, default_value = "en")]
+        target_lang: String,
+        #[arg(long)]
+        wav_in: Option<PathBuf>,
+        #[arg(long)]
+        wav_out: Option<PathBuf>,
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Optional path to a `.env` file with provider-scoped API keys (default: ./.env).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        mock_local: bool,
+        /// Test mode: route translated Live audio through Sonlo Virtual Mic (when loaded) or
+        /// directly to the default system speakers so the user can hear audible feedback.
+        #[arg(long)]
+        monitor_speakers: bool,
+    },
+    /// P0-4: Inspect TR24 driver isolation (visible read-only mic + hidden writer) and run real loopback.
+    #[command(name = "p0-4")]
+    P04 {
+        /// Optional PCM16 mono WAV to feed into Sonlo Virtual Mic Writer (default: 1.5s 440Hz tone).
+        #[arg(long)]
+        wav_in: Option<PathBuf>,
+        /// Test mode: route audio captured from Sonlo Virtual Mic straight to the default speakers.
+        #[arg(long)]
+        monitor_speakers: bool,
+        /// Only inspect `CoreAudio` driver registration without running audio loopback.
+        #[arg(long)]
+        inspect_only: bool,
+    },
+    /// P0-2: >15 min live reconnect & fault injection probe.
+    #[command(name = "p0-2")]
+    P02 {
+        /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long, default_value = "en")]
+        target_lang: String,
+        #[arg(long, default_value_t = 960)]
+        duration_secs: u64,
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Optional path to a `.env` file with provider-scoped API keys (default: ./.env).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        mock_local: bool,
+    },
+    /// P0-3: 7-group billing & per-modality `LiveUsageMetadata` verification.
+    #[command(name = "p0-3")]
+    P03 {
+        /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long, default_value = "en")]
+        target_lang: String,
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Optional path to a `.env` file with provider-scoped API keys (default: ./.env).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        mock_local: bool,
+    },
+    /// P0-5: Rolling 300 ms pre-roll buffer synthetic benchmark & real physical mic capture.
+    #[command(name = "p0-5")]
+    P05 {
+        #[arg(long)]
+        synthetic: bool,
+        #[arg(long)]
+        capture_mic: Option<u64>,
+    },
+    /// P0-6: Half-open TCP blackhole detection, passthrough clock-drift & concurrent lock silence.
+    #[command(name = "p0-6")]
+    P06 {
+        #[arg(long)]
+        mock_local: bool,
+    },
+    /// Inspect local input devices & verify device-manifest.json anti-loopback rules.
+    Devices,
+    /// Inspect provider-scoped API key configuration status (Gemini, Microsoft, `OpenAI`, Custom) without printing secrets.
+    Providers {
+        /// Optional path to a `.env` file to inspect (default: ./.env).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+    },
+    /// Full-chain interactive & signal-driven Push-to-Talk simulator (Spacebar / SIGUSR1 / SIGUSR2).
+    #[command(name = "ptt")]
+    Ptt {
+        /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Live AI model identifier (also honors `SONLO_AI_MODEL`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Custom Live AI WebSocket endpoint URL (also honors `SONLO_AI_ENDPOINT_URL`).
+        #[arg(long)]
+        endpoint_url: Option<String>,
+        #[arg(long, default_value = "en")]
+        target_lang: String,
+        /// Optional BCP-47 input/source language hint (e.g., "zh-CN", "ja-JP", "en-US"; also honors `SONLO_AI_SOURCE_LANG`).
+        #[arg(long)]
+        source_lang: Option<String>,
+        /// Optional physical microphone name substring to capture instead of system default (e.g., "`MacBook` Pro").
+        #[arg(long)]
+        input_device: Option<String>,
+        /// Optional directory to save per-turn 16 kHz input & 24 kHz output WAV recordings for diagnostics.
+        #[arg(long)]
+        dump_audio_dir: Option<PathBuf>,
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Optional path to a `.env` file with provider-scoped API keys (default: ./.env).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        mock_local: bool,
+        /// Test mode: monitor Sonlo Virtual Mic loopback output live on default speakers.
+        #[arg(long)]
+        monitor_speakers: bool,
+        /// Keyboard PTT interaction mode: "hold" (hold Spacebar to speak) or "toggle" (press Space to start/stop).
+        #[arg(long, default_value = "hold")]
+        mode: String,
+        /// Key-repeat inactivity release window (ms) in "hold" mode.
+        #[arg(long, default_value_t = 550)]
+        hold_timeout_ms: u64,
+        /// Optional 16 kHz mono WAV fed while PTT is held (instead of live physical mic).
+        #[arg(long)]
+        input_wav: Option<PathBuf>,
+        /// Optional turn count after which the simulator exits cleanly (useful for scripted E2E tests).
+        #[arg(long)]
+        auto_exit_after_turns: Option<usize>,
+    },
+}
+
+fn resolve_cli_provider(
+    cli_provider: Option<String>,
+    env_file: Option<&PathBuf>,
+) -> Result<sonlo_ai::AiProviderKind> {
+    let raw = cli_provider
+        .or_else(|| sonlo_ai::resolve_setting("SONLO_AI_PROVIDER", env_file.map(PathBuf::as_path)));
+    match raw {
+        Some(name) => Ok(sonlo_ai::AiProviderKind::parse(&name)?),
+        None => Ok(sonlo_ai::AiProviderKind::default()),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let report = match cli.command {
+        Commands::P01 {
+            provider,
+            target_lang,
+            wav_in,
+            wav_out,
+            api_key_file,
+            env_file,
+            mock_local,
+            monitor_speakers,
+        } => {
+            let provider_kind = resolve_cli_provider(provider, env_file.as_ref())?;
+            probes::run_p0_1(
+                probes::ProbeAuthOptions {
+                    provider: provider_kind,
+                    api_key_file: api_key_file.as_ref(),
+                    env_file: env_file.as_ref(),
+                    mock_local,
+                },
+                &target_lang,
+                wav_in.as_ref(),
+                wav_out.as_ref(),
+                monitor_speakers,
+            )
+            .await?
+        }
+        Commands::P04 {
+            wav_in,
+            monitor_speakers,
+            inspect_only,
+        } => probes::run_p0_4(wav_in.as_ref(), monitor_speakers, inspect_only)?,
+        Commands::P02 {
+            provider,
+            target_lang,
+            duration_secs,
+            api_key_file,
+            env_file,
+            mock_local,
+        } => {
+            let provider_kind = resolve_cli_provider(provider, env_file.as_ref())?;
+            probes::run_p0_2(
+                provider_kind,
+                &target_lang,
+                duration_secs,
+                api_key_file.as_ref(),
+                env_file.as_ref(),
+                mock_local,
+            )
+            .await?
+        }
+        Commands::P03 {
+            provider,
+            target_lang,
+            api_key_file,
+            env_file,
+            mock_local,
+        } => {
+            let provider_kind = resolve_cli_provider(provider, env_file.as_ref())?;
+            probes::run_p0_3(
+                provider_kind,
+                &target_lang,
+                api_key_file.as_ref(),
+                env_file.as_ref(),
+                mock_local,
+            )
+            .await?
+        }
+        Commands::P05 {
+            synthetic,
+            capture_mic,
+        } => probes::run_p0_5(synthetic, capture_mic)?,
+        Commands::P06 { mock_local } => probes::run_p0_6(mock_local).await?,
+        Commands::Devices => probes::run_devices()?,
+        Commands::Providers { env_file } => probes::run_providers(env_file.as_ref())?,
+        Commands::Ptt {
+            provider,
+            model,
+            endpoint_url,
+            target_lang,
+            source_lang,
+            input_device,
+            dump_audio_dir,
+            api_key_file,
+            env_file,
+            mock_local,
+            monitor_speakers,
+            mode,
+            hold_timeout_ms,
+            input_wav,
+            auto_exit_after_turns,
+        } => {
+            let ptt_mode = match mode.to_ascii_lowercase().as_str() {
+                "toggle" => ptt::PttInputMode::Toggle,
+                _ => ptt::PttInputMode::Hold,
+            };
+            let provider_kind = resolve_cli_provider(provider, env_file.as_ref())?;
+            let resolved_source_lang = source_lang
+                .or_else(|| sonlo_ai::resolve_setting("SONLO_AI_SOURCE_LANG", env_file.as_deref()));
+            ptt::run_ptt_simulation(ptt::PttCliOptions {
+                provider: provider_kind,
+                model,
+                endpoint_url,
+                target_lang,
+                source_lang: resolved_source_lang,
+                input_device,
+                dump_audio_dir,
+                api_key_file,
+                env_file,
+                mock_local,
+                monitor_speakers,
+                mode: ptt_mode,
+                hold_timeout_ms,
+                input_wav,
+                auto_exit_after_turns,
+            })
+            .await?
+        }
+    };
+
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}

@@ -1,0 +1,139 @@
+use std::process::Command;
+
+use crate::common::{run_cli_json, run_cli_raw, TempDirGuard};
+
+/// [TC-CLI-001] [P0-1]
+#[test]
+fn cli_p0_1_mock_local_verifies_both_endpointing_modes() {
+    let report = run_cli_json(&["p0-1", "--mock-local", "--target-lang", "en"]);
+    assert_eq!(report["probe"], "P0-1");
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["modes"].as_array().unwrap().len(), 2);
+}
+
+/// [TC-CLI-002] [P0-2]
+#[test]
+fn cli_p0_2_mock_local_verifies_reconnect_and_fault_injections() {
+    let report = run_cli_json(&["p0-2", "--mock-local"]);
+    assert_eq!(report["probe"], "P0-2");
+    assert_eq!(report["passed"], true);
+    assert!(report["swaps_observed"].as_u64().unwrap() >= 1);
+}
+
+/// [TC-CLI-003] [P0-3]
+#[test]
+fn cli_p0_3_mock_local_verifies_seven_billing_groups() {
+    let report = run_cli_json(&["p0-3", "--mock-local"]);
+    assert_eq!(report["probe"], "P0-3");
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["groups"].as_array().unwrap().len(), 7);
+}
+
+/// [TC-CLI-004] [P0-5]
+#[test]
+fn cli_p0_5_synthetic_suite_passes_all_cases() {
+    let report = run_cli_json(&["p0-5", "--synthetic"]);
+    assert_eq!(report["probe"], "P0-5");
+    assert_eq!(report["passed"], true);
+    assert!(report["cases"].as_array().unwrap().len() >= 6);
+}
+
+/// [TC-CLI-005] [P0-6]
+#[test]
+fn cli_p0_6_mock_local_verifies_half_open_and_safety_silence() {
+    let report = run_cli_json(&["p0-6", "--mock-local"]);
+    assert_eq!(report["probe"], "P0-6");
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["half_open_detected"], true);
+    assert_eq!(report["concurrent_lock_zero_leak"], true);
+}
+
+/// [TC-CLI-006] [F1-AC1] [TR24]
+#[test]
+fn cli_devices_reports_manifest_and_qualified_mics() {
+    let report = run_cli_json(&["devices"]);
+    assert_eq!(
+        report["manifest"]["plugin_bundle_id"],
+        "dev.sonlo.virtualmic.driver"
+    );
+    assert_eq!(report["manifest"]["duplex_fallback_allowed"], false);
+}
+
+/// [TC-CLI-007] [P0-4] [TR24]
+#[test]
+fn cli_p0_4_inspect_only_outputs_structured_driver_report() {
+    let report = run_cli_json(&["p0-4", "--inspect-only"]);
+    assert_eq!(report["probe"], "P0-4");
+    assert!(report["inspection"]["visible_mic_uid"].is_string());
+    assert!(report["inspection"]["hidden_writer_uid"].is_string());
+    assert!(report["inspection"]["tr24_isolation_passed"].is_boolean());
+}
+
+/// [TC-CLI-008] [F2-AC1] [Multi-Provider]
+#[test]
+fn cli_providers_reports_isolated_status_without_secret_leaks_and_rejects_unknown_provider() {
+    let tmp = TempDirGuard::new("providers_env");
+    let tmp_env = tmp.join("test.env");
+    std::fs::write(
+        &tmp_env,
+        "SONLO_AI_PROVIDER=gemini\nGEMINI_API_KEY=secret-gemini-never-print\nMICROSOFT_API_KEY=secret-ms-never-print\nMICROSOFT_REGION=japaneast\n",
+    )
+    .expect("write temp .env");
+
+    let bin = env!("CARGO_BIN_EXE_sonlo-cli");
+    let out = Command::new(bin)
+        .args(["providers", "--env-file", tmp_env.to_str().unwrap()])
+        .env_remove("SONLO_AI_PROVIDER")
+        .env_remove("SONLO_GEMINI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("SONLO_MICROSOFT_API_KEY")
+        .env_remove("MICROSOFT_API_KEY")
+        .env_remove("AZURE_SPEECH_KEY")
+        .env_remove("SONLO_OPENAI_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .expect("execute sonlo-cli providers");
+
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+    assert!(!stdout.contains("secret-gemini-never-print"));
+    assert!(!stdout.contains("secret-ms-never-print"));
+    assert!(!stderr.contains("secret-gemini-never-print"));
+    assert!(!stderr.contains("secret-ms-never-print"));
+
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    assert_eq!(report["active_provider"], "gemini");
+    assert_eq!(report["dotenv_exists"], true);
+    let providers = report["providers"].as_array().expect("providers array");
+    let gemini = providers
+        .iter()
+        .find(|p| p["provider"] == "gemini")
+        .unwrap();
+    let microsoft = providers
+        .iter()
+        .find(|p| p["provider"] == "microsoft")
+        .unwrap();
+    let openai = providers
+        .iter()
+        .find(|p| p["provider"] == "openai")
+        .unwrap();
+
+    assert_eq!(gemini["configured"], true);
+    assert!(gemini["source"]
+        .as_str()
+        .unwrap()
+        .contains("GEMINI_API_KEY"));
+    assert_eq!(microsoft["configured"], true);
+    assert_eq!(microsoft["region_configured"], true);
+    assert!(microsoft["source"]
+        .as_str()
+        .unwrap()
+        .contains("MICROSOFT_API_KEY"));
+    assert_eq!(openai["configured"], false);
+
+    // Invalid --provider flag fails cleanly with non-zero exit code
+    let bad = run_cli_raw(&["p0-1", "--mock-local", "--provider", "unknown-vendor"]);
+    assert!(!bad.status.success());
+}

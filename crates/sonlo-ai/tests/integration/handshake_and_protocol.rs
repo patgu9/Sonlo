@@ -1,0 +1,375 @@
+use std::time::Duration;
+
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message;
+use zeroize::Zeroizing;
+
+use sonlo_ai::client::{
+    AiClientConfig, AiError, AiLiveClient, SourceLangDeliveryMode, DEFAULT_LIVE_WS_URL,
+};
+use sonlo_ai::protocol::{
+    build_setup_message_with_options, parse_server_message, SourceLanguageSetupOptions,
+    DEFAULT_LIVE_TRANSLATE_MODEL,
+};
+use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
+
+use crate::common::spawn_mock_ws_server;
+
+/// [TC-AI-001] [TR2] [F3-AC5] [P0-1]
+#[tokio::test]
+async fn minimal_setup_header_and_manual_activity_roundtrip() {
+    assert_eq!(
+        DEFAULT_LIVE_WS_URL,
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    );
+
+    let url = spawn_mock_ws_server(|mut ws, api_key| async move {
+        assert_eq!(api_key.as_deref(), Some("test-secret-key-123"));
+
+        let first = ws.next().await.unwrap().unwrap();
+        let setup_val: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(setup_val["setup"]["model"], DEFAULT_LIVE_TRANSLATE_MODEL);
+        assert!(setup_val["setup"]["generationConfig"]
+            .get("speechConfig")
+            .is_none());
+        assert_eq!(
+            setup_val["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
+            true
+        );
+
+        ws.send(Message::Text(
+            json!({"setupComplete": {}}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let m_start: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(m_start["realtimeInput"].get("activityStart").is_some());
+
+        let m_audio: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            m_audio["realtimeInput"]["audio"]["mimeType"],
+            "audio/pcm;rate=16000"
+        );
+
+        let m_end: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(m_end["realtimeInput"].get("activityEnd").is_some());
+
+        let sample_bytes: Vec<u8> = [1000_i16, -1000_i16]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(sample_bytes);
+        ws.send(Message::Text(
+            json!({
+                "serverContent": {
+                    "inputTranscription": { "text": "你好" },
+                    "outputTranscription": { "text": "Hello" },
+                    "modelTurn": {
+                        "parts": [{
+                            "inlineData": {
+                                "mimeType": "audio/pcm;rate=24000",
+                                "data": b64
+                            }
+                        }]
+                    },
+                    "turnComplete": true
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    })
+    .await;
+
+    let cfg = AiClientConfig::local_mock(url, "en", EndpointingMode::ManualActivity);
+    let mut client = AiLiveClient::connect(1, 1, Zeroizing::new("test-secret-key-123".into()), cfg)
+        .await
+        .expect("connect mock ws");
+
+    assert_eq!(
+        client.recv_event().await.expect("setupComplete"),
+        TranslatorEvent::SetupComplete {
+            conn_gen: 1,
+            lang_ver: 1,
+        }
+    );
+
+    client.start_turn(1).await.unwrap();
+    client.send_pcm16_chunk(1, &[500_i16; 1600]).await.unwrap();
+    client.end_turn(1).await.unwrap();
+
+    let mut got = (false, false, false, false);
+    for _ in 0..4 {
+        match client.recv_event().await.unwrap() {
+            TranslatorEvent::InputTranscription {
+                text,
+                conn_gen,
+                turn_gen,
+                ..
+            } => {
+                assert_eq!((conn_gen, turn_gen), (1, 1));
+                assert_eq!(text, "你好");
+                got.0 = true;
+            }
+            TranslatorEvent::OutputTranscription {
+                text,
+                conn_gen,
+                turn_gen,
+                ..
+            } => {
+                assert_eq!((conn_gen, turn_gen), (1, 1));
+                assert_eq!(text, "Hello");
+                got.1 = true;
+            }
+            TranslatorEvent::ModelAudioPcm24k {
+                pcm_samples,
+                conn_gen,
+                turn_gen,
+            } => {
+                assert_eq!((conn_gen, turn_gen), (1, 1));
+                assert_eq!(pcm_samples, vec![1000_i16, -1000_i16]);
+                got.2 = true;
+            }
+            TranslatorEvent::TurnComplete { conn_gen, turn_gen } => {
+                assert_eq!((conn_gen, turn_gen), (1, 1));
+                got.3 = true;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(got, (true, true, true, true));
+    assert_eq!(client.usage_metrics().uplink_pcm_ms, 100);
+}
+
+/// [TC-AI-003] [TR2]
+#[tokio::test]
+async fn source_language_1007_automatic_downgrade_and_setup_timeout() {
+    let full = build_setup_message_with_options(
+        DEFAULT_LIVE_TRANSLATE_MODEL,
+        "en",
+        EndpointingMode::AutomaticWithStreamEnd,
+        false,
+        None,
+        SourceLanguageSetupOptions::full(Some("zh")),
+    );
+    assert_eq!(
+        full["setup"]["inputAudioTranscription"]["languageCodes"],
+        json!(["zh-CN"])
+    );
+    let instr = full["setup"]["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .expect("systemInstruction text");
+    assert!(instr.contains("Mandarin Chinese (zh-CN)"));
+
+    // 1. Server rejects languageCodes (1007), accepts systemInstruction
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let v: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            if v["setup"]["inputAudioTranscription"]
+                .get("languageCodes")
+                .is_some()
+            {
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Invalid,
+                        reason: "Invalid JSON payload: Unknown name \"languageCodes\"".into(),
+                    })))
+                    .await;
+            } else {
+                assert!(v["setup"].get("systemInstruction").is_some());
+                let _ = ws
+                    .send(Message::Text(
+                        json!({"setupComplete": {}}).to_string().into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+
+    let cfg = AiClientConfig {
+        source_language: Some("zh-CN".into()),
+        ..AiClientConfig::local_mock(url, "en", EndpointingMode::AutomaticWithStreamEnd)
+    };
+    let (client, mode) = AiLiveClient::connect_ready(
+        10,
+        1,
+        Zeroizing::new("k".into()),
+        cfg,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("must transparently downgrade from 1007 languageCodes rejection");
+    assert_eq!(mode, SourceLangDeliveryMode::SystemInstructionOnly);
+    client.close_connection(10);
+
+    // 2. Server rejects both languageCodes and systemInstruction (1007) -> MinimalAutoFallback
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url2 = format!("ws://{}/ws", listener2.local_addr().unwrap());
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let v: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            if v["setup"]["inputAudioTranscription"]
+                .get("languageCodes")
+                .is_some()
+                || v["setup"].get("systemInstruction").is_some()
+            {
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Invalid,
+                        reason: "1007 invalid field".into(),
+                    })))
+                    .await;
+            } else {
+                let _ = ws
+                    .send(Message::Text(
+                        json!({"setupComplete": {}}).to_string().into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+
+    let cfg2 = AiClientConfig {
+        source_language: Some("zh-CN".into()),
+        ..AiClientConfig::local_mock(url2, "en", EndpointingMode::AutomaticWithStreamEnd)
+    };
+    let (client2, mode2) = AiLiveClient::connect_ready(
+        11,
+        1,
+        Zeroizing::new("k".into()),
+        cfg2,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("must fall back to minimal setup");
+    assert_eq!(mode2, SourceLangDeliveryMode::MinimalAutoFallback);
+    client2.close_connection(11);
+
+    // 3. Server never replies setupComplete -> SetupTimeout
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url3 = format!("ws://{}/ws", listener3.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener3.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let cfg3 = AiClientConfig::local_mock(url3, "en", EndpointingMode::AutomaticWithStreamEnd);
+    let err = AiLiveClient::connect_ready(
+        12,
+        1,
+        Zeroizing::new("k".into()),
+        cfg3,
+        Duration::from_millis(120),
+    )
+    .await
+    .err()
+    .expect("stalled setup handshake must time out");
+    assert!(matches!(err, AiError::SetupTimeout));
+}
+
+/// [TC-AI-009] [P0-B] [TR2]
+#[test]
+fn protocol_parses_transcription_language_code_and_finished_flags() {
+    let full_msg = json!({
+        "serverContent": {
+            "inputTranscription": {
+                "text": "你好世界",
+                "languageCode": "zh-CN",
+                "finished": true,
+                "audioOffsetMs": 420
+            },
+            "outputTranscription": {
+                "text": "Hello world",
+                "languageCode": "en-US",
+                "finished": false,
+                "audioOffsetMs": 510
+            }
+        }
+    })
+    .to_string();
+    let events = parse_server_message(&full_msg, 7, 2, 3).expect("parse full transcription");
+    assert_eq!(
+        events,
+        vec![
+            TranslatorEvent::InputTranscription {
+                conn_gen: 7,
+                turn_gen: 3,
+                audio_offset_ms: Some(420),
+                text: "你好世界".into(),
+                language_code: Some("zh-CN".into()),
+                finished: true,
+            },
+            TranslatorEvent::OutputTranscription {
+                conn_gen: 7,
+                turn_gen: 3,
+                audio_offset_ms: Some(510),
+                text: "Hello world".into(),
+                language_code: Some("en-US".into()),
+                finished: false,
+            },
+        ]
+    );
+
+    let finish_only = json!({
+        "serverContent": {
+            "inputTranscription": { "finished": true },
+            "outputTranscription": { "text": "", "languageCode": "ja-JP", "finished": true }
+        }
+    })
+    .to_string();
+    let events = parse_server_message(&finish_only, 8, 1, 4).expect("parse finish-only marker");
+    assert_eq!(
+        events,
+        vec![
+            TranslatorEvent::InputTranscription {
+                conn_gen: 8,
+                turn_gen: 4,
+                audio_offset_ms: None,
+                text: String::new(),
+                language_code: None,
+                finished: true,
+            },
+            TranslatorEvent::OutputTranscription {
+                conn_gen: 8,
+                turn_gen: 4,
+                audio_offset_ms: None,
+                text: String::new(),
+                language_code: Some("ja-JP".into()),
+                finished: true,
+            },
+        ]
+    );
+
+    let empty = json!({
+        "serverContent": {
+            "inputTranscription": { "text": "", "languageCode": "  " },
+            "outputTranscription": {}
+        }
+    })
+    .to_string();
+    assert!(parse_server_message(&empty, 9, 1, 5).unwrap().is_empty());
+}

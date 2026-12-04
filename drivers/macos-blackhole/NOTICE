@@ -1,0 +1,33 @@
+Sonlo Virtual Mic Driver Component — License & Attribution Notice
+================================================================
+
+1. License Isolation
+   - This directory (`drivers/macos-blackhole/`) contains build scripts,
+     configuration, and packaging scaffolding for an independent macOS Core
+     Audio HAL AudioServerPlugIn (`SonloVirtualMic.driver`) derived from
+     Existential Audio Inc.'s BlackHole source code under the GNU General
+     Public License v3.0 (see `./LICENSE`).
+   - The main Sonlo application and Rust crates (`crates/`, `apps/`) are
+     separately licensed under the Apache License, Version 2.0 (see root
+     `/LICENSE`) and communicate with the driver strictly out-of-process via
+     public macOS Core Audio HAL APIs loaded by `coreaudiod`.
+
+2. Upstream Attribution & Pinned Commit
+   - Upstream Project: Existential Audio Inc. — BlackHole
+   - Upstream Repository: https://github.com/ExistentialAudio/BlackHole
+   - Pinned Upstream Commit: 6008d295ff00c8b57412a23564619963f4ecbeac
+   - Trademark Notice: "BlackHole" and associated artwork/branding are
+     trademarks of Existential Audio Inc. Custom builds produced by these
+     scripts use independent Sonlo branding (`Sonlo Virtual Mic`,
+     `dev.sonlo.virtualmic.driver`) and do NOT redistribute official
+     Existential Audio binaries or trademarks.
+
+3. Public Distribution Gate (TR9 / tech-design.md §4.4)
+   - Local Phase 0 testing is permitted for development evaluation.
+   - Public distribution of prebuilt `.driver` or `.pkg` artifacts is
+     PROHIBITED until all TR9 compliance gates are completed:
+     (a) Documented legal/aggregation review addressing upstream license
+         stance (or written authorization / reopening ADR-1);
+     (b) Co-located, no-extra-charge distribution of corresponding source
+         at the pinned commit, modification list, build/install scripts,
+         GPLv3 full text, and Installation Information assessment (§1/§5/§6).

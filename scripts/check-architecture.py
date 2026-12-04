@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Executable architecture, dependency-boundary, non-goal, and test-hygiene gate for Sonlo.
+
+Replaces unstructured prose rules with deterministic CI checks:
+  1. Workspace crate license == Apache-2.0 and `[lints] workspace = true`.
+  2. Strict unidirectional crate dependency boundaries (`sonlo-core`, `sonlo-audio`, `sonlo-ai`, `sonlo-cli`).
+  3. `#![forbid(unsafe_code)]` in pure-Rust crates (`sonlo-core`, `sonlo-ai`).
+  4. `AudioBackend` and `RealtimeTranslator` traits defined only in `crates/sonlo-core/src/traits.rs`.
+  5. Non-goal guard: `"speechConfig"` never emitted in non-test production Rust code.
+  6. Test pyramid hygiene:
+     - No flat `*_tdd.rs` / `*_functional.rs` files under `crates/*/tests/`.
+     - Every integration suite dir under `crates/*/tests/<suite>/` (except `common`) has `main.rs`.
+     - `#[ignore]` is mandatory on every `e2e_live` test and forbidden in offline (`L0`-`L2`) tests.
+     - Every test function has a `/// [TC-...]` doc tag and behavioral snake_case name (`>= 2` underscores).
+     - No bare `std::env::temp_dir()` + manual `remove_dir_all` cleanup outside a `Drop` impl.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+FORBIDDEN_DEPS: dict[str, set[str]] = {
+    "sonlo-core": {
+        "cpal",
+        "tokio",
+        "tokio-tungstenite",
+        "rustls",
+        "coreaudio-sys",
+        "core-foundation-sys",
+        "rubato",
+        "ringbuf",
+        "clap",
+        "sonlo-audio",
+        "sonlo-ai",
+        "sonlo-cli",
+    },
+    "sonlo-audio": {
+        "tokio-tungstenite",
+        "rustls",
+        "zeroize",
+        "clap",
+        "sonlo-ai",
+        "sonlo-cli",
+    },
+    "sonlo-ai": {
+        "cpal",
+        "coreaudio-sys",
+        "core-foundation-sys",
+        "rubato",
+        "ringbuf",
+        "clap",
+        "sonlo-audio",
+        "sonlo-cli",
+    },
+}
+
+PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
+
+
+def check_cargo_metadata(errors: list[str]) -> None:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    meta = json.loads(proc.stdout)
+    for pkg in meta.get("packages", []):
+        name = pkg["name"]
+        manifest_path = Path(pkg["manifest_path"])
+        rel_manifest = manifest_path.relative_to(ROOT)
+
+        if pkg.get("license") != "Apache-2.0":
+            errors.append(f"{rel_manifest}: workspace crate `{name}` must declare Apache-2.0 license.")
+
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        if not re.search(r"(?m)^\[lints\]\s*\n\s*workspace\s*=\s*true\b", manifest_text):
+            errors.append(f"{rel_manifest}: crate `{name}` must inherit `[lints] workspace = true`.")
+
+        forbidden = FORBIDDEN_DEPS.get(name, set())
+        for dep in pkg.get("dependencies", []):
+            dep_name = dep["name"]
+            if dep_name in forbidden:
+                errors.append(f"{rel_manifest}: crate `{name}` must not depend on `{dep_name}` (boundary violation).")
+
+    for crate in PURE_RUST_NO_UNSAFE_CRATES:
+        lib_rs = ROOT / "crates" / crate / "src" / "lib.rs"
+        if not lib_rs.is_file() or "#![forbid(unsafe_code)]" not in lib_rs.read_text(encoding="utf-8"):
+            errors.append(
+                f"crates/{crate}/src/lib.rs: pure-Rust crate `{crate}` must declare `#![forbid(unsafe_code)]`."
+            )
+
+
+def strip_cfg_test_tail(text: str) -> str:
+    marker = re.search(r"(?m)^\s*#\[cfg\(test\)\]", text)
+    return text[: marker.start()] if marker else text
+
+
+def check_traits_and_nongoals(errors: list[str]) -> None:
+    canonical_traits = ROOT / "crates/sonlo-core/src/traits.rs"
+    trait_re = re.compile(r"\btrait\s+(AudioBackend|RealtimeTranslator)\b")
+    found_traits: set[str] = set()
+
+    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
+        rel = rs_file.relative_to(ROOT)
+        text = rs_file.read_text(encoding="utf-8")
+        prod_text = strip_cfg_test_tail(text)
+
+        for match in trait_re.finditer(prod_text):
+            if rs_file != canonical_traits:
+                errors.append(
+                    f"{rel}: `trait {match.group(1)}` must only be defined in `crates/sonlo-core/src/traits.rs`."
+                )
+            else:
+                found_traits.add(match.group(1))
+
+        if "/tests/" not in f"/{rel.as_posix()}" and '"speechConfig"' in prod_text:
+            errors.append(f"{rel}: production code must omit `speechConfig` to preserve default original voiceprint.")
+
+    for expected in ("AudioBackend", "RealtimeTranslator"):
+        if expected not in found_traits:
+            errors.append(f"crates/sonlo-core/src/traits.rs: missing canonical `trait {expected}` definition.")
+
+
+def check_test_hygiene(errors: list[str]) -> None:
+    for crate_dir in sorted((ROOT / "crates").iterdir()):
+        tests_dir = crate_dir / "tests"
+        if not tests_dir.is_dir():
+            continue
+        for entry in sorted(tests_dir.iterdir()):
+            rel = entry.relative_to(ROOT)
+            if entry.is_file() and entry.suffix == ".rs":
+                if entry.name.endswith(("_tdd.rs", "_functional.rs")):
+                    errors.append(f"{rel}: monolithic flat test file forbidden; use `tests/<suite>/main.rs`.")
+            elif entry.is_dir() and entry.name != "common" and not (entry / "main.rs").is_file():
+                errors.append(f"{rel}: integration test suite directory must contain `main.rs`.")
+
+    test_attr_re = re.compile(r"^\s*#\[(?:tokio::)?test\]")
+    fn_re = re.compile(r"\bfn\s+([a-zA-Z0-9_]+)\s*\(")
+
+    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
+        rel = rs_file.relative_to(ROOT)
+        rel_str = rel.as_posix()
+        text = rs_file.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        is_live = "/tests/e2e_live/" in f"/{rel_str}"
+
+        for idx, line in enumerate(lines):
+            if not test_attr_re.match(line):
+                continue
+
+            back_window = lines[max(0, idx - 8) : idx]
+            near_window = lines[max(0, idx - 3) : min(len(lines), idx + 4)]
+            fwd_window = lines[idx : min(len(lines), idx + 6)]
+
+            has_tc = any("[TC-" in item for item in back_window)
+            has_ignore = any("#[ignore" in item for item in near_window)
+            fn_name = None
+            for candidate in fwd_window:
+                match = fn_re.search(candidate)
+                if match:
+                    fn_name = match.group(1)
+                    break
+
+            if not has_tc:
+                errors.append(f"{rel}:{idx + 1} ({fn_name}): test must include a `/// [TC-...]` doc-comment tag.")
+            if fn_name and fn_name.count("_") < 2:
+                errors.append(
+                    f"{rel}:{idx + 1} ({fn_name}): test name must follow `<subject>_<scenario>_<expected_outcome>`."
+                )
+            if is_live and not has_ignore:
+                errors.append(f"{rel}:{idx + 1} ({fn_name}): every L3 `e2e_live` test must be marked `#[ignore]`.")
+            if not is_live and has_ignore:
+                errors.append(f"{rel}:{idx + 1} ({fn_name}): offline L0-L2 tests must not be marked `#[ignore]`.")
+
+        # Ensure tests using std::env::temp_dir() clean up via a Drop guard instead of bare remove_dir_all.
+        if "std::env::temp_dir()" in text and "remove_dir_all" in text and "impl Drop for" not in text:
+            errors.append(
+                f"{rel}: tests creating temporary directories with `temp_dir()` must use a `Drop` guard for cleanup."
+            )
+
+
+def main() -> int:
+    errors: list[str] = []
+    check_cargo_metadata(errors)
+    check_traits_and_nongoals(errors)
+    check_test_hygiene(errors)
+
+    if errors:
+        print("[arch] ERROR: Architectural or test-hygiene check failed:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print("[arch] OK: Crate boundaries, non-goals, and test hygiene checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

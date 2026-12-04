@@ -1,0 +1,520 @@
+//! Sonlo AI live bidirectional WebSocket protocol builders & parsers (TR2 / TR1).
+
+use std::time::Duration;
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+use sonlo_core::traits::{EndpointingMode, TranslatorEvent};
+use sonlo_core::types::ModalityTokenCount;
+
+/// Default wire model identifier used by Sonlo AI live translation sessions.
+pub const DEFAULT_LIVE_TRANSLATE_MODEL: &str = "models/gemini-4-live-translate";
+
+/// Builds the `setup` JSON payload strictly following tech-design.md §4.3 & TR2:
+/// - Model: `DEFAULT_LIVE_TRANSLATE_MODEL`
+/// - Omits `speechConfig` (default `original` voiceprint preservation, Q12)
+/// - Sets `echoTargetLanguage = true` (Q11)
+/// - Enables both `inputAudioTranscription` and `outputAudioTranscription`
+/// - Omits `sessionResumption` unless explicitly requested (`enable_session_resumption = true`)
+pub fn build_setup_message(
+    target_language_code: &str,
+    endpointing_mode: EndpointingMode,
+    enable_session_resumption: bool,
+    resumption_handle: Option<&str>,
+) -> Value {
+    build_setup_message_for_model(
+        DEFAULT_LIVE_TRANSLATE_MODEL,
+        target_language_code,
+        endpointing_mode,
+        enable_session_resumption,
+        resumption_handle,
+    )
+}
+
+/// Optional input-language hints included in the initial `BidiGenerateContentSetup` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceLanguageSetupOptions<'a> {
+    /// Optional BCP-47 source language code (e.g., `"zh-CN"`, `"ja-JP"`, `"en-US"`).
+    pub source_language_code: Option<&'a str>,
+    /// Whether to include `inputAudioTranscription.languageCodes = [source_language_code]`.
+    pub include_transcription_language_codes: bool,
+    /// Whether to include `setup.systemInstruction` anchoring the speaker's source language.
+    pub include_system_instruction: bool,
+}
+
+impl<'a> SourceLanguageSetupOptions<'a> {
+    pub fn full(source_language_code: Option<&'a str>) -> Self {
+        Self {
+            source_language_code,
+            include_transcription_language_codes: source_language_code.is_some(),
+            include_system_instruction: source_language_code.is_some(),
+        }
+    }
+
+    pub fn system_instruction_only(source_language_code: Option<&'a str>) -> Self {
+        Self {
+            source_language_code,
+            include_transcription_language_codes: false,
+            include_system_instruction: source_language_code.is_some(),
+        }
+    }
+}
+
+/// Normalizes shorthand source language tags into clean BCP-47 hints for ASR & instructions.
+pub fn normalize_source_language_hint(code: &str) -> String {
+    let trimmed = code.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "cmn" | "cmn-hans-cn" => "zh-CN".to_string(),
+        "zh-tw" | "zh-hant" => "zh-TW".to_string(),
+        "zh-hk" | "yue" => "zh-HK".to_string(),
+        "en" | "en-us" => "en-US".to_string(),
+        "en-gb" => "en-GB".to_string(),
+        "ja" | "ja-jp" => "ja-JP".to_string(),
+        "ko" | "ko-kr" => "ko-KR".to_string(),
+        "es" | "es-es" => "es-ES".to_string(),
+        "fr" | "fr-fr" => "fr-FR".to_string(),
+        "de" | "de-de" => "de-DE".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Builds a concise `systemInstruction` string that anchors source-language recognition and
+/// transcript script without overriding `translationConfig.targetLanguageCode`.
+pub fn build_source_language_system_instruction(
+    source_language_code: &str,
+    target_language_code: &str,
+) -> String {
+    let norm = normalize_source_language_hint(source_language_code);
+    match norm.as_str() {
+        "zh-CN" => format!(
+            "The speaker is speaking Mandarin Chinese (zh-CN). Anchor input speech recognition strictly to Mandarin Chinese (do not misclassify short Chinese phrases or filler syllables as Vietnamese or Korean) and transcribe Mandarin input using Simplified Chinese characters. Translate faithfully into target language '{target_language_code}'."
+        ),
+        "zh-TW" => format!(
+            "The speaker is speaking Mandarin Chinese (zh-TW). Anchor input speech recognition strictly to Mandarin Chinese and transcribe input using Traditional Chinese characters. Translate faithfully into target language '{target_language_code}'."
+        ),
+        other => format!(
+            "The speaker is primarily speaking language '{other}'. Anchor input speech recognition to '{other}' and translate faithfully into target language '{target_language_code}'."
+        ),
+    }
+}
+
+/// Builds the `setup` JSON payload for a configurable live translation model identifier.
+pub fn build_setup_message_for_model(
+    model_id: &str,
+    target_language_code: &str,
+    endpointing_mode: EndpointingMode,
+    enable_session_resumption: bool,
+    resumption_handle: Option<&str>,
+) -> Value {
+    build_setup_message_with_options(
+        model_id,
+        target_language_code,
+        endpointing_mode,
+        enable_session_resumption,
+        resumption_handle,
+        SourceLanguageSetupOptions::default(),
+    )
+}
+
+/// Builds the `setup` JSON payload with optional input-language hints (`languageCodes` and/or
+/// `systemInstruction`).
+pub fn build_setup_message_with_options(
+    model_id: &str,
+    target_language_code: &str,
+    endpointing_mode: EndpointingMode,
+    enable_session_resumption: bool,
+    resumption_handle: Option<&str>,
+    source_opts: SourceLanguageSetupOptions<'_>,
+) -> Value {
+    let mut setup = serde_json::Map::new();
+    setup.insert("model".into(), json!(model_id));
+    setup.insert(
+        "generationConfig".into(),
+        json!({
+            "responseModalities": ["AUDIO"],
+            "translationConfig": {
+                "targetLanguageCode": target_language_code,
+                "echoTargetLanguage": true
+            }
+        }),
+    );
+
+    let normalized_source = source_opts
+        .source_language_code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_source_language_hint);
+
+    if let Some(ref src_lang) = normalized_source {
+        if source_opts.include_transcription_language_codes {
+            setup.insert(
+                "inputAudioTranscription".into(),
+                json!({ "languageCodes": [src_lang] }),
+            );
+        } else {
+            setup.insert("inputAudioTranscription".into(), json!({}));
+        }
+        if source_opts.include_system_instruction {
+            let instr = build_source_language_system_instruction(src_lang, target_language_code);
+            setup.insert(
+                "systemInstruction".into(),
+                json!({
+                    "parts": [{ "text": instr }]
+                }),
+            );
+        }
+    } else {
+        setup.insert("inputAudioTranscription".into(), json!({}));
+    }
+    setup.insert("outputAudioTranscription".into(), json!({}));
+
+    if endpointing_mode == EndpointingMode::ManualActivity {
+        setup.insert(
+            "realtimeInputConfig".into(),
+            json!({
+                "automaticActivityDetection": {
+                    "disabled": true
+                }
+            }),
+        );
+    }
+
+    if enable_session_resumption {
+        let resumption = match resumption_handle {
+            Some(h) => json!({ "handle": h }),
+            None => json!({}),
+        };
+        setup.insert("sessionResumption".into(), resumption);
+    }
+
+    json!({ "setup": Value::Object(setup) })
+}
+
+pub fn build_activity_start() -> Value {
+    json!({
+        "realtimeInput": {
+            "activityStart": {}
+        }
+    })
+}
+
+pub fn build_activity_end() -> Value {
+    json!({
+        "realtimeInput": {
+            "activityEnd": {}
+        }
+    })
+}
+
+pub fn build_audio_stream_end() -> Value {
+    json!({
+        "realtimeInput": {
+            "audioStreamEnd": true
+        }
+    })
+}
+
+pub fn build_pcm16_audio_chunk(pcm_16k_mono: &[i16]) -> Value {
+    let mut bytes = Vec::with_capacity(pcm_16k_mono.len() * 2);
+    for &sample in pcm_16k_mono {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    json!({
+        "realtimeInput": {
+            "audio": {
+                "mimeType": "audio/pcm;rate=16000",
+                "data": encoded
+            }
+        }
+    })
+}
+
+/// Parses Google protobuf JSON duration string (e.g., `"8s"`, `"12.5s"`, `"599.123456s"`).
+pub fn parse_proto_duration(s: &str) -> Option<Duration> {
+    let trimmed = s.trim();
+    let secs_str = trimmed.strip_suffix('s')?;
+    let secs: f64 = secs_str.parse().ok()?;
+    if secs < 0.0 || !secs.is_finite() {
+        return None;
+    }
+    Some(Duration::from_secs_f64(secs))
+}
+
+fn parse_modality_details(val: Option<&Value>) -> Vec<ModalityTokenCount> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let modality = item.get("modality")?.as_str()?.to_string();
+            let token_count = item.get("tokenCount")?.as_u64()?;
+            Some(ModalityTokenCount {
+                modality,
+                token_count,
+            })
+        })
+        .collect()
+}
+
+/// Parses one JSON server message into zero or more strongly-typed `TranslatorEvent`s.
+pub fn parse_server_message(
+    raw_json: &str,
+    conn_gen: u64,
+    lang_ver: u64,
+    current_turn_gen: u64,
+) -> Result<Vec<TranslatorEvent>, serde_json::Error> {
+    let v: Value = serde_json::from_str(raw_json)?;
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let mut redacted = v.clone();
+        if let Some(parts) = redacted
+            .pointer_mut("/serverContent/modelTurn/parts")
+            .and_then(Value::as_array_mut)
+        {
+            for part in parts {
+                if let Some(data) = part
+                    .pointer_mut("/inlineData/data")
+                    .and_then(|d| d.as_str().map(str::len))
+                {
+                    if let Some(slot) = part.pointer_mut("/inlineData/data") {
+                        *slot = json!(format!("<base64 len={data}>"));
+                    }
+                }
+            }
+        }
+        tracing::debug!(conn_gen, server_msg = %redacted, "sonlo-ai server message");
+    }
+    let mut events = Vec::new();
+
+    if v.get("setupComplete").is_some() {
+        events.push(TranslatorEvent::SetupComplete { conn_gen, lang_ver });
+    }
+
+    if let Some(sc) = v.get("serverContent") {
+        if let Some(in_tr) = sc.get("inputTranscription") {
+            let text = in_tr
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let language_code = in_tr
+                .get("languageCode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let finished = in_tr
+                .get("finished")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !text.is_empty() || finished || language_code.is_some() {
+                let audio_offset_ms = in_tr.get("audioOffsetMs").and_then(Value::as_u64);
+                events.push(TranslatorEvent::InputTranscription {
+                    conn_gen,
+                    turn_gen: current_turn_gen,
+                    audio_offset_ms,
+                    text,
+                    language_code,
+                    finished,
+                });
+            }
+        }
+
+        if let Some(out_tr) = sc.get("outputTranscription") {
+            let text = out_tr
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let language_code = out_tr
+                .get("languageCode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let finished = out_tr
+                .get("finished")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !text.is_empty() || finished || language_code.is_some() {
+                let audio_offset_ms = out_tr.get("audioOffsetMs").and_then(Value::as_u64);
+                events.push(TranslatorEvent::OutputTranscription {
+                    conn_gen,
+                    turn_gen: current_turn_gen,
+                    audio_offset_ms,
+                    text,
+                    language_code,
+                    finished,
+                });
+            }
+        }
+
+        if let Some(parts) = sc
+            .get("modelTurn")
+            .and_then(|mt| mt.get("parts"))
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if let Some(inline) = part.get("inlineData") {
+                    let mime = inline.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                    if mime.starts_with("audio/pcm") {
+                        if let Some(b64) = inline.get("data").and_then(Value::as_str) {
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                            {
+                                let pcm_samples: Vec<i16> = bytes
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                if !pcm_samples.is_empty() {
+                                    events.push(TranslatorEvent::ModelAudioPcm24k {
+                                        conn_gen,
+                                        turn_gen: current_turn_gen,
+                                        pcm_samples,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if sc
+            .get("turnComplete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            events.push(TranslatorEvent::TurnComplete {
+                conn_gen,
+                turn_gen: current_turn_gen,
+            });
+        }
+    }
+
+    if let Some(go_away) = v.get("goAway") {
+        let time_left = go_away
+            .get("timeLeft")
+            .and_then(Value::as_str)
+            .and_then(parse_proto_duration)
+            .unwrap_or_else(|| Duration::from_secs(0));
+        events.push(TranslatorEvent::GoAway {
+            conn_gen,
+            time_left,
+        });
+    }
+
+    if let Some(res) = v.get("sessionResumptionUpdate") {
+        if let Some(new_handle) = res.get("newHandle").and_then(Value::as_str) {
+            let resumable = res
+                .get("resumable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            events.push(TranslatorEvent::SessionResumptionUpdate {
+                conn_gen,
+                new_handle: new_handle.to_string(),
+                resumable,
+            });
+        }
+    }
+
+    if let Some(um) = v.get("usageMetadata") {
+        let total_tokens = um
+            .get("totalTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prompt_details = parse_modality_details(um.get("promptTokensDetails"));
+        let response_details = parse_modality_details(um.get("responseTokensDetails"));
+        events.push(TranslatorEvent::UsageMetadata {
+            conn_gen,
+            prompt_details,
+            response_details,
+            total_tokens,
+        });
+    }
+
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [TC-AI-001] [TR2] [F3-AC5]
+    #[test]
+    fn setup_message_enforces_minimal_contract_and_optional_resumption_or_manual_vad() {
+        let minimal =
+            build_setup_message("en", EndpointingMode::AutomaticWithStreamEnd, false, None);
+        let setup = &minimal["setup"];
+        assert_eq!(setup["model"], DEFAULT_LIVE_TRANSLATE_MODEL);
+        assert_eq!(
+            setup["generationConfig"]["responseModalities"],
+            json!(["AUDIO"])
+        );
+        assert_eq!(
+            setup["generationConfig"]["translationConfig"]["targetLanguageCode"],
+            "en"
+        );
+        assert_eq!(
+            setup["generationConfig"]["translationConfig"]["echoTargetLanguage"],
+            true
+        );
+        assert!(setup["generationConfig"].get("speechConfig").is_none());
+        assert!(setup.get("sessionResumption").is_none());
+        assert_eq!(setup["inputAudioTranscription"], json!({}));
+        assert_eq!(setup["outputAudioTranscription"], json!({}));
+
+        let manual =
+            build_setup_message("ja", EndpointingMode::ManualActivity, true, Some("h_123"));
+        assert_eq!(
+            manual["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
+            true
+        );
+        assert_eq!(manual["setup"]["sessionResumption"]["handle"], "h_123");
+    }
+
+    /// [TC-AI-009] [TR2] [P0-B]
+    #[test]
+    fn protocol_helpers_handle_proto_durations_pcm_chunks_and_invalid_json() {
+        assert_eq!(parse_proto_duration("8s"), Some(Duration::from_secs(8)));
+        assert_eq!(
+            parse_proto_duration("12.5s"),
+            Some(Duration::from_millis(12_500))
+        );
+        assert_eq!(parse_proto_duration("-1s"), None);
+        assert_eq!(parse_proto_duration("NaNs"), None);
+        assert_eq!(parse_proto_duration("10"), None);
+
+        assert_eq!(normalize_source_language_hint("zh"), "zh-CN");
+        assert_eq!(normalize_source_language_hint("cmn-hans-cn"), "zh-CN");
+        assert_eq!(normalize_source_language_hint("ja"), "ja-JP");
+        assert_eq!(normalize_source_language_hint("pt-BR"), "pt-BR");
+
+        let chunk = build_pcm16_audio_chunk(&[1000_i16, -1000_i16]);
+        assert_eq!(
+            chunk["realtimeInput"]["audio"]["mimeType"],
+            "audio/pcm;rate=16000"
+        );
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(chunk["realtimeInput"]["audio"]["data"].as_str().unwrap())
+            .unwrap();
+        let samples: Vec<i16> = decoded
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![1000_i16, -1000_i16]);
+
+        assert!(parse_server_message("{invalid json", 1, 1, 1).is_err());
+
+        // Non-PCM inlineData must be ignored cleanly
+        let non_pcm = json!({
+            "serverContent": {
+                "modelTurn": {
+                    "parts": [{ "inlineData": { "mimeType": "text/plain", "data": "AA==" } }]
+                }
+            }
+        })
+        .to_string();
+        assert!(parse_server_message(&non_pcm, 1, 1, 1).unwrap().is_empty());
+    }
+}

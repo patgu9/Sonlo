@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "license": "GPL-3.0-only",
+  "upstream_repo": "https://github.com/ExistentialAudio/BlackHole.git",
+  "upstream_commit": "6008d295ff00c8b57412a23564619963f4ecbeac",
+  "driver_version": "0.1.0-p0",
+  "plugin_bundle_id": "dev.sonlo.virtualmic.driver",
+  "driver_name": "SonloVirtualMic",
+  "visible_device_name": "Sonlo Virtual Mic",
+  "hidden_writer_name": "Sonlo Virtual Mic Writer",
+  "main_device_uid": "SonloVirtualMic_UID",
+  "mirror_device_uid": "SonloVirtualMic_2_UID",
+  "box_uid": "SonloVirtualMic_UID",
+  "model_uid": "SonloVirtualMic_ModelUID",
+  "expected_visible_count": 1,
+  "channels": 2,
+  "isolation_mode": "visible_readonly_mic_plus_hidden_writer",
+  "duplex_fallback_allowed": false,
+  "binary_sha256": "15c12f3824a1b31b5049eab8fced30a70f449f68b649fb26563ccdab2cab70f7"
+}

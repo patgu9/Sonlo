@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    name: Lint & Offline Tests (macOS)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Ruff and ShellCheck
+        run: |
+          brew install shellcheck
+          curl -LsSf https://astral.sh/ruff/install.sh | sh
+
+      - name: Run unified lint gate
+        run: ./scripts/lint.sh
+
+      - name: Run offline test suite (default features)
+        run: cargo test --workspace --locked
+
+      - name: Run offline test suite (--no-default-features)
+        run: cargo test --workspace --no-default-features --locked

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 pub const PASSTHROUGH_MARKER_TEXT: &str = "原声直通，未翻译";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TranscriptEntryKind {
     Translation {
         source_text: String,
@@ -16,6 +16,36 @@ pub enum TranscriptEntryKind {
         target_finished: bool,
     },
     PassthroughUntranslated,
+}
+
+impl std::fmt::Debug for TranscriptEntryKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Translation {
+                source_text,
+                target_text,
+                source_language_code,
+                target_language_code,
+                source_finished,
+                target_finished,
+            } => f
+                .debug_struct("Translation")
+                .field(
+                    "source_text",
+                    &format_args!("<redacted len={}>", source_text.len()),
+                )
+                .field(
+                    "target_text",
+                    &format_args!("<redacted len={}>", target_text.len()),
+                )
+                .field("source_language_code", source_language_code)
+                .field("target_language_code", target_language_code)
+                .field("source_finished", source_finished)
+                .field("target_finished", target_finished)
+                .finish(),
+            Self::PassthroughUntranslated => f.write_str("PassthroughUntranslated"),
+        }
+    }
 }
 
 /// Merges an incoming transcription `text` fragment into `dst` while enforcing `finished`
@@ -88,7 +118,7 @@ fn append_fragment_with_spacing(dst: &mut String, text: &str) {
     dst.push_str(text);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntry {
     pub entry_id: u64,
     pub conn_gen: u64,
@@ -96,6 +126,19 @@ pub struct TranscriptEntry {
     pub clear_gen: u64,
     pub kind: TranscriptEntryKind,
     pub finalized: bool,
+}
+
+impl std::fmt::Debug for TranscriptEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptEntry")
+            .field("entry_id", &self.entry_id)
+            .field("conn_gen", &self.conn_gen)
+            .field("turn_gen", &self.turn_gen)
+            .field("clear_gen", &self.clear_gen)
+            .field("kind", &self.kind)
+            .field("finalized", &self.finalized)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,5 +599,31 @@ mod tests {
         ));
         assert_eq!(empty_fin_buf, "Done");
         assert!(empty_fin);
+    }
+
+    /// [TC-CORE-032] [TR26]
+    #[test]
+    fn transcript_entry_and_kind_debug_redact_user_text() {
+        let kind = TranscriptEntryKind::Translation {
+            source_text: "SECRET_SOURCE_PHRASE".into(),
+            target_text: "SECRET_TARGET_PHRASE".into(),
+            source_language_code: Some("zh".into()),
+            target_language_code: Some("en".into()),
+            source_finished: true,
+            target_finished: true,
+        };
+        let entry = TranscriptEntry {
+            entry_id: 7,
+            conn_gen: 1,
+            turn_gen: 2,
+            clear_gen: 0,
+            kind: kind.clone(),
+            finalized: true,
+        };
+        let dk = format!("{kind:?}");
+        let de = format!("{entry:?}");
+        assert!(!dk.contains("SECRET_SOURCE_PHRASE") && !dk.contains("SECRET_TARGET_PHRASE"));
+        assert!(!de.contains("SECRET_SOURCE_PHRASE") && !de.contains("SECRET_TARGET_PHRASE"));
+        assert!(de.contains("<redacted len="));
     }
 }

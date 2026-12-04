@@ -37,7 +37,7 @@ pub enum EndpointingMode {
 }
 
 /// Events emitted by a `RealtimeTranslator` adapter toward `sonlo-core`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TranslatorEvent {
     SetupComplete {
         conn_gen: u64,
@@ -89,6 +89,103 @@ pub enum TranslatorEvent {
     },
 }
 
+impl std::fmt::Debug for TranslatorEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetupComplete { conn_gen, lang_ver } => f
+                .debug_struct("SetupComplete")
+                .field("conn_gen", conn_gen)
+                .field("lang_ver", lang_ver)
+                .finish(),
+            Self::ModelAudioPcm24k {
+                conn_gen,
+                turn_gen,
+                pcm_samples,
+            } => f
+                .debug_struct("ModelAudioPcm24k")
+                .field("conn_gen", conn_gen)
+                .field("turn_gen", turn_gen)
+                .field("pcm_samples_len", &pcm_samples.len())
+                .finish(),
+            Self::InputTranscription {
+                conn_gen,
+                turn_gen,
+                audio_offset_ms,
+                text,
+                language_code,
+                finished,
+            } => f
+                .debug_struct("InputTranscription")
+                .field("conn_gen", conn_gen)
+                .field("turn_gen", turn_gen)
+                .field("audio_offset_ms", audio_offset_ms)
+                .field("text", &format_args!("<redacted len={}>", text.len()))
+                .field("language_code", language_code)
+                .field("finished", finished)
+                .finish(),
+            Self::OutputTranscription {
+                conn_gen,
+                turn_gen,
+                audio_offset_ms,
+                text,
+                language_code,
+                finished,
+            } => f
+                .debug_struct("OutputTranscription")
+                .field("conn_gen", conn_gen)
+                .field("turn_gen", turn_gen)
+                .field("audio_offset_ms", audio_offset_ms)
+                .field("text", &format_args!("<redacted len={}>", text.len()))
+                .field("language_code", language_code)
+                .field("finished", finished)
+                .finish(),
+            Self::TurnComplete { conn_gen, turn_gen } => f
+                .debug_struct("TurnComplete")
+                .field("conn_gen", conn_gen)
+                .field("turn_gen", turn_gen)
+                .finish(),
+            Self::GoAway {
+                conn_gen,
+                time_left,
+            } => f
+                .debug_struct("GoAway")
+                .field("conn_gen", conn_gen)
+                .field("time_left", time_left)
+                .finish(),
+            Self::SessionResumptionUpdate {
+                conn_gen,
+                new_handle,
+                resumable,
+            } => f
+                .debug_struct("SessionResumptionUpdate")
+                .field("conn_gen", conn_gen)
+                .field(
+                    "new_handle",
+                    &format_args!("<redacted len={}>", new_handle.len()),
+                )
+                .field("resumable", resumable)
+                .finish(),
+            Self::UsageMetadata {
+                conn_gen,
+                prompt_details,
+                response_details,
+                total_tokens,
+            } => f
+                .debug_struct("UsageMetadata")
+                .field("conn_gen", conn_gen)
+                .field("prompt_details", prompt_details)
+                .field("response_details", response_details)
+                .field("total_tokens", total_tokens)
+                .finish(),
+            Self::Disconnected { conn_gen, reason } => f
+                .debug_struct("Disconnected")
+                .field("conn_gen", conn_gen)
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
 /// Capability trait implemented by `sonlo-audio`.
 pub trait AudioBackend: Send + Sync {
     fn safety_gate(&self) -> Arc<SafetyGate>;
@@ -114,4 +211,56 @@ pub trait RealtimeTranslator: Send + Sync {
     fn endpointing_mode(&self) -> EndpointingMode;
     fn invalidate_turn(&self, conn_gen: u64, old_turn_gen: u64);
     fn close_connection(&self, conn_gen: u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [TC-CORE-031] [TR26]
+    #[test]
+    fn translator_event_debug_redacts_transcripts_handles_and_pcm_samples() {
+        let in_ev = TranslatorEvent::InputTranscription {
+            conn_gen: 1,
+            turn_gen: 2,
+            audio_offset_ms: Some(100),
+            text: "SECRET_INPUT_TEXT_99".into(),
+            language_code: Some("zh".into()),
+            finished: true,
+        };
+        let out_ev = TranslatorEvent::OutputTranscription {
+            conn_gen: 1,
+            turn_gen: 2,
+            audio_offset_ms: Some(200),
+            text: "SECRET_OUTPUT_TEXT_88".into(),
+            language_code: Some("en".into()),
+            finished: true,
+        };
+        let pcm_ev = TranslatorEvent::ModelAudioPcm24k {
+            conn_gen: 1,
+            turn_gen: 2,
+            pcm_samples: vec![19876, -24321, 5432],
+        };
+        let handle_ev = TranslatorEvent::SessionResumptionUpdate {
+            conn_gen: 1,
+            new_handle: "SECRET_SESSION_HANDLE_77".into(),
+            resumable: true,
+        };
+
+        let d_in = format!("{in_ev:?}");
+        let d_out = format!("{out_ev:?}");
+        let d_pcm = format!("{pcm_ev:?}");
+        let d_handle = format!("{handle_ev:?}");
+
+        assert!(!d_in.contains("SECRET_INPUT_TEXT_99") && d_in.contains("<redacted len="));
+        assert!(!d_out.contains("SECRET_OUTPUT_TEXT_88") && d_out.contains("<redacted len="));
+        assert!(
+            !d_pcm.contains("19876")
+                && !d_pcm.contains("-24321")
+                && d_pcm.contains("pcm_samples_len: 3")
+        );
+        assert!(
+            !d_handle.contains("SECRET_SESSION_HANDLE_77") && d_handle.contains("<redacted len=")
+        );
+    }
 }

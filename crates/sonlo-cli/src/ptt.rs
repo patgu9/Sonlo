@@ -441,27 +441,22 @@ fn spawn_preconnect_task(
     conn_gen: u64,
     lang: String,
     lang_ver: u64,
-    api_key: String,
+    api_key: Zeroizing<String>,
     cfg: AiClientConfig,
 ) -> oneshot::Receiver<Result<PreconnectReady, String>> {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let res = AiLiveClient::connect_ready(
-            conn_gen,
-            lang_ver,
-            Zeroizing::new(api_key),
-            cfg,
-            Duration::from_secs(10),
-        )
-        .await
-        .map(|(client, _mode)| PreconnectReady {
-            conn_gen,
-            lang,
-            lang_ver,
-            client,
-            connected_at: Instant::now(),
-        })
-        .map_err(|e| e.to_string());
+        let res =
+            AiLiveClient::connect_ready(conn_gen, lang_ver, api_key, cfg, Duration::from_secs(10))
+                .await
+                .map(|(client, _mode)| PreconnectReady {
+                    conn_gen,
+                    lang,
+                    lang_ver,
+                    client,
+                    connected_at: Instant::now(),
+                })
+                .map_err(|e| e.to_string());
         let _ = tx.send(res);
     });
     rx
@@ -837,7 +832,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                 next_conn_gen,
                 current_lang.clone(),
                 lang_ver,
-                api_key.as_str().to_string(),
+                api_key.clone(),
                 make_client_cfg(&current_lang),
             ));
         }
@@ -887,7 +882,8 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                         }
                     }
                     UserControl::SimulateScreenLock => {
-                        // TR19 safety override: immediately silence & abort ALL active + draining turns!
+                        // TR19 safety override: synchronously close SafetyGate BEFORE async/buffer teardown!
+                        let _ = sm.force_release_ptt(ForceReleaseReason::ScreenLock, session_start.elapsed());
                         ptt_is_down = false;
                         last_space_key_at = None;
                         mic_capture_active.store(false, Ordering::Release);
@@ -910,7 +906,6 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                                 c.close_connection(c.conn_gen());
                             }
                         }
-                        let _ = sm.force_release_ptt(ForceReleaseReason::ScreenLock, session_start.elapsed());
                         state_transitions.push(sm.state().canonical_label().to_string());
                         hud_log(&format!(
                             "[安全] 🔒 模拟锁屏强制松键 -> {}（已瞬时静音截断全部轮次）",
@@ -1215,7 +1210,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                             next_conn_gen,
                             current_lang.clone(),
                             lang_ver,
-                            api_key.as_str().to_string(),
+                            api_key.clone(),
                             make_client_cfg(&current_lang),
                         ));
                         hud_log("[连接] ↻ 105s 零成本预防性后台换连启动（规避 120s 空闲超时）");
@@ -1445,7 +1440,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                         next_conn_gen,
                         current_lang.clone(),
                         lang_ver,
-                        api_key.as_str().to_string(),
+                        api_key.clone(),
                         make_client_cfg(&current_lang),
                     ));
                 }

@@ -1152,12 +1152,13 @@ impl CoreStateMachine {
                         }));
                         if !self.draining_tails.is_empty() {
                             self.active_tail_draining = false;
+                            let _ = self.safety_gate.sync_on_ptt_up(false);
                             self.transition_to(TransportState::Tail);
                         } else if self.active_conn_gen.is_some() {
-                            self.safety_gate.close_output_silence();
+                            let _ = self.safety_gate.sync_force_close_all();
                             self.transition_to(TransportState::Ready);
                         } else {
-                            self.safety_gate.close_output_silence();
+                            let _ = self.safety_gate.sync_force_close_all();
                             self.transition_to(TransportState::PassthroughIdle);
                         }
                         actions.push(CoreAction::StateChanged(self.state_snapshot()));
@@ -1411,16 +1412,21 @@ impl CoreStateMachine {
                 self.pending_turn = None;
                 self.active_press_id = None;
                 self.active_press_gens = None;
-                self.safety_gate.close_output_silence();
                 actions.push(CoreAction::DiscardPendingAudio);
                 actions.push(CoreAction::EmitAlert(AlertEvent {
                     code: "LANGUAGE_CANDIDATE_FAILED".into(),
                     severity: AlertSeverity::Warning,
                     message: format!("目标语言连接失败：{reason}"),
                 }));
-                if self.active_conn_gen.is_some() {
+                if !self.draining_tails.is_empty() {
+                    self.active_tail_draining = false;
+                    let _ = self.safety_gate.sync_on_ptt_up(false);
+                    self.transition_to(TransportState::Tail);
+                } else if self.active_conn_gen.is_some() {
+                    let _ = self.safety_gate.sync_force_close_all();
                     self.transition_to(TransportState::Ready);
                 } else {
+                    let _ = self.safety_gate.sync_force_close_all();
                     self.transition_to(TransportState::PassthroughIdle);
                 }
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
@@ -1640,6 +1646,15 @@ impl CoreStateMachine {
     }
 
     fn transition_to(&mut self, next: TransportState) {
+        if !next.allows_audio_output() {
+            let _ = self.safety_gate.sync_force_close_all();
+        }
+        debug_assert!(
+            next.allows_audio_output()
+                || (self.safety_gate.output_mode() == OutputGateMode::Silence
+                    && !self.safety_gate.is_capture_open()),
+            "TR19 invariant violated on transition to {next:?}"
+        );
         if self.state != next {
             tracing::debug!(from = ?self.state, to = ?next, seq = self.state_seq + 1, "state transition");
             self.state = next;

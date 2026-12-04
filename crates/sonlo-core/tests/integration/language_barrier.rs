@@ -177,7 +177,49 @@ fn language_change_mid_turn_defers_until_ready_and_candidate_failure_aborts_pend
     assert!(sm.pending_turn().is_none());
     assert_eq!(sm.state(), TransportState::Ready);
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+    assert!(!sm.safety_gate().is_capture_open());
     assert!(fail_actions
         .iter()
         .any(|a| matches!(a, CoreAction::EmitAlert(e) if e.code == "LANGUAGE_CANDIDATE_FAILED")));
+}
+
+/// [TC-CORE-030] [F3-AC3] [TR19] [TR21]
+#[test]
+fn pending_turn_timeout_and_candidate_drop_close_capture_gate_synchronously() {
+    let mut sm = CoreStateMachine::new();
+    let _ = boot_to_ready(&mut sm, Duration::from_secs(0));
+
+    // 1. PendingTurn deadline timeout closes capture_open & silence gate
+    let _ = sm
+        .set_target_language("ja", Duration::from_secs(1))
+        .unwrap();
+    let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
+    assert!(sm.safety_gate().is_capture_open());
+    let press_id = sm.pending_turn().unwrap().press_id;
+    let _ = sm.handle_event(
+        CoreEvent::SpeechConfirmed { press_id },
+        Duration::from_millis(1200),
+    );
+    let _ = sm.handle_event(CoreEvent::Tick, Duration::from_secs(4));
+    assert_eq!(sm.state(), TransportState::Ready);
+    assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+    assert!(!sm.safety_gate().is_capture_open());
+
+    // 2. Standby candidate drop during PendingTurn closes capture_open & silence gate
+    let _ = sm
+        .set_target_language("de", Duration::from_secs(5))
+        .unwrap();
+    let _ = sm.on_ptt_down(Duration::from_secs(5)).unwrap();
+    assert!(sm.safety_gate().is_capture_open());
+    let de_conn = sm.standby_conn_gen().unwrap();
+    let _ = sm.handle_event(
+        CoreEvent::ConnectionLost {
+            conn_gen: de_conn,
+            reason: "candidate drop".into(),
+        },
+        Duration::from_millis(5200),
+    );
+    assert_eq!(sm.state(), TransportState::Ready);
+    assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+    assert!(!sm.safety_gate().is_capture_open());
 }

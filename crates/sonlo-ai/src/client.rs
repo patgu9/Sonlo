@@ -129,12 +129,16 @@ impl AiProviderKind {
         headers: &mut tokio_tungstenite::tungstenite::http::HeaderMap,
         api_key: &str,
     ) -> Result<(), AiError> {
-        let raw_val = match self {
-            Self::OpenAiRealtime => format!("Bearer {api_key}"),
-            Self::GeminiLive | Self::MicrosoftSpeech | Self::CustomLiveWs => api_key.to_string(),
+        let mut header_val = match self {
+            Self::OpenAiRealtime => {
+                let bearer = Zeroizing::new(format!("Bearer {api_key}"));
+                HeaderValue::from_str(bearer.as_str()).map_err(|_| AiError::InvalidApiKeyHeader)?
+            }
+            Self::GeminiLive | Self::MicrosoftSpeech | Self::CustomLiveWs => {
+                HeaderValue::from_str(api_key).map_err(|_| AiError::InvalidApiKeyHeader)?
+            }
         };
-        let header_val =
-            HeaderValue::from_str(&raw_val).map_err(|_| AiError::InvalidApiKeyHeader)?;
+        header_val.set_sensitive(true);
         let header_name =
             tokio_tungstenite::tungstenite::http::header::HeaderName::from_static(match self {
                 Self::GeminiLive | Self::CustomLiveWs => "x-goog-api-key",
@@ -755,5 +759,33 @@ mod tests {
             .expect_err("CRLF in API key must fail header validation");
         assert!(matches!(err, AiError::InvalidApiKeyHeader));
         assert!(headers.is_empty());
+    }
+
+    /// [TC-AI-011] [TR26]
+    #[test]
+    fn provider_auth_header_marks_value_sensitive_across_all_providers() {
+        for provider in [
+            AiProviderKind::GeminiLive,
+            AiProviderKind::MicrosoftSpeech,
+            AiProviderKind::OpenAiRealtime,
+            AiProviderKind::CustomLiveWs,
+        ] {
+            let mut headers = tokio_tungstenite::tungstenite::http::HeaderMap::new();
+            provider
+                .apply_auth_header(&mut headers, "sk-secret-provider-key-999")
+                .expect("valid key inserts header");
+            let val = headers
+                .get(provider.auth_header_name())
+                .expect("auth header present");
+            assert!(
+                val.is_sensitive(),
+                "auth header must be marked sensitive for {provider:?}"
+            );
+            let dbg = format!("{headers:?}");
+            assert!(
+                !dbg.contains("sk-secret-provider-key-999"),
+                "HeaderMap Debug leaked key: {dbg}"
+            );
+        }
     }
 }

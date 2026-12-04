@@ -65,12 +65,14 @@ PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
 
 def check_cargo_metadata(errors: list[str]) -> None:
     proc = subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
-        check=True,
         capture_output=True,
         text=True,
     )
+    if proc.returncode != 0:
+        errors.append(f"Cargo.lock: `cargo metadata --locked` failed (manifest/lockfile drift): {proc.stderr.strip()}")
+        return
     meta = json.loads(proc.stdout)
     for pkg in meta.get("packages", []):
         name = pkg["name"]
@@ -123,6 +125,36 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
 
         if "/tests/" not in f"/{rel.as_posix()}" and '"speechConfig"' in prod_text:
             errors.append(f"{rel}: production code must omit `speechConfig` to preserve default original voiceprint.")
+
+        if re.search(r"\bapi_key\s*:\s*String\b", prod_text):
+            errors.append(
+                f"{rel}: pass API keys as `Zeroizing<String>` or `&str`, never owned `api_key: String` (TR26)."
+            )
+
+    # Recurring failure mode guards derived from empirical ablation:
+    # 1. CoreStateMachine::transition_to must enforce SafetyGate silence/capture invariant via debug_assert!.
+    sm_path = ROOT / "crates/sonlo-core/src/state_machine.rs"
+    sm_text = sm_path.read_text(encoding="utf-8")
+    tr_match = re.search(r"fn\s+transition_to\b.*?^    \}", sm_text, re.S | re.M)
+    if not tr_match or "debug_assert!" not in tr_match.group(0) or "is_capture_open" not in tr_match.group(0):
+        errors.append(
+            "crates/sonlo-core/src/state_machine.rs: `transition_to` must enforce SafetyGate non-audio silence & capture closure via `debug_assert!`."
+        )
+
+    # 2. SimulateScreenLock (SIGHUP) must invoke force_release_ptt synchronously BEFORE teardown.
+    ptt_path = ROOT / "crates/sonlo-cli/src/ptt.rs"
+    ptt_text = ptt_path.read_text(encoding="utf-8")
+    lock_match = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{(.*?)^\s*\}", ptt_text, re.S | re.M)
+    if lock_match:
+        body = lock_match.group(1)
+        pos_force = body.find("force_release_ptt")
+        teardown_positions = [
+            p for tok in ("flush_barge_in", "clear_all", "close_connection") if (p := body.find(tok)) != -1
+        ]
+        if pos_force == -1 or (teardown_positions and pos_force > min(teardown_positions)):
+            errors.append(
+                "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` synchronously before buffer/connection teardown (TR19)."
+            )
 
     for expected in ("AudioBackend", "RealtimeTranslator"):
         if expected not in found_traits:
@@ -184,6 +216,13 @@ def check_test_hygiene(errors: list[str]) -> None:
         if "std::env::temp_dir()" in text and "remove_dir_all" in text and "impl Drop for" not in text:
             errors.append(
                 f"{rel}: tests creating temporary directories with `temp_dir()` must use a `Drop` guard for cleanup."
+            )
+
+        # Forbid process-global tracing subscriber installation in test code (causes flaky parallel test races).
+        test_portion = text if "/tests/" in f"/{rel_str}" else text[len(strip_cfg_test_tail(text)) :]
+        if re.search(r"tracing::subscriber::set_global_default|tracing_subscriber::fmt\(\)\s*\.try_init", test_portion):
+            errors.append(
+                f"{rel}: tests must use scoped `tracing::subscriber::with_default` instead of process-global subscriber init."
             )
 
 

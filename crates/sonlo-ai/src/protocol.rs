@@ -258,6 +258,47 @@ fn parse_modality_details(val: Option<&Value>) -> Vec<ModalityTokenCount> {
         .collect()
 }
 
+fn redact_json_slot(root: &mut Value, pointer: &str, label: &str) {
+    if let Some(slot) = root.pointer_mut(pointer) {
+        let replacement = match slot.as_str() {
+            Some(s) => format!("<{label} len={}>", s.len()),
+            None => format!("<{label} redacted>"),
+        };
+        *slot = json!(replacement);
+    }
+}
+
+/// Redacts all sensitive user content (transcripts, inline audio, model text, session handles)
+/// from a parsed server JSON payload before debug logging (TR26).
+pub fn redact_server_message_for_debug(v: &Value) -> Value {
+    let mut redacted = v.clone();
+    redact_json_slot(
+        &mut redacted,
+        "/serverContent/inputTranscription/text",
+        "redacted",
+    );
+    redact_json_slot(
+        &mut redacted,
+        "/serverContent/outputTranscription/text",
+        "redacted",
+    );
+    redact_json_slot(
+        &mut redacted,
+        "/sessionResumptionUpdate/newHandle",
+        "redacted",
+    );
+    if let Some(parts) = redacted
+        .pointer_mut("/serverContent/modelTurn/parts")
+        .and_then(Value::as_array_mut)
+    {
+        for part in parts {
+            redact_json_slot(part, "/inlineData/data", "base64");
+            redact_json_slot(part, "/text", "redacted");
+        }
+    }
+    redacted
+}
+
 /// Parses one JSON server message into zero or more strongly-typed `TranslatorEvent`s.
 pub fn parse_server_message(
     raw_json: &str,
@@ -267,22 +308,7 @@ pub fn parse_server_message(
 ) -> Result<Vec<TranslatorEvent>, serde_json::Error> {
     let v: Value = serde_json::from_str(raw_json)?;
     if tracing::enabled!(tracing::Level::DEBUG) {
-        let mut redacted = v.clone();
-        if let Some(parts) = redacted
-            .pointer_mut("/serverContent/modelTurn/parts")
-            .and_then(Value::as_array_mut)
-        {
-            for part in parts {
-                if let Some(data) = part
-                    .pointer_mut("/inlineData/data")
-                    .and_then(|d| d.as_str().map(str::len))
-                {
-                    if let Some(slot) = part.pointer_mut("/inlineData/data") {
-                        *slot = json!(format!("<base64 len={data}>"));
-                    }
-                }
-            }
-        }
+        let redacted = redact_server_message_for_debug(&v);
         tracing::debug!(conn_gen, server_msg = %redacted, "sonlo-ai server message");
     }
     let mut events = Vec::new();
@@ -516,5 +542,38 @@ mod tests {
         })
         .to_string();
         assert!(parse_server_message(&non_pcm, 1, 1, 1).unwrap().is_empty());
+    }
+
+    /// [TC-AI-012] [TR26]
+    #[test]
+    fn server_message_debug_redaction_strips_transcripts_audio_handles_and_non_string_values() {
+        let raw = json!({
+            "serverContent": {
+                "inputTranscription": { "text": "SECRET_INPUT_TRANSCRIPT", "finished": true },
+                "outputTranscription": { "text": ["SECRET_NON_STRING_PAYLOAD"], "finished": true },
+                "modelTurn": {
+                    "parts": [
+                        { "text": "SECRET_MODEL_TEXT" },
+                        { "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": "U0VDUkVUX0FVRElP" } }
+                    ]
+                }
+            },
+            "sessionResumptionUpdate": {
+                "newHandle": "SECRET_RESUMPTION_HANDLE",
+                "resumable": true
+            }
+        });
+        let redacted = redact_server_message_for_debug(&raw).to_string();
+        for secret in [
+            "SECRET_INPUT_TRANSCRIPT",
+            "SECRET_NON_STRING_PAYLOAD",
+            "SECRET_MODEL_TEXT",
+            "U0VDUkVUX0FVRElP",
+            "SECRET_RESUMPTION_HANDLE",
+        ] {
+            assert!(!redacted.contains(secret), "redacted JSON leaked {secret}");
+        }
+        assert!(redacted.contains("<base64 len="));
+        assert!(redacted.contains("<redacted"));
     }
 }

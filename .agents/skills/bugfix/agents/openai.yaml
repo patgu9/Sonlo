@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bugfix"
+  short_description: "Fast-track low-risk bug fixes with regression proof"
+  default_prompt: "Use $bugfix to run a Track 0 low-risk bug fix with hypothesis-first diagnosis, Red-Green regression proof, and a minimalist postmortem."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Technical Writing"
+  short_description: "Write clear, precise technical documentation (Google Tech Writing + 80% STE-100)"
+  default_prompt: "Use $technical-writing to rewrite this document in Google Technical Writing and 80% ASD-STE100 style without changing meaning or language."

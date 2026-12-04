@@ -1,0 +1,4 @@
+interface:
+  display_name: "Init"
+  short_description: "Initialize or refresh project AGENTS.md with workflow conventions and skill routing"
+  default_prompt: "Use $init to initialize or refresh this project's AGENTS.md with workflow conventions, three-track routing, skill triggers, and core guardrails."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "E2E Suite"
+  short_description: "Generate and maintain live-proven E2E test scripts, harnesses, and feature maps"
+  default_prompt: "Use $e2e-suite to bootstrap or maintain the project's end-to-end test scripts, runnable verification harness, and user-facing feature map."

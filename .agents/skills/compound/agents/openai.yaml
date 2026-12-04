@@ -1,0 +1,4 @@
+interface:
+  display_name: "Compound"
+  short_description: "Distill post-ship truths, prune process logs, and archive finished contracts"
+  default_prompt: "Use $compound after shipping an active task or repeated bugfixes to distill rules, update living architecture, prune process logs, and archive finished contracts."

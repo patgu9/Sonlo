@@ -1,0 +1,4 @@
+interface:
+  display_name: "Implement Slice"
+  short_description: "Build one vertical slice with tests and doc sync"
+  default_prompt: "Use $implement-slice to implement one vertical slice S<k> on an isolated task branch from approved tech-design.md and features.json with Red-Green-Refactor proof and verification records."

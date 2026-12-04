@@ -101,7 +101,7 @@ pub struct PttCliOptions {
     pub monitor_speakers: bool,
     pub mode: PttInputMode,
     pub hold_timeout_ms: u64,
-    pub input_wav: Option<PathBuf>,
+    pub input_wav: Vec<PathBuf>,
     pub auto_exit_after_turns: Option<usize>,
 }
 
@@ -512,6 +512,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         let mut s_usr2 =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).ok();
         let mut s_hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        let mut s_alrm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::alarm()).ok();
         let mut s_term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         let mut s_int =
@@ -528,6 +529,9 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                     }
                     _ = async { if let Some(ref mut s) = s_hup { s.recv().await } else { std::future::pending().await } } => {
                         let _ = tx_sig.send(UserControl::SimulateScreenLock).await;
+                    }
+                    _ = async { if let Some(ref mut s) = s_alrm { s.recv().await } else { std::future::pending().await } } => {
+                        let _ = tx_sig.send(UserControl::CycleLanguage).await;
                     }
                     _ = async { if let Some(ref mut s) = s_term { s.recv().await } else { std::future::pending().await } } => {
                         let _ = tx_sig.send(UserControl::Quit).await;
@@ -578,20 +582,20 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     // Prepare audio input source FIRST (before opening output monitor stream!) so that if the
     // selected physical mic is a Bluetooth HFP device (e.g. AirPods Max), macOS CoreAudio settles
     // its HFP/A2DP output sample rate BEFORE StreamingVirtualMicPipeline queries default_output_config().
-    let scripted_wav_16k: Option<Vec<f32>> = if let Some(ref wav_path) = opts.input_wav {
+    let mut scripted_wavs_16k = Vec::<Vec<f32>>::with_capacity(opts.input_wav.len());
+    for wav_path in &opts.input_wav {
         let (sr, pcm16) = read_pcm16_wav(wav_path)?;
         let f32_samples = pcm16_to_f32(&pcm16);
-        Some(if sr == 16_000 {
+        let resampled = if sr == 16_000 {
             f32_samples
         } else {
             let mut rs = StreamingMonoResampler::new(sr, 16_000);
             let mut out = rs.push(&f32_samples);
             out.extend(rs.flush());
             out
-        })
-    } else {
-        None
-    };
+        };
+        scripted_wavs_16k.push(resampled);
+    }
 
     let mic_capture_active = Arc::new(AtomicBool::new(false));
     let mut mic_cons: Option<ringbuf::HeapCons<f32>> = None;
@@ -600,8 +604,12 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     let mut bluetooth_mic_warning = false;
     let mut mic_stream: Option<cpal::Stream> = None;
 
-    if let Some(ref wav_path) = opts.input_wav {
-        input_source_label = format!("WAV file ({})", wav_path.display());
+    if !opts.input_wav.is_empty() {
+        input_source_label = if opts.input_wav.len() == 1 {
+            format!("WAV file ({})", opts.input_wav[0].display())
+        } else {
+            format!("WAV playlist ({} files)", opts.input_wav.len())
+        };
     } else if !opts.mock_local {
         let host = cpal::default_host();
         let chosen_dev = if let Some(ref filter) = opts.input_device {
@@ -693,7 +701,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
             || opts.mock_local
             || opts.monitor_speakers,
         physical_mic_valid: !qualified.physical_mics.is_empty()
-            || opts.input_wav.is_some()
+            || !opts.input_wav.is_empty()
             || opts.mock_local,
         physical_mic_count: qualified.physical_mics.len().max(1),
         default_mic_loopback: qualified.default_input_error.is_some(),
@@ -833,6 +841,8 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     let mut ptt_is_down = false;
     let mut last_space_key_at: Option<Instant> = None;
     let mut wav_cursor = 0usize;
+    let mut active_wav_idx = 0usize;
+    let mut next_wav_idx = 0usize;
     let mut all_input_transcripts = Vec::<String>::new();
     let mut all_output_transcripts = Vec::<String>::new();
     let mut total_prompt_audio_tokens = 0u64;
@@ -1416,7 +1426,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                     && (sm.state() == TransportState::Translating
                         || sm.state() == TransportState::PassthroughLive)
                 {
-                    let chunk_f32: Vec<f32> = if let Some(ref wav) = scripted_wav_16k {
+                    let chunk_f32: Vec<f32> = if let Some(wav) = scripted_wavs_16k.get(active_wav_idx) {
                         let take = PTT_TICK_SAMPLES_16K.min(wav.len().saturating_sub(wav_cursor)); // 20 ms @ 16 kHz
                         let slice = wav[wav_cursor..wav_cursor + take].to_vec();
                         wav_cursor += take;
@@ -1643,6 +1653,10 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                     press_seq = sm.active_press_id().unwrap_or(press_seq + 1);
                     let new_turn_gen = sm.active_turn_gen();
                     speech_confirmed_notified = false;
+                    if !scripted_wavs_16k.is_empty() {
+                        active_wav_idx = next_wav_idx % scripted_wavs_16k.len();
+                        next_wav_idx = next_wav_idx.wrapping_add(1);
+                    }
                     wav_cursor = 0;
 
                     // Strictly isolate physical mic capture & resampler state from any previous turn.

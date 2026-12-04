@@ -1,8 +1,8 @@
 use sonlo_audio::wav::read_pcm16_wav;
 
-#[cfg(unix)]
-use crate::common::run_ptt_signal_turns;
 use crate::common::{rms_i16, run_cli_json, tts_fixture, TempDirGuard};
+#[cfg(unix)]
+use crate::common::{run_ptt_script_offline, run_ptt_signal_turns, PttAction};
 
 /// [TC-CLI-011] [F2-E7] [F3-E11] [F3-E13]
 #[test]
@@ -352,5 +352,57 @@ fn ptt_two_overlapping_turns_with_tts_speech_complete_sequentially() {
             .expect("read dumped turn output");
         assert_eq!(out_sr, 24_000);
         assert!(rms_i16(&out_pcm) > 0.01);
+    }
+}
+
+/// [TC-CLI-017] [Meeting Playlist & SIGALRM Language Switch]
+#[cfg(unix)]
+#[test]
+fn ptt_multi_wav_playlist_and_sigalrm_language_cycle_succeed_offline() {
+    let dump_dir = TempDirGuard::new("ptt_playlist_lang_cycle");
+    let wav1 = tts_fixture("14_zh_delayed_start_after_3s_silence.wav");
+    let wav2 = tts_fixture("20_zh_polite_interrupt.wav");
+    let args = vec![
+        "ptt".to_string(),
+        "--mock-local".to_string(),
+        "--source-lang".to_string(),
+        "zh-CN".to_string(),
+        "--target-lang".to_string(),
+        "en".to_string(),
+        "--input-wav".to_string(),
+        wav1.to_string_lossy().into_owned(),
+        "--input-wav".to_string(),
+        wav2.to_string_lossy().into_owned(),
+        "--dump-audio-dir".to_string(),
+        dump_dir.path().to_string_lossy().into_owned(),
+        "--auto-exit-after-turns".to_string(),
+        "2".to_string(),
+    ];
+
+    let (report, stderr_log) = run_ptt_script_offline(
+        &args,
+        &[
+            PttAction::HoldTurn {
+                hold_ms: 3800,
+                wait_settled: true,
+            },
+            PttAction::CycleLanguage,
+            PttAction::HoldTurn {
+                hold_ms: 900,
+                wait_settled: true,
+            },
+        ],
+    );
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["turns_completed"], 2);
+    assert!(
+        stderr_log.contains("目标语言 ja 已就绪"),
+        "expected SIGALRM language cycle to ja in stderr:\n{stderr_log}"
+    );
+    for turn in [1, 2] {
+        let (in_sr, in_pcm) = read_pcm16_wav(dump_dir.join(format!("turn_{turn}_in_16k.wav")))
+            .expect("read playlist turn input");
+        assert_eq!(in_sr, 16_000);
+        assert!(rms_i16(&in_pcm) > 0.01);
     }
 }

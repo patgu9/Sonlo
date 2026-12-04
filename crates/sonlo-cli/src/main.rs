@@ -154,9 +154,9 @@ enum Commands {
         /// Key-repeat inactivity release window (ms) in "hold" mode.
         #[arg(long, default_value_t = 550)]
         hold_timeout_ms: u64,
-        /// Optional 16 kHz mono WAV fed while PTT is held (instead of live physical mic).
+        /// Optional WAV file(s) fed while PTT is held (repeat for per-turn playlist; auto-resampled to 16 kHz).
         #[arg(long)]
-        input_wav: Option<PathBuf>,
+        input_wav: Vec<PathBuf>,
         /// Optional turn count after which the simulator exits cleanly (useful for scripted E2E tests).
         #[arg(long)]
         auto_exit_after_turns: Option<usize>,

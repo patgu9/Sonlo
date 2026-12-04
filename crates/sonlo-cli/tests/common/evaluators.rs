@@ -231,6 +231,7 @@ pub fn english_word_recall(reference: &str, hypothesis: &str) -> f32 {
 pub enum TargetScript {
     LatinEnglish,
     ChineseCjk,
+    Japanese,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +269,7 @@ pub fn evaluate_script_purity(text: &str, expected: TargetScript) -> ScriptPurit
             let matches_target = match expected {
                 TargetScript::LatinEnglish => is_lat,
                 TargetScript::ChineseCjk => is_c,
+                TargetScript::Japanese => is_k || is_c,
             };
             if matches_target {
                 target += 1;

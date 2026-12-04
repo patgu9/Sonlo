@@ -11,3 +11,4 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod gemini_live_quality;
+mod meeting_scenarios;

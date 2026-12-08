@@ -59,6 +59,32 @@ fn cli_devices_reports_manifest_and_qualified_mics() {
     assert_eq!(report["manifest"]["duplex_fallback_allowed"], false);
 }
 
+/// [TC-CLI-019] [Output Route]
+#[test]
+fn cli_devices_reports_output_route_and_vpio_recommendation() {
+    let report = run_cli_json(&["devices"]);
+    let output = report
+        .get("default_output_device")
+        .expect("default output device field");
+    let speaker_route = if output.is_null() {
+        false
+    } else {
+        assert!(output["uid"].is_string());
+        assert!(output["name"].is_string());
+        match output["route_kind"].as_str() {
+            Some("built_in_speaker" | "external_speaker") => true,
+            Some("headphones" | "virtual" | "unknown") => false,
+            route => panic!("unexpected output route: {route:?}"),
+        }
+    };
+
+    assert_eq!(report["speaker_output_detected"], speaker_route);
+    assert_eq!(
+        report["vpio_aec_recommended"],
+        cfg!(target_os = "macos") && speaker_route
+    );
+}
+
 /// [TC-CLI-007] [P0-4] [TR24]
 #[test]
 fn cli_p0_4_inspect_only_outputs_structured_driver_report() {

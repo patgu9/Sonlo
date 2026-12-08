@@ -1912,6 +1912,147 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonlo_audio::capture::{
+        AecConfig, AecDuckingLevel, AecMode, CaptureBackendKind, CaptureTelemetry,
+    };
+    use sonlo_audio::devices::OutputRouteKind;
+
+    fn format_aec_status_line(
+        _aec_config: &AecConfig,
+        _telemetry: Option<&CaptureTelemetry>,
+        _mock_local: bool,
+        _has_input_wav: bool,
+    ) -> String {
+        String::new()
+    }
+
+    fn speaker_echo_advisory(
+        _telemetry: Option<&CaptureTelemetry>,
+        _monitor_speakers: bool,
+        _mock_local: bool,
+    ) -> Option<String> {
+        None
+    }
+
+    fn vpio_telemetry(output_route: OutputRouteKind) -> CaptureTelemetry {
+        CaptureTelemetry {
+            requested_mode: AecMode::Auto,
+            active_backend: CaptureBackendKind::VoiceProcessingIo,
+            device_name: "Test mic".into(),
+            device_uid: "test-mic".into(),
+            sample_rate: 48_000,
+            aec_enabled: true,
+            agc_enabled: true,
+            ducking_configured: true,
+            advanced_ducking: true,
+            ducking_level: AecDuckingLevel::Mid,
+            output_device_name: Some("Test output".into()),
+            output_route,
+            plan_reason: "AEC enabled".into(),
+            fallback_reason: None,
+            bluetooth_mic_warning: false,
+        }
+    }
+
+    /// [TC-CLI-L0-002] [Speaker AEC]
+    #[test]
+    fn speaker_echo_advisory_lifts_headphone_warning_when_vpio_aec_is_active() {
+        for route in [
+            OutputRouteKind::BuiltInSpeaker,
+            OutputRouteKind::ExternalSpeaker,
+        ] {
+            let active = vpio_telemetry(route);
+            assert!(speaker_echo_advisory(Some(&active), true, false).is_none());
+            assert!(speaker_echo_advisory(Some(&active), false, false).is_none());
+
+            let fallback = CaptureTelemetry {
+                active_backend: CaptureBackendKind::Cpal,
+                aec_enabled: false,
+                fallback_reason: Some("unit unavailable".into()),
+                ..active
+            };
+            assert!(speaker_echo_advisory(Some(&fallback), true, false).is_some());
+        }
+    }
+
+    /// [TC-CLI-L0-003] [Speaker AEC]
+    #[test]
+    fn speaker_echo_advisory_warns_when_speakers_used_without_aec() {
+        let mut inactive = CaptureTelemetry {
+            active_backend: CaptureBackendKind::Cpal,
+            aec_enabled: false,
+            ..vpio_telemetry(OutputRouteKind::BuiltInSpeaker)
+        };
+        let advisory = speaker_echo_advisory(Some(&inactive), false, false)
+            .expect("built-in speaker without AEC requires an advisory");
+        for term in ["VoiceProcessingIO", "--aec auto", "--aec on", "耳机"] {
+            assert!(advisory.contains(term), "{advisory}");
+        }
+
+        inactive.output_route = OutputRouteKind::Headphones;
+        assert!(speaker_echo_advisory(Some(&inactive), false, false).is_none());
+        assert!(speaker_echo_advisory(Some(&inactive), true, false).is_some());
+        assert!(speaker_echo_advisory(None, true, false).is_some());
+        assert!(speaker_echo_advisory(Some(&inactive), true, true).is_none());
+    }
+
+    /// [TC-CLI-L0-004] [AEC HUD]
+    #[test]
+    fn aec_status_line_formats_vpio_fallback_bypass_and_mock_states() {
+        let config = AecConfig {
+            mode: AecMode::On,
+            ducking_level: AecDuckingLevel::Max,
+            ..AecConfig::default()
+        };
+        let mut telemetry = vpio_telemetry(OutputRouteKind::ExternalSpeaker);
+        let active = format_aec_status_line(&config, Some(&telemetry), false, false);
+        for term in [
+            "Apple VoiceProcessingIO",
+            "AEC",
+            "AGC on",
+            "mid",
+            "advanced",
+            "外放免耳机",
+        ] {
+            assert!(active.contains(term), "{active} is missing {term}");
+        }
+        telemetry.agc_enabled = false;
+        telemetry.advanced_ducking = false;
+        let standard = format_aec_status_line(&config, Some(&telemetry), false, false);
+        assert!(standard.contains("AGC off"), "{standard}");
+        assert!(
+            standard.contains("mid") && standard.contains("standard"),
+            "{standard}"
+        );
+        telemetry.ducking_configured = false;
+        let unavailable = format_aec_status_line(&config, Some(&telemetry), false, false);
+        assert!(unavailable.contains("Ducking unavailable"), "{unavailable}");
+
+        telemetry.active_backend = CaptureBackendKind::Cpal;
+        telemetry.aec_enabled = false;
+        telemetry.fallback_reason = Some("unit unavailable".into());
+        let fallback = format_aec_status_line(&config, Some(&telemetry), false, false);
+        assert!(
+            fallback.contains("cpal") && fallback.contains("unit unavailable"),
+            "{fallback}"
+        );
+        assert!(!fallback.contains("外放免耳机"), "{fallback}");
+
+        telemetry.fallback_reason = None;
+        telemetry.plan_reason = "AEC bypassed for headphones output".into();
+        let bypass = format_aec_status_line(&config, Some(&telemetry), false, false);
+        assert!(
+            bypass.contains("cpal") && bypass.contains(&telemetry.plan_reason),
+            "{bypass}"
+        );
+
+        for (mock_local, has_input_wav, source) in [(true, false, "mock"), (false, true, "WAV")] {
+            let no_mic = format_aec_status_line(&config, None, mock_local, has_input_wav);
+            for term in ["mode=on", "ducking=max", source, "未打开物理麦克风"] {
+                assert!(no_mic.contains(term), "{no_mic} is missing {term}");
+            }
+        }
+    }
 
     /// [TC-CLI-L0-001] [P0-A] [Comfort Noise]
     #[test]

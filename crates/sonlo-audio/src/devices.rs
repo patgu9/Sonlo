@@ -8,6 +8,49 @@ use std::collections::HashSet;
 
 use sonlo_core::types::DeviceManifest;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputRouteKind {
+    BuiltInSpeaker,
+    ExternalSpeaker,
+    Headphones,
+    Virtual,
+    Unknown,
+}
+
+impl OutputRouteKind {
+    pub fn is_speaker_output(self) -> bool {
+        false
+    }
+
+    pub fn as_str(self) -> &'static str {
+        ""
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDeviceInfo {
+    pub uid: String,
+    pub name: String,
+    pub transport_type: Option<String>,
+    pub data_source: Option<String>,
+    pub jack_connected: Option<bool>,
+    pub route_kind: OutputRouteKind,
+}
+
+pub fn classify_output_route(
+    _name: &str,
+    _transport_fourcc: Option<u32>,
+    _data_source_fourcc: Option<u32>,
+    _jack_connected: Option<bool>,
+) -> OutputRouteKind {
+    OutputRouteKind::Unknown
+}
+
+pub fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
     pub uid: String,

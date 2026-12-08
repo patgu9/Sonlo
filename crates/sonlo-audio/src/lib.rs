@@ -4,6 +4,7 @@
 //! confirmation (`P0-5`), upstream-first 3-step barge-in cutoff + tail render confirmation (`TR20`),
 //! passthrough anti-reread + PI clock-drift compensation (`TR10`), and device qualification (`TR11`).
 
+pub mod capture;
 pub mod cutoff;
 pub mod devices;
 pub mod manifest;

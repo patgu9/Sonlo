@@ -16,8 +16,10 @@ use sonlo_ai::credentials::{
     default_dotenv_path, inspect_all_providers, resolve_provider_api_key, resolve_setting,
     ResolvedApiKey,
 };
+use sonlo_audio::capture::{resolve_capture_plan, AecConfig, CaptureBackendKind};
 use sonlo_audio::devices::{
-    enumerate_cpal_input_devices, extract_channel_zero, qualify_input_devices,
+    enumerate_cpal_input_devices, extract_channel_zero, inspect_default_output_device,
+    qualify_input_devices, OutputRouteKind,
 };
 use sonlo_audio::manifest::load_device_manifest;
 use sonlo_audio::passthrough::{ClockDriftController, PassthroughBuffer};
@@ -1034,16 +1036,29 @@ pub async fn run_p0_6(mock_local: bool) -> Result<Value> {
     }))
 }
 
-/// Inspects local `cpal` input devices and validates them against `device-manifest.json`.
+/// Qualifies input devices against the manifest and inspects the default output route.
 pub fn run_devices() -> Result<Value> {
     let manifest = load_device_manifest()?;
     let raw = enumerate_cpal_input_devices();
     let qualified = qualify_input_devices(&raw, &manifest);
+    let default_output = inspect_default_output_device();
+    let output_route = default_output
+        .as_ref()
+        .map_or(OutputRouteKind::Unknown, |d| d.route_kind);
+    let vpio_aec_recommended = resolve_capture_plan(
+        &AecConfig::default(),
+        output_route,
+        cfg!(target_os = "macos"),
+    )
+    .is_ok_and(|plan| plan.backend == CaptureBackendKind::VoiceProcessingIo);
 
     Ok(json!({
         "manifest": manifest,
         "raw_input_devices": raw,
         "qualified_physical_mics": qualified.physical_mics,
         "default_input_error": qualified.default_input_error,
+        "default_output_device": default_output,
+        "speaker_output_detected": output_route.is_speaker_output(),
+        "vpio_aec_recommended": vpio_aec_recommended,
     }))
 }

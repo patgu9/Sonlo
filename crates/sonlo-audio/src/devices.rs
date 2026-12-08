@@ -1,5 +1,5 @@
 //! Audio device qualification, Aggregate Device recursive anti-loopback check,
-//! deterministic channel-0 extraction, and `cpal` physical mic enumeration (TR11 / P0-5).
+//! deterministic channel-0 extraction, input enumeration (TR11 / P0-5), and output routes.
 
 #[cfg(not(target_os = "macos"))]
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -20,11 +20,17 @@ pub enum OutputRouteKind {
 
 impl OutputRouteKind {
     pub fn is_speaker_output(self) -> bool {
-        false
+        matches!(self, Self::BuiltInSpeaker | Self::ExternalSpeaker)
     }
 
     pub fn as_str(self) -> &'static str {
-        ""
+        match self {
+            Self::BuiltInSpeaker => "built_in_speaker",
+            Self::ExternalSpeaker => "external_speaker",
+            Self::Headphones => "headphones",
+            Self::Virtual => "virtual",
+            Self::Unknown => "unknown",
+        }
     }
 }
 
@@ -38,18 +44,70 @@ pub struct OutputDeviceInfo {
     pub route_kind: OutputRouteKind,
 }
 
+/// Classifies an output from its transport and the available headphone or speaker signals.
 pub fn classify_output_route(
-    _name: &str,
-    _transport_fourcc: Option<u32>,
-    _data_source_fourcc: Option<u32>,
-    _jack_connected: Option<bool>,
+    name: &str,
+    transport_fourcc: Option<u32>,
+    data_source_fourcc: Option<u32>,
+    jack_connected: Option<bool>,
 ) -> OutputRouteKind {
-    OutputRouteKind::Unknown
+    use OutputRouteKind::{BuiltInSpeaker, ExternalSpeaker, Headphones, Unknown, Virtual};
+
+    let name = name.to_lowercase();
+    let name_has = |keywords: &[&str]| keywords.iter().any(|keyword| name.contains(keyword));
+    let basic_headphones = ["headphone", "headset", "earbud", "earpod"];
+    let speaker_keywords = ["speaker", "homepod", "soundbar"];
+    let jack_or_headphones = || jack_connected == Some(true) || name_has(&basic_headphones);
+    let extended_headphones = || jack_or_headphones() || name_has(&["airpods", "buds", "iem"]);
+
+    match transport_fourcc.map(u32::to_be_bytes).as_ref() {
+        Some(b"bltn")
+            if data_source_fourcc == Some(u32::from_be_bytes(*b"hdpn")) || jack_or_headphones() =>
+        {
+            Headphones
+        }
+        Some(b"bltn") => BuiltInSpeaker,
+        Some(b"blue" | b"blea") if name_has(&speaker_keywords) => ExternalSpeaker,
+        Some(b"blue" | b"blea") => Headphones,
+        Some(b"virt" | b"grup" | b"fgrp") => Virtual,
+        Some(b"hdmi" | b"dprt" | b"airp" | b"thun" | b"pci " | b"eavb" | b"usb ") => {
+            if extended_headphones() {
+                Headphones
+            } else {
+                ExternalSpeaker
+            }
+        }
+        _ if extended_headphones() => Headphones,
+        _ if name_has(&speaker_keywords) || name_has(&["monitor", "display"]) => ExternalSpeaker,
+        _ if name_has(&["virtual", "blackhole", "loopback"]) => Virtual,
+        _ => Unknown,
+    }
 }
 
+/// Inspects the current system default output. Devices can omit optional route properties.
+#[cfg(target_os = "macos")]
 pub fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
-    None
+    macos_hal_devices::inspect_default_output_device()
 }
+
+/// Inspects the current CPAL default output using its name as the route hint and identity.
+#[cfg(not(target_os = "macos"))]
+pub fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
+    let name = cpal::default_host().default_output_device()?.name().ok()?;
+    Some(OutputDeviceInfo {
+        uid: name.clone(),
+        route_kind: classify_output_route(&name, None, None, None),
+        name,
+        transport_type: None,
+        data_source: None,
+        jack_connected: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos_hal_devices::{
+    get_device_nominal_sample_rate, translate_uid_to_audio_device_id,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
@@ -163,23 +221,26 @@ pub fn extract_channel_zero(interleaved: &[f32], channels: usize) -> Vec<f32> {
 
 #[cfg(target_os = "macos")]
 mod macos_hal_devices {
-    use super::AudioDeviceInfo;
+    use super::{classify_output_route, AudioDeviceInfo, OutputDeviceInfo};
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-    use core_foundation_sys::base::{CFGetTypeID, CFRelease};
+    use core_foundation_sys::base::{kCFAllocatorDefault, CFGetTypeID, CFRelease};
     use core_foundation_sys::string::{
-        __CFString, kCFStringEncodingUTF8, CFStringGetCString, CFStringGetLength,
-        CFStringGetMaximumSizeForEncoding, CFStringGetTypeID, CFStringRef,
+        __CFString, kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringGetCString,
+        CFStringGetLength, CFStringGetMaximumSizeForEncoding, CFStringGetTypeID, CFStringRef,
     };
     use coreaudio_sys::{
         kAudioAggregateDevicePropertyActiveSubDeviceList,
-        kAudioAggregateDevicePropertyFullSubDeviceList, kAudioDevicePropertyDeviceNameCFString,
-        kAudioDevicePropertyDeviceUID, kAudioDevicePropertyStreamConfiguration,
-        kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeAggregate,
-        kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
+        kAudioAggregateDevicePropertyFullSubDeviceList, kAudioDevicePropertyDataSource,
+        kAudioDevicePropertyDeviceNameCFString, kAudioDevicePropertyDeviceUID,
+        kAudioDevicePropertyJackIsConnected, kAudioDevicePropertyNominalSampleRate,
+        kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyTransportType,
+        kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeAutoAggregate,
+        kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioHardwarePropertyDevices, kAudioHardwarePropertyTranslateUIDToDevice,
         kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown, AudioBuffer,
-        AudioBufferList, AudioDeviceID, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
-        AudioObjectPropertyAddress,
+        kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+        kAudioObjectUnknown, AudioBuffer, AudioBufferList, AudioDeviceID,
+        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
     };
     use std::ffi::c_void;
     use std::ptr;
@@ -251,30 +312,143 @@ mod macos_hal_devices {
         get_cfstring_property(device_id, kAudioDevicePropertyDeviceNameCFString)
     }
 
-    fn get_default_input_device_id() -> AudioDeviceID {
+    fn read_scalar_property<const N: usize>(
+        object_id: u32,
+        selector: u32,
+        scope: u32,
+    ) -> Option<[u8; N]> {
+        // HAL scalar properties can require alignment up to that of Float64.
+        #[repr(align(8))]
+        struct ScalarBytes<const N: usize>([u8; N]);
+
         let addr = AudioObjectPropertyAddress {
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mSelector: selector,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain,
         };
-        let mut dev_id: AudioDeviceID = kAudioObjectUnknown;
-        let mut size = std::mem::size_of::<AudioDeviceID>() as u32;
-        // SAFETY: `addr`, `size`, and `dev_id` are valid stack pointers matching `AudioDeviceID`.
+        let mut value = ScalarBytes([0; N]);
+        let mut size = N as u32;
+        // SAFETY: The aligned output buffer is writable for its declared byte count and
+        // the property address and size pointers are valid for the duration of the call.
         let status = unsafe {
             AudioObjectGetPropertyData(
-                kAudioObjectSystemObject,
+                object_id,
                 ptr::from_ref(&addr),
                 0,
                 ptr::null(),
                 ptr::from_mut(&mut size),
-                ptr::from_mut(&mut dev_id).cast::<c_void>(),
+                value.0.as_mut_ptr().cast::<c_void>(),
             )
         };
-        if status == 0 {
-            dev_id
-        } else {
-            kAudioObjectUnknown
+        (status == 0 && size as usize == N).then_some(value.0)
+    }
+
+    fn get_default_device_id(selector: u32) -> Option<AudioDeviceID> {
+        read_scalar_property(
+            kAudioObjectSystemObject,
+            selector,
+            kAudioObjectPropertyScopeGlobal,
+        )
+        .map(u32::from_ne_bytes)
+        .filter(|&id| id != kAudioObjectUnknown)
+    }
+
+    fn get_device_transport(device_id: AudioDeviceID) -> Option<u32> {
+        read_scalar_property(
+            device_id,
+            kAudioDevicePropertyTransportType,
+            kAudioObjectPropertyScopeGlobal,
+        )
+        .map(u32::from_ne_bytes)
+    }
+
+    pub(crate) fn get_device_nominal_sample_rate(device_id: AudioDeviceID) -> Option<u32> {
+        let rate = f64::from_ne_bytes(read_scalar_property(
+            device_id,
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+        )?);
+        (8_000.0..=384_000.0)
+            .contains(&rate)
+            .then(|| rate.round() as u32)
+    }
+
+    pub(crate) fn translate_uid_to_audio_device_id(uid: &str) -> Option<AudioDeviceID> {
+        let len = isize::try_from(uid.len()).ok()?;
+        // SAFETY: The UID string provides `len` valid UTF-8 bytes for the duration of the call.
+        let cf_uid = unsafe {
+            CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                uid.as_ptr(),
+                len,
+                kCFStringEncodingUTF8,
+                0,
+            )
+        };
+        if cf_uid.is_null() {
+            return None;
         }
+
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut device_id: AudioDeviceID = kAudioObjectUnknown;
+        let mut size = std::mem::size_of::<AudioDeviceID>() as u32;
+        // SAFETY: The qualifier points to a retained CFStringRef and the output points to a
+        // writable AudioDeviceID. The function borrows both for the duration of the call.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                kAudioObjectSystemObject,
+                ptr::from_ref(&addr),
+                std::mem::size_of::<CFStringRef>() as u32,
+                ptr::from_ref(&cf_uid).cast::<c_void>(),
+                ptr::from_mut(&mut size),
+                ptr::from_mut(&mut device_id).cast::<c_void>(),
+            )
+        };
+        // SAFETY: CFStringCreateWithBytes returned a non-null reference owned by this function.
+        unsafe { CFRelease(cf_uid.cast::<c_void>()) };
+        (status == 0
+            && size as usize == std::mem::size_of::<AudioDeviceID>()
+            && device_id != kAudioObjectUnknown)
+            .then_some(device_id)
+    }
+
+    fn printable_fourcc(value: u32) -> Option<String> {
+        let bytes = value.to_be_bytes();
+        bytes
+            .iter()
+            .all(|byte| (b' '..=b'~').contains(byte))
+            .then(|| bytes.into_iter().map(char::from).collect())
+    }
+
+    pub(super) fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
+        let id = get_default_device_id(kAudioHardwarePropertyDefaultOutputDevice)?;
+        let uid = get_device_uid(id)?;
+        let name = get_device_name(id).unwrap_or_else(|| uid.clone());
+        let transport = get_device_transport(id);
+        let data_source = read_scalar_property(
+            id,
+            kAudioDevicePropertyDataSource,
+            kAudioObjectPropertyScopeOutput,
+        )
+        .map(u32::from_ne_bytes);
+        let jack_connected = read_scalar_property(
+            id,
+            kAudioDevicePropertyJackIsConnected,
+            kAudioObjectPropertyScopeOutput,
+        )
+        .map(|bytes| u32::from_ne_bytes(bytes) != 0);
+        Some(OutputDeviceInfo {
+            uid,
+            route_kind: classify_output_route(&name, transport, data_source, jack_connected),
+            name,
+            transport_type: transport.and_then(printable_fourcc),
+            data_source: data_source.and_then(printable_fourcc),
+            jack_connected,
+        })
     }
 
     fn list_device_ids() -> Vec<AudioDeviceID> {
@@ -380,25 +554,10 @@ mod macos_hal_devices {
     }
 
     fn is_aggregate_device(device_id: AudioDeviceID) -> bool {
-        let addr = AudioObjectPropertyAddress {
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain,
-        };
-        let mut transport: u32 = 0;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        // SAFETY: `addr`, `size`, and `transport` are valid stack pointers matching `u32`.
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                device_id,
-                ptr::from_ref(&addr),
-                0,
-                ptr::null(),
-                ptr::from_mut(&mut size),
-                ptr::from_mut(&mut transport).cast::<c_void>(),
-            )
-        };
-        status == 0 && transport == kAudioDeviceTransportTypeAggregate
+        get_device_transport(device_id).is_some_and(|transport| {
+            transport == kAudioDeviceTransportTypeAggregate
+                || transport == kAudioDeviceTransportTypeAutoAggregate
+        })
     }
 
     fn get_aggregate_sub_device_uids(device_id: AudioDeviceID) -> Vec<String> {
@@ -490,7 +649,7 @@ mod macos_hal_devices {
     }
 
     pub fn enumerate_input_devices() -> Vec<AudioDeviceInfo> {
-        let default_input_id = get_default_input_device_id();
+        let default_input_id = get_default_device_id(kAudioHardwarePropertyDefaultInputDevice);
         let mut devices = Vec::new();
 
         for dev_id in list_device_ids() {
@@ -501,8 +660,7 @@ mod macos_hal_devices {
                 continue;
             };
             let name = get_device_name(dev_id).unwrap_or_else(|| uid.clone());
-            let is_default_input =
-                default_input_id != kAudioObjectUnknown && dev_id == default_input_id;
+            let is_default_input = default_input_id == Some(dev_id);
             let is_aggregate = is_aggregate_device(dev_id);
             let sub_device_uids = if is_aggregate {
                 get_aggregate_sub_device_uids(dev_id)

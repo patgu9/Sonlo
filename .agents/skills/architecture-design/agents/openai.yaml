@@ -1,4 +1,0 @@
-interface:
-  display_name: "Architecture Design"
-  short_description: "Define durable system architecture, invariants, and ADRs"
-  default_prompt: "Use $architecture-design to design or evolve the living system architecture, invariants, and ADRs using its contract and templates."

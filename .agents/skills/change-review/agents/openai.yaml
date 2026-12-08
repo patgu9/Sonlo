@@ -1,4 +1,0 @@
-interface:
-  display_name: "Change Review"
-  short_description: "Run independent white-box code and architecture review"
-  default_prompt: "Use $change-review to run an independent white-box review of active task commits against specs, architecture invariants, and verification evidence."

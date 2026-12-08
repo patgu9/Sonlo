@@ -1,4 +1,0 @@
-interface:
-  display_name: "Product Design"
-  short_description: "Clarify product value, scope, and testable examples"
-  default_prompt: "Use $product-design to frame this idea or change request and write a verified Product Design using its contract and template."

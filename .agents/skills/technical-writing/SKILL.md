@@ -1,49 +1,70 @@
 ---
 name: technical-writing
-description: Use to draft, tighten, or review technical docs or Skill instructions in Google Technical Writing and 80% ASD-STE100 style. Skip for creative writing, marketing copy, or code-only changes.
+description: "Layered technical-writing standard: Diátaxis structure, Google developer style sentences, STE instruction rules, Global English syntax. Use for /technical-writing or when writing or reviewing docs, RFCs, readmes, PR descriptions, or commit messages."
+disable-model-invocation: true
 ---
 
-# Technical Writing
+# Technical writing
 
-## Goal
+Write so a tired engineer understands on the first read.
 
-Write unambiguous, scan-friendly technical prose using **Google Technical Writing** structure and **80% ASD-STE100** controls. Preserve 100% of source facts, logic, language, and required templates.
+- Cut every word that does no work.
+- Use the short, everyday word: "use", not "utilize".
+- When a rule makes a sentence worse, fix the sentence another way or leave it alone.
+- Write the real symbol, file, flag, or command name, not a synonym or a description of it.
+- Don't invent jargon. Use the words a developer would say out loud. Say what a named pattern means the first time.
 
-## Hard Constraints
+## Vary the rhythm
 
-### 1. Macro Structure (Google Technical Writing)
+- Mix sentence lengths. Split the sentence that carries two thoughts. Keep the long sentence that carries one.
+- Have a view in explanation. Keep reference dry.
+- Be specific. Not "schema changes can cause issues" but "a column rename fails the build".
 
-- State scope, prerequisites, and non-goals first.
-- Keep exceptions and boundary conditions beside the rule they limit.
-- Prefix unapproved or unverified items explicitly (`Proposal:`, `Open question:`, `Not verified:`).
-- Start every paragraph with its topic sentence.
-- Limit each paragraph to `≤ 6` sentences in English (`≤ 4` sentences in Chinese).
-- Convert `≥ 3` parallel items, branches, or steps into a vertical list or table.
-- Introduce each table, diagram, or code sample before showing it without cell-by-cell narration.
-- Lock one term per concept. Spell out acronyms on first use, and never introduce an acronym used `< 3` times.
+## Pick the mode first (Diátaxis)
 
-### 2. Micro Syntax and 80% STE-100 Boundary
+One document, one mode. Don't mix modes. Split and link instead.
 
-- **Procedural instructions:** Use an imperative verb, 1 action per sentence (unless simultaneous), and condition first (`If X, do Y`). Limit each sentence to `≤ 20` words in English (`≤ 30` chars in Chinese).
-- **No hidden steps:** Never place required actions inside `Note:`, `Tip:`, or `Warning:` blocks.
-- **Descriptions and requirements:** Use active voice (`≥ 90%`), simple present tense, and `≤ 25` words in English (`≤ 45` chars in Chinese). Keep `Actor + must / must not / may + verb` in requirements.
-- **Noun clusters:** Limit noun chains to `≤ 3` consecutive nouns in English or `≤ 2` nested `的` modifiers in Chinese.
-- **80% software adaptation:** Never rename code identifiers, CLI flags, file paths, API fields, UI labels, or direct quotes. Wrap code literals in backticks and count each literal, path, or URL as 1 word.
-- **Software verbs:** Allow single-meaning software verbs (`authenticate`, `configure`, `deploy`, `parse`, `query`, `retry`, `validate`, `verify`). Apply the strict aerospace STE dictionary only when requested.
+- **Tutorial: learning by doing.** Say what the learner will build. Every step produces a visible result, and you say what they should see. Explanation gets one clause and a link.
+- **How-to: steps to a goal.** Solve the reader's problem. Assume competence. Action only. Allow forks. Name the guide by the task.
+- **Reference: facts for lookup.** Only describe. Be dry, complete, and sure. Mirror the structure of the thing described.
+- **Explanation: understanding and why.** One bounded topic. Give context: design decisions, history, constraints, alternatives. Opinion is allowed here and nowhere else.
 
-### 3. High-Risk English Lexical and Logical Controls
+## Write sentences to the reader (Google developer style)
 
-- **Banned STE verbs:** Replace `utilize`/`leverage` → `use`; `perform`/`execute` + noun → direct verb or `run`; `ensure` → `make sure`/`verify`; `check` (verb) → `examine`/`verify` (`check` is noun-only); `modify`/`alter` → `change`; `provide`/`supply` → `give`/`send`/`return`/`include`.
-- **Banned STE connectors:** Replace `since`/`as` (cause) → `because` (`since` is time-only); `while` (contrast) → `although` (`while` is simultaneous-only); `in order to` → `to`; `prior to` → `before`; `via` → `by`/`through`/`with`.
-- **Logical precision:** Anchor demonstratives (`This lock`, not `This`). Keep modal force exact (`must`/`must not` = mandatory, `should` = recommended, `may` = permission, `can` = capability). State bounds explicitly (`>` / `≥` / `≤`).
+- Talk to the reader as "you", in the present tense.
+- Say who does what. Passive is fine only when the actor is unknown or beside the point.
+- Write instructions as commands. Put the condition before the instruction and the common case first.
+- No buzzwords, no figurative language, no "please", and never "simply", "easy", or "quickly" in a procedure.
+- Don't pre-announce, and don't start consecutive sentences with the same phrase.
+- Link with words that say where the link goes.
+- Headings carry the point, in sentence case. One h1 per page, no skipped levels.
+- Numbered lists for sequences, bullets for everything else. Introduce a list with a complete sentence. Keep items parallel.
+- Code goes in code font. UI elements go in bold. Use serial commas. Drop "etc.".
 
-### 4. Chinese and Cross-Language Controls
+## Make statements load one at a time (STE rules)
 
-- Never apply English word-count or morphology rules to non-English prose.
-- Delete Chinese dummy verbs (`进行`, `加以`, `予以`, `实现`, `完成`, `开展`, `做出`) and vague subjectless `被` passives.
-- Place Chinese conditions first (`如果……，`, `当……时，`, `仅当……时，`). Replace ambiguous bounds (`超过`, `以内`, `左右`) with `>` / `≥` / `≤`.
+- One instruction per sentence. One thought per sentence everywhere else.
+- Split instructions longer than about 20 words and other sentences longer than about 25.
+- Put the warning or condition before the step it guards.
+- Keep "the" and "a".
+- Give each word one meaning, and pick one word per action.
+- Write procedures as direct commands, never as narration and never in the passive.
+- Avoid "-ing" words where you can.
 
-## Gotchas
+## Leave no sentence open to two readings (Global English)
 
-1. **Corrupting logic to hit length caps:** Never drop `only` from `only if`, soften `must`, or turn `Proposal:` into fact. If a shorter rewrite changes meaning, keep the longer phrasing.
-2. **Hallucinating an actor to fix passive voice:** If the source omits the actor (for example, `The payload is validated`), retain passive voice and flag the ambiguity.
+- Keep words like "only" and "not" next to the word they change.
+- Break up long noun strings.
+- Make every "it", "they", and "this" point at one obvious thing. Never use "this" or "which" to point at a whole clause.
+- Don't drop verbs, or the small words that show structure, such as "that".
+- Repeat the article in a series when it prevents a misread. Say which parts "and" or "or" joins.
+- Use periods, not semicolons or em dashes. No slashes, and no "(s)". Make text in parentheses a full grammatical unit.
+- Call each thing by one name, everywhere.
+- Skip idioms, colloquialisms, Latin abbreviations, and metaphors.
+
+## Voice and repo specifics
+
+- Apply the **unslop** skill to every doc this skill touches. That skill owns the slop-pattern catalog: AI vocabulary, filler, hedging, formatting tells.
+- PR descriptions and commit messages are writing too. Every layer except Diátaxis applies to them. A PR body is a briefing that a reviewer can read in under a minute. Do not paste swarm logs, SHA lists, or metric tables. Link them.
+- Product UI strings are not documentation. Use your product's copy guidelines for those.
+- Indent code snippets with tabs. Write real paths. Make every count or tree claim true at the commit that lands it, and include the command that regenerates it.

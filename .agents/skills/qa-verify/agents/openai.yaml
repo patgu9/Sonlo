@@ -1,4 +1,0 @@
-interface:
-  display_name: "QA Verify"
-  short_description: "Run independent black-box runtime verification and sign off features.json"
-  default_prompt: "Use $qa-verify in a fresh context to verify the live built application against active product-design.md and features.json."

@@ -1,6 +1,6 @@
 ---
 name: how
-description: "Explain subsystem architecture, runtime flow, and mental models in read-only mode. Answer questions about how a subsystem works, and about placement, ownership, and layers. Cover where code belongs, which package owns a behavior, and whether a change fits the right layer. Run /how or load this skill on demand from dev_mode before you edit code. Use why for historical motivation."
+description: "Explain subsystem architecture, runtime flow, and mental models in read-only mode. Answer questions about how a subsystem works, and about placement, ownership, and layers. Cover where code belongs, which package owns a behavior, and whether a change fits the right layer. Run /how or load this skill on demand from pangu before you edit code. Use why for historical motivation."
 disable-model-invocation: true
 ---
 
@@ -19,9 +19,9 @@ Check the request before you read any file.
 
 ## Dispatch and brief the subagent
 
-Delegate a broad codebase trace to one read-only `research` subagent that explores and writes the walkthrough in one pass. For cross-model or asynchronous work, call `delegate_task` with `role: "research"` instead.
+Delegate a broad codebase trace to one read-only exploration subagent under [the agent-dispatch skill](../agent-dispatch/SKILL.md) so it explores and writes the walkthrough in one pass.
 
-Include the user's question and your stated scope in the brief. State that the subagent has read-only access and must not edit repository files. Instruct the subagent to write a walkthrough for a senior engineer who does not know the subsystem. The reader should gain a clear mental model and understand the architecture well enough to work in the subsystem with confidence.
+Include the user's question and your stated scope in the brief. State that the subagent has read-only access and must not edit repository files. Instruct the subagent to write a walkthrough for a senior engineer who does not know the subsystem.
 
 Ask the subagent to cover these four areas:
 

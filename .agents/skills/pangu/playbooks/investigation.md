@@ -6,7 +6,7 @@ Write read-only explanations, impact analyses, and option comparisons. Never edi
 
 Before you inspect raw files yourself, route each part of the question to the relevant on-demand skill:
 
-- When the problem statement is unclear, run [the reframe skill](../../reframe/SKILL.md) or [the in-your-own-words skill](../../in-your-own-words/SKILL.md).
+- When the problem statement is unclear, run [the reframe skill](../../reframe/SKILL.md), [the sharpen skill](../../sharpen/SKILL.md), or [the in-your-own-words skill](../../in-your-own-words/SKILL.md).
 - To trace runtime flow and module boundaries, run [the how skill](../../how/SKILL.md).
 - If the user asks for historical rationale, run [the why skill](../../why/SKILL.md).
 - When the user needs a progressive walkthrough, run [the teach skill](../../teach/SKILL.md).
@@ -27,4 +27,4 @@ Cite exact `file:line` paths, commits, or logs for every factual claim, and labe
 
 Before you respond, edit the final reply with [the unslop skill](../../unslop/SKILL.md).
 
-Do not run `architect`, `verify`, or `ship` during a read-only investigation. If the user asks for follow-up code changes, exit this playbook and return the request to [dev_mode](../SKILL.md) to route the edit workflow.
+Do not run `architect`, `verify`, or `ship` during a read-only investigation. If the user asks for follow-up code changes, exit this playbook and return the request to [pangu](../SKILL.md) to route the edit workflow.

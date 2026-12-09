@@ -1,85 +1,76 @@
 ---
 name: ship
-description: "Create standalone PRs and land verified stacks after verify passes, with atomic commits, brief PR descriptions, git patch-id checks, and bottom-up merge confirmation. Use for /ship or when dev_mode routes here."
+description: "Create standalone PRs and land verified stacks after verify passes, with atomic commits, brief PR descriptions, patch-integrity checks, and bottom-up merge confirmation. Use /ship or route from pangu."
 disable-model-invocation: true
 ---
 
 # Ship
 
-Deliver verified changes as ready PRs. When the user authorizes a merge, land verified PR stacks bottom-up.
+Deliver verified changes as ready PRs and land authorized stacks bottom-up. Run `/ship` directly or from `pangu` after [the verify skill](../verify/SKILL.md) passes.
 
-This standalone delivery skill stays separate from [the verify skill](../verify/SKILL.md). Run `/ship` directly or when `dev_mode` routes here after verification passes.
+## Entry and merge gates
 
-## Enforce entry and merge gates
-
-Check these gates before you run any delivery command.
-
-- Before you enter `ship`, require a non-author `PASS` or `PASS+NOTES` verdict from [the verify skill](../verify/SKILL.md) for each PR.
-- Do not accept green CI or bot approval in place of a verdict from [the verify skill](../verify/SKILL.md).
+- Require a non-author `PASS` or `PASS+NOTES` verdict from [the verify skill](../verify/SKILL.md) for every PR. Never accept green CI or bot approval in its place.
 - Never merge any PR without explicit user authorization.
-
-## Verify patch integrity
-
-Compute `git diff <merge-base>..<head> | git patch-id --stable` for the current head and compare it with the verified `git patch-id` recorded by [the verify skill](../verify/SKILL.md). Then follow the matching rule below.
-
-- If production code changed since verification, including a non-clean rebase or conflict resolution that changed `git patch-id`, stop and route back to [the verify skill](../verify/SKILL.md) for a single-verifier re-check or full verification.
-- When a clean rebase changed only the commit SHA and `git patch-id` matches, carry the prior verdict forward.
-- When `git patch-id` differs only in tests, docs, wording, or lint config, compare the build output at both SHAs. If the build output matches apart from noise, carry that lane's verdict forward.
-- When you carry a verdict forward through build equality, report each noise kind and its files. Noise is a difference that also appears between two builds of the verdict SHA, or an embedded commit SHA.
-- If a verification lane has no deterministic build output, such as a dev server, do not carry its verdict forward. Rerun that lane and re-verify any other lane that drifted.
-
-Even when a prior verdict carries forward, wait for fresh green CI on the new head. When tests, docs, wording, or lint config changed since verification, run a single review check on those edited lines too.
+- Only the main thread calls `watch_pull_request` and `unwatch_pull_request`. Workers never do. Call `unwatch_pull_request` for every watched PR before handing back on any stop, pause, mismatch, stall, or ceiling.
 
 ## Shape atomic commits
 
-Prepare a clean commit history before you push or open a PR.
+Prepare a clean commit history on the PR's target base branch (trunk, or the parent PR's branch in a stack), excluding unrelated work:
 
-- Work from a clean branch or worktree based on trunk, and exclude unrelated work.
-- Rebase into small, landable commits that each end in a verifiable state, and check each unit before the next.
-- Put a red failing test commit before its green fix commit.
-- Commit code subtraction before any reshape commit.
-- Commit the baseline before the treatment.
+- Order Red failing tests before Green fixes for behavior additions and bug fixes.
+- Commit code subtraction before reshape commits.
+- Commit the benchmark baseline before optimization commits.
 
-## Open a ready PR
+## Verify patch integrity
 
-Use T3 Code native PR tools to publish the branch and write a brief description.
+After shaping commits and right before `pull_request_create` or push, verify locally that the head matches the audited receipt from [the verify skill](../verify/SKILL.md#re-verification-depth). Check `--verbatim` `git patch-id`, tested base SHA, symbol and hunk context, and commit order:
 
-- Create and link a new PR with `pull_request_create`. When you push to an existing PR, call `link_pull_request`, or call `link_pull_requests` for a multi-PR stack.
-- For a follow-up PR in a stack, set its base branch to the parent PR's branch.
-- Open the PR ready with `draft: false` by default. Open a draft PR only when an unattended run still has unresolved `Assumed default (TBD)` decisions. List those decisions at the top of the PR body.
-- Format the PR title as `type(scope): subject`, and name a real symbol when one carries the change.
-- Keep the PR body under 40 lines. Clean the text with [the technical-writing skill](../technical-writing/SKILL.md) and [the unslop skill](../unslop/SKILL.md).
-- Use only non-empty `##` headings in this exact order: `Why`, `What changed`, `Scope`, `Tradeoffs`, `Blast radius`, and `Verification`. In `Tradeoffs`, include only rejected alternatives that a reviewer would otherwise ask about.
-- Put long logs, traces, or tables in a file or PR comment, and link them from the PR body.
+- Route back to [verify](../verify/SKILL.md) if production code, tests, scripts, or lint config changed, or if a rebase altered hunk meaning or affected base callers.
+- Carry a verdict forward only under the matching row of [verify](../verify/SKILL.md#re-verification-depth). For build-equality carry-forward on wording edits in built files, report each noise kind (differences between two builds of the verdict SHA, or embedded SHAs) and affected files.
+- Run local patch-integrity checks before pushing, then require fresh green CI on the pushed SHA before declaring merge readiness or merging.
 
-PR creation does not start PR babysitting. When the user asks you to monitor or drive PR checks, route to [the PR babysit playbook](../dev_mode/playbooks/pr-babysit.md).
+## Open or promote a PR
+
+Use T3 Code PR tools to publish and describe the PR:
+
+- Create and link a new PR with `pull_request_create`. After pushing to an existing PR, call `link_pull_request` (or `link_pull_requests` for a stack). Set a stacked PR's base branch to its parent PR's branch.
+- Open ready (`draft: false`) by default. Open a draft when the user or kickoff requests one, or when an unattended run has unresolved `Assumed default (TBD)` decisions (list them at the top of the PR body).
+- To promote an existing draft PR after gates clear, read it first and call `pull_request_update` with `ready: true`. Never rely on `pull_request_create` to clear draft status on an existing PR.
+- Format the PR title as `type(scope): subject`, naming a real carrying symbol when one exists.
+- Keep the PR body under 40 lines, cleaned with [technical-writing](../technical-writing/SKILL.md) and [unslop](../unslop/SKILL.md). Use only non-empty `##` headings in exact order: `Why`, `What changed`, `Scope`, `Tradeoffs`, `Blast radius`, `Verification`. Include only rejected alternatives a reviewer would ask about under `Tradeoffs`. Link long logs, traces, or tables instead of pasting them.
+
+PR creation does not start babysitting. Route monitoring requests to [the PR babysit playbook](../pangu/playbooks/pr-babysit.md).
+
+## Transplant a stacked branch
+
+Use this procedure whenever a lower PR merges or updates and an upper branch must restack:
+
+1. Confirm `autoMergeEnabled` is false and the upper PR is not queued (check merge-queue state via forge CLI or API when merge queues are active).
+2. Retarget the upper PR to trunk when its parent merged. Because `pull_request_update` has no base-branch field, use the forge CLI (such as `gh pr edit <number> --base <trunk>`) when no native retarget tool exists.
+3. Transplant only the upper PR's commits locally onto updated trunk with `git rebase --onto <trunk> <old-parent-tip> <upper-branch>`.
+4. Run local patch-integrity checks per [verify](../verify/SKILL.md#re-verification-depth) **before** pushing. If the verdict does not survive locally, stop, unwatch watched PRs, and route back to [verify](../verify/SKILL.md).
+5. Check whether `<upper-branch>` is shared. Pause for explicit user approval before force-pushing any shared branch per [pangu](../pangu/SKILL.md). Push non-shared or approved branches with `--force-with-lease=<upper-branch>:<expected-remote-sha>` and wait for fresh green CI.
 
 ## Land verified PR stacks bottom-up
 
-Land PRs only when the user explicitly authorizes a merge. Follow these rules throughout a landing run.
+Land PRs only with explicit merge authorization. Never arm open-ended auto-merge that can land unverified later pushes. Arm auto-merge only when the forge enforces a commit-bound verification check on every pushed head. Leave every branch and base untouched while a merge runs, and treat an automatic base move to trunk after a parent merges as expected.
 
-- Arm auto-merge only on a PR whose verdict covers its exact current head. Auto-merge lands whatever head becomes ready.
-- Leave every branch and base untouched while a merge runs. Make no branch or base edit except when you retarget and rebase the next PR after its parent lands.
-- Treat an automatic base move to trunk after a parent merges as expected, not as damage to repair.
-- If a merge stalls, diagnose why before you edit any branch or base.
-- If a verified PR sits above an unverified PR, do not land it yet. When that PR's branch neither holds nor needs the lower PR's code, you may rebase that branch onto trunk instead. Get a fresh verdict from [the verify skill](../verify/SKILL.md) first, because trunk lacks the lower PR's code.
+1. Walk up from the lowest unmerged PR. Stop at the first PR lacking a valid `PASS` or `PASS+NOTES` verdict, or marked for human review in `doc/<slug>/plan.md` without human approval. That prefix is the landing run, and its top PR is the ceiling. Record each PR's `headSha` before merging as the old parent boundary.
+2. Call `pull_request_read` immediately before merging to verify `headSha == expectedHeadSha`, `baseBranch == trunk`, `autoMergeEnabled`, required approvals, and checks. When merge queues are enabled, also check merge-queue state via forge CLI or API and stop if required queue evidence is unavailable. If anything mismatches, unwatch and stop.
+3. Merge the lowest unmerged PR with `pull_request_merge`, `expectedHeadSha`, and squash merge or the repository default, using host protection for both head and target base wherever supported.
+4. If the merge waits on checks or a queue, monitor with `watch_pull_request` (if unavailable, report a blocked monitoring status and stop rather than polling). Confirm `headSha` and `baseBranch` still match before completing any merge.
+5. Call `pull_request_read` to confirm `state` is merged with trunk as `baseBranch` (fetch a merge timestamp via host API only if requested). A queued, auto-merge-armed, or parent-merged PR is not landed.
+6. If that PR was the ceiling, unwatch watched PRs and stop. Otherwise transplant and recheck the next PR using *Transplant a stacked branch*, then repeat from step 2.
 
-Land one PR at a time from the bottom with these steps.
-
-1. Walk up from the lowest unmerged PR. Stop at the first PR without a valid `PASS` or `PASS+NOTES` verdict under the patch-integrity rules. That contiguous verified prefix is the landing run, and its top PR is the ceiling.
-2. Merge the lowest unmerged PR in the landing run with `pull_request_merge`, `expectedHeadSha`, and squash merge or the repository default.
-3. If the merge waits on checks or a merge queue, monitor the active PR with `watch_pull_request` and `until: "merged"`.
-4. Call `pull_request_read` to read back `state`, `mergedAt`, and `baseRefName` from the remote PR. Confirm that the PR is merged with trunk as `baseRefName`. A PR that is queued, armed for auto-merge, or merged into its parent branch is not landed.
-5. If that PR was the ceiling, call `unwatch_pull_request` for any watched PR and stop. To extend the run above the ceiling, get fresh verdicts from [the verify skill](../verify/SKILL.md).
-6. If the next PR still targets the merged branch, retarget that PR to trunk. Rebase the PR's patch onto updated trunk and push with `--force-with-lease`.
-7. Check the rebased head under the patch-integrity rules, and wait for fresh green CI. If the verdict survives, repeat from step 2. Otherwise call `unwatch_pull_request` for any watched PR, stop, and route back to [the verify skill](../verify/SKILL.md).
+If a verified PR sits above an unverified PR and neither holds nor needs the lower PR's code, you may transplant it onto trunk and get a fresh [verify](../verify/SKILL.md) verdict before landing.
 
 ## Report the outcome
 
-End with a summary that includes these five items.
+Include:
 
-- **PR links.** Include the full URL for every PR you opened, updated, or checked.
-- **Commit summary.** List the atomic commits in the PR or stack.
-- **Verdicts and patch-id checks.** List each PR's verdict, its verifier, and its `git patch-id` result. State whether each verdict is fresh or carried forward. When you carry a verdict forward through build equality, list each noise kind and its files.
-- **Landed PRs.** When the user authorized a merge, state the verified run and its ceiling. List each landed PR with its remote `state`, `mergedAt`, and `baseRefName` confirmation against trunk.
-- **Open work.** List every PR that remains open, note any PR above the ceiling, and state what the next gap needs.
+- **PR links.** Full URL for every PR opened, updated, or checked.
+- **Commit summary.** Atomic commits in the PR or stack.
+- **Verdicts and patch-id checks.** Verdict, verifier, `--verbatim` `git patch-id`, base SHA, fresh versus carried-forward status, and any build-equality noise kinds and files.
+- **Landed PRs.** Verified run, ceiling, and each landed PR's remote `state` and `baseBranch` confirmation against trunk.
+- **Open work.** Remaining open PRs, PRs above the ceiling, and what the next gap needs.

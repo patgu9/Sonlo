@@ -1,90 +1,54 @@
 ---
 name: recall
-description: "Reconstruct recent working context from T3 Code threads, live git state, and the shared record into a short current-state brief before you start or resume work. Use this skill for /recall or on demand from dev_mode."
+description: "Reconstruct recent context from T3 Code threads, live git state, and shared records into a short read-only brief. Use /recall or load from pangu."
 disable-model-invocation: true
 ---
 
 # Recall
 
-Reconstruct recent working context into a short read-only brief before you start or resume work. Never edit code.
+Reconstruct recent working context into a short read-only brief from two sources: T3 Code thread history (what you did and decided) and the shared record (git, PRs, issues, chat, docs, error tracking). Never edit code.
 
-Read only what you need from in-scope threads, then stop. Working context comes from two records. Your T3 Code thread history holds what you did and decided. The shared record holds user-reported symptoms, reverted fixes, and active production errors across source control, PRs, issues, team chat channels, docs, and error tracking. Do not reconstruct a feature with recurring bugs from thread history alone.
+## Route and lock scope
 
-## Route and lock the scope
+- Use [handoff](../pangu/playbooks/handoff.md) instead to resume one known thread or branch.
+- Treat standalone work summaries as a different task. Skip recall if the user supplied a full state capsule.
+- Lock scope and state it back: explicit date range (default last 7 days), current project unless all projects requested, and named topic. Scan every match when asked for all records.
 
-Classify the request before you read any records:
+## Scan T3 Code threads
 
-- If you need to resume one known thread or branch, use [the handoff playbook](../dev_mode/playbooks/handoff.md) instead.
-- If the user wants a standalone work summary, treat that request as a different task, not recall.
-- If the user gave a full state capsule with the paths, branch, and change, skip recall and start work.
+Call `t3_thread_list` (pass `allProjects: true` only if requested), following pagination cursors through the full locked window. Order by recent update time. Skip the current thread plus subagent, eval, and test threads. Filter by topic first, then call `t3_thread_read` on relevant threads.
 
-When recall applies, lock the scope before you search:
-
-- Pin an explicit date range. When the user omits a window or says "recent", default to the last 7 days.
-- Limit the search to the current project and the named topic. Unless the user asks for all projects, never read threads from another project.
-- When the user asks for all records, scan every match. Never shrink the full set silently to a small sample.
-- State the locked time window, topic, and project back to the user.
-
-## Scan T3 Code thread history
-
-Call `t3_thread_list` for the current project. When the user asks for all projects, pass `allProjects: true`. Order candidate threads by recent update time, never by thread ID. Skip the current thread along with subagent, eval, and test threads. Filter candidate threads by topic first. Then call `t3_thread_read` on only the relevant threads and sections.
-
-If only one or two threads match, inspect them directly. For three or more threads, split the list across parallel subagents through [the agent-dispatch skill](../agent-dispatch/SKILL.md). Use `delegate_task` with `role: "research"` so each subagent has MCP access. Keep raw thread logs inside the subagents so the main thread receives only structured findings. Require each subagent to return one block per thread with these fields:
-
-- Topic and user goal.
-- Decisions made.
-- Unresolved items.
-- Struggles and user corrections.
-- Artifacts, such as PRs, issues, and branches.
-- Exact T3 thread link verbatim.
+Inspect 1 or 2 threads directly. For 3 or more, fan out via `delegate_task` (`role: "research"`, `isolation: "shared"`) under [agent-dispatch](../agent-dispatch/SKILL.md). Return per thread: topic and goal, decisions, unresolved items, struggles and corrections, artifacts (PRs, issues, branches), and exact T3 thread link verbatim.
 
 ## Sweep the shared record
 
-Sweep the shared record whenever the topic names a feature, file, subsystem, area, or bug. Run the shared-record sweep by default even when the user asks only about their own work on that topic. Skip the sweep only for pure activity recall with no named target, such as "what did I do this week". In that case, T3 thread history and live git state are the complete answer.
+Run in parallel with the thread scan whenever a topic names a feature, file, subsystem, or bug (skip only for pure activity recall like "what did I do this week"). Fan out one `delegate_task` (`role: "research"`) per source:
 
-Run shared-record checks in parallel with the thread scan. When multiple sources apply, assign one subagent per source. If a subagent needs MCP tools or network access, use `delegate_task` with `role: "research"`. Do not send MCP or network lookups to a read-only sandbox that blocks MCP or network access. Check every available source for the named target:
+- Source control: `git log`, local branches, worktrees.
+- PRs: `pull_request_list`, `pull_request_read`, `list_thread_pull_requests` (fall back to `gh` only if native tools are absent or requested).
+- Issue tracker, team chat, docs, and error tracking.
 
-- Source control with `git log`, local branches, and worktrees.
-- Open and recent PRs with `pull_request_list`, `pull_request_read`, and `list_thread_pull_requests`. Fall back to `gh` only when native PR tools are absent or requested.
-- Issue tracker records, team chat channels, project docs, and error tracking.
-
-Answer these questions for each source:
-
-- What is the current state?
-- What attempts failed or got reverted?
-- What symptoms or errors do users still report?
-
-Treat null results as findings and report them in the brief. If an MCP server or CLI tool is unavailable, skip that source and state the gap in the brief.
+Check current state, failed or reverted attempts, and ongoing user symptoms. Report null results and unavailable MCP or CLI gaps.
 
 ## Verify against live state
 
-After both scans finish, verify every discovered branch, commit, PR, and issue against live `git`, `pull_request_read`, `pull_request_list`, and tracker state. When live state differs from a thread summary, report the live state.
+Verify every discovered branch, commit, PR, and issue against live `git` and PR or tracker tools, reporting live state whenever it differs from thread summaries.
 
-Some questions depend on what an agent did, such as the tools it ran, the files it read, or the errors it hit. For those questions, call `t3_thread_read` with `view: "activity"` to read the full thread. Do not rely on a summary or a trimmed excerpt.
+When questions depend on tool runs, files read, or errors hit, call `t3_thread_read` with `view: "activity"`, following both pagination cursors and `nextTextOffset` for truncated items so no receipt is clipped.
 
 ## Write the brief
 
-Combine the thread findings and shared-record findings into one brief. Group findings by thread and stay on the named topic. Omit adjacent features or issues unless they block this work. State the locked scope at the top. Write these four sections in order:
+State the locked scope at the top, then write four sections in order (cut detail before cutting threads if Capsule plus Threads exceed one screen):
 
-1. **Capsule.** Write at most 5 bullets that state what this work is and where it stands overall.
-2. **Threads.** Put each relevant thread on one line. Prefix each line with one status tag and include the exact T3 thread link verbatim. Leave no thread untagged.
-3. **Problems.** List at most 5 recurring failures, user-reported symptoms, or reverted fixes. Record where prior fixes failed so the next attempt starts there.
-4. **Next move.** State one concrete next action.
+1. **Capsule.** At most 5 bullets summarizing work and overall standing.
+2. **Threads.** One line per thread, prefixed with one status tag and exact T3 thread link verbatim.
+3. **Problems.** At most 5 recurring failures, user symptoms, or reverted fixes showing where prior attempts failed.
+4. **Next move.** One concrete next action.
 
-Use one of these status tags on every line in the Threads section:
+Status tags (if a PR exists alongside a blocked or cancelled state, lead with the PR tag and note blocked or cancelled in the summary):
 
-- `[merged #N]` applies when PR `N` is merged.
-- `[open PR #N]` applies when PR `N` is open.
-- `[in flight <branch>]` applies when work is active on `<branch>`.
-- `[verified, uncommitted]` applies when verified local edits have no commit yet.
-- `[reverted #N]` applies when work was reverted in PR `N`.
-- `[planned, not started]` applies when a plan exists with no code yet.
+- `[merged #N]`, `[open PR #N]`, `[closed, unmerged #N]`, `[reverted #N]`
+- `[in flight <branch>]`, `[completed, local <branch>]`, `[verified, uncommitted]`
+- `[blocked <reason>]`, `[cancelled]`, `[planned, not started]`
 
-Apply these rules before you reply:
-
-- Place deeper detail below the four sections, or cut it.
-- When the Capsule and Threads sections exceed one screen, cut detail before you cut threads.
-- Cite every thread finding with its exact T3 thread link verbatim.
-- Attach the PR number, issue ID, chat permalink, doc path, or error-tracker issue to every shared-record finding.
-- Remove private context before any public output.
-- Clean the brief with [the unslop skill](../unslop/SKILL.md).
+Cite verbatim T3 links and shared-record IDs, strip private context before public output, and clean with [unslop](../unslop/SKILL.md).

@@ -1,94 +1,68 @@
 ---
 name: arena
-description: "Run parallel cross-vendor candidates in isolated worktrees on the same design or implementation brief. Score the candidates with a cross-vendor judge, pick one base, and graft winning ideas by hand. Use this skill for /arena or on escalation from architect or dev_mode."
+description: "Run parallel cross-vendor candidates in isolated worktrees on the same design or implementation brief, score with a cross-vendor judge, pick one base, and hand-graft winning ideas. Use /arena or escalate from architect or pangu."
 disable-model-invocation: true
 ---
 
 # Arena
 
-Run `/arena` when [the architect skill](../architect/SKILL.md) encounters a large, contested, or hard-to-reverse design. When multiple valid implementation shapes merit side-by-side comparison, run `/arena` on demand or from `dev_mode`. If a prior step already settled the design, do not run a second arena unless you reopen that design.
+Run `/arena` when [architect](../architect/SKILL.md) hits a large, contested, or hard-to-reverse design, or when competing implementation shapes merit side-by-side comparison. Do not run a second arena once a design is settled unless you reopen it.
 
-Follow [the agent-dispatch skill](../agent-dispatch/SKILL.md) for `orchestrator_capabilities` discovery, cross-vendor model selection, and `Worker Rules`. Before you launch any runner, track all six phases in a checklist: Frame, Compete, Judge, Pick, Graft, and Verify.
+Follow [agent-dispatch](../agent-dispatch/SKILL.md) for capability discovery, cross-vendor routing, and `Worker Rules`. Track six phases: Frame, Compete, Judge, Pick, Graft, Verify.
 
 ## Phase 1. Frame
 
-Write one brief with four parts:
+Write one identical brief for every runner covering: problem context and grounding files, exact target artifact, exact file scope, and required constraints.
 
-- Explain the problem context and point to shared grounding files so runners can propose better shapes.
-- State the exact artifact that each candidate must produce.
-- Name the exact file scope that runners can inspect or edit.
-- List the constraints that every candidate must meet.
-
-Give every runner the exact same brief.
-
-Write a separate rubric with 3 to 6 concrete, gradeable criteria for success on this task. Keep the rubric out of the runner brief. Only the judge in Phase 3 and you in Phase 4 see the rubric.
+Write a separate 3-to-6-criterion gradeable rubric kept hidden from runners (visible only to the judge and you).
 
 ## Phase 2. Compete in parallel
 
-Worktrees start from `HEAD` and omit uncommitted edits. Before an implementation run, check `git status` and commit every prerequisite type, contract, and grounding file to `HEAD`. Do not rely on uncommitted edits.
+Before an implementation run, confirm architecture framing via [architect](../architect/SKILL.md) (or frame shared contracts in Phase 1) and commit all prerequisite types, contracts, and grounding files to `HEAD`.
 
-Launch 2 or 3 runners from distinct enabled vendor families with `mode: "async"`. Choose the dispatch setup that matches the task:
+Launch 2 or 3 runners from distinct enabled vendor families (`mode: "async"`) with `Worker Rules`:
 
-- For an implementation run, call `delegate_task` with `role: "implementation"` and `isolation: "worktree"`. Require every runner to follow [the tdd skill](../tdd/SKILL.md).
-- For a read-only design run, call `delegate_task` with `role: "design"` and `isolation: "shared"`. Forbid repository edits in the brief. If runners write draft files, assign each runner a separate scratch path and never a shared path.
+- **Implementation run.** `delegate_task` with `role: "implementation"`, `isolation: "worktree"`, and mandatory [tdd](../tdd/SKILL.md).
+- **Read-only design run.** `delegate_task` with `role: "design"`, `isolation: "shared"`, forbidding repo edits and assigning disjoint scratch paths if drafts are written.
 
-Apply four rules to every runner launch:
+Launch every runner in one wave before reading any output. Require each runner to return its artifact plus a short rationale listing rejected alternatives. Never share one candidate's output with another runner.
 
-- Put `Worker Rules` on line 1 and `Read <abs-path>/dev_mode/worker.md before anything else.` on line 2 of every runner prompt.
-- Launch every runner in one parallel wave before you read any candidate output.
-- Require each runner to return the artifact and a short rationale. The rationale must list the alternatives it considered and rejected.
-- Never share one candidate's draft, worktree, branch, or output with another runner.
+Handle vendor and runner gaps:
 
-Wait for completion notifications. Do not poll `task_status`.
-
-An arena needs at least 2 candidates. When fewer than 2 distinct vendor families are enabled, report the gap. Ask the user before you repeat a vendor. Do not substitute another runner for an unavailable vendor family. If a runner produces no output, continue with the remaining candidates and report the dropout. When fewer than 2 candidates finish, report that no cross-candidate comparison occurred.
+- **Fewer than 2 distinct vendor families enabled.** Report the gap. Ask the user before repeating a vendor in `interactive` mode. In `unattended` mode, repeat an enabled vendor, log it in `decisions.tsv` when active, and never mislabel repeated arms as distinct vendors. Never silently substitute a user-pinned model.
+- **Runner dropout.** Continue with remaining candidates and report the dropout.
+- **Fewer than 2 candidates finish.** Skip Phases 3 through 5 and report `no comparison` plus the dropout. Ask whether to retry Phase 2 or evaluate the lone artifact outside `/arena`, or stop with the gap in `unattended` mode.
 
 ## Phase 3. Run a cross-vendor judge
 
-After all runners finish, launch one read-only judge from a vendor family distinct from the parent thread. Call `delegate_task` with `role: "review"`, `isolation: "shared"`, and `mode: "async"`.
+When at least 2 candidates finish, dispatch one read-only judge from a vendor family distinct from the parent thread (`delegate_task`, `role: "review"`, `isolation: "shared"`, `mode: "async"`). Pass the brief, rubric, and neutrally labeled candidates (`Candidate A`, `Candidate B`) with rationales and paths or commit ranges. Omit model names, vendor names, and your own scores.
 
-Give the judge the brief, the rubric, and every candidate under neutral labels such as `Candidate A` and `Candidate B`. Include each candidate's rationale plus its path, commit range, or design draft. Never include model names, vendor names, or your own scores in the judge prompt.
-
-Require the judge to score every candidate on each rubric criterion, state its rationale, and recommend one base.
-
-Handle judge gaps without silent fallback:
-
-- When you cannot determine the parent thread's vendor family, pick an enabled flagship model from `orchestrator_capabilities`. Report that the parent vendor check did not run.
-- If the judge call fails or the provider rejects it, retry once with another distinct enabled vendor family.
-- When no distinct enabled vendor family exists or every judge attempt fails, skip the judge. Report the reason in the final output. Never treat a same-vendor judge as cross-vendor.
+Require per-criterion scores, rationale, and one recommended base. If parent vendor is unknown, pick an enabled flagship and note the check skipped. Retry once on a different vendor if the judge call fails. If no distinct vendor succeeds, skip the judge and state why (never treat a same-vendor judge as cross-vendor).
 
 ## Phase 4. Pick one base
 
-Read every candidate end to end yourself while the judge runs. For implementation runs, inspect the full diffs instead of runner summaries. Score each candidate criterion by criterion against the rubric, not by overall impression.
-
-When Phase 3 ran a judge, compare your scores with the judge's scores. Agreement confirms the base. Disagreement means bias or a vague rubric. When the scores disagree, read your rationale, the judge's rationale, and the candidate rationales before you decide.
-
-Pick the base that a future maintainer can extend with the least risk to invariants. On a tie, pick the cleaner boundary or smaller API.
+Read every candidate (full diffs for code) and score against the rubric while the judge runs. When your scores disagree with the judge, inspect both rationales and candidate rationales before deciding. Break ties by cleaner boundary or smaller API.
 
 ## Phase 5. Hand-graft
 
-Inspect each rejected candidate for 1 or 2 concrete ideas that improve the base, not most of that candidate. Fold each chosen idea into the base by hand so the result keeps one coherent design. Never paste sections verbatim from a rejected candidate.
+Pull 1 or 2 concrete winning ideas from rejected candidates into the base by hand without pasting sections verbatim. For code runs, integrate the base first and apply grafts via a worker under [agent-dispatch](../agent-dispatch/SKILL.md) and [tdd](../tdd/SKILL.md).
 
-For an implementation run, integrate the chosen base first. Apply code grafts through a worker under [the agent-dispatch skill](../agent-dispatch/SKILL.md) and [the tdd skill](../tdd/SKILL.md).
-
-If the candidates converge on one shape, note that agreement and keep the consensus shape with no graft. When the candidates diverge across incompatible architectures or goals, Phase 1 left the brief underspecified. Reframe the brief and rerun from Phase 1. Never average incompatible architectures into a hybrid.
+If candidates converge, keep the consensus shape without grafting. If viable candidates diverge across incompatible architectures, let the Phase 1 rubric decide without averaging them. Reframe and rerun from Phase 1 only when an identified gap in the brief or rubric prevents deciding.
 
 ## Phase 6. Verify
 
-Before you reply, verify the synthesized result:
+- **Implementation run.** Route synthesized code through [verify](../verify/SKILL.md), then [ship](../ship/SKILL.md) when delivery is requested after `PASS` or `PASS+NOTES`.
+- **Design run.** Check all constraints and failure modes, escalate high-risk designs to [interrogate](../interrogate/SKILL.md), and hand back to [architect](../architect/SKILL.md).
 
-- For an implementation run, route the synthesized code through [the verify skill](../verify/SKILL.md). When delivery is requested and `verify` returns `PASS` or `PASS+NOTES`, hand off to [the ship skill](../ship/SKILL.md).
-- For a design run, check the synthesized design against every constraint and failure mode. Escalate high-risk designs to [the interrogate skill](../interrogate/SKILL.md). Then hand the settled design back to [the architect skill](../architect/SKILL.md) to sequence foundation commits and continue into the calling playbook, such as [the feature playbook](../dev_mode/playbooks/feature.md).
-
-When verification finds a defect that the arena missed, do not apply a quick fix on top of the base. Check whether a rejected candidate already caught that defect. If a rejected candidate caught it, return to Phase 5 and graft that fix into the base. Otherwise, treat the defect as a Phase 1 gap. Reframe the brief and rerun from Phase 1.
+If verification uncovers a missed defect that a rejected candidate caught, return to Phase 5 and graft its fix. Otherwise treat it as a Phase 1 gap and rerun.
 
 ## Output
 
-Deliver one synthesized artifact and end every arena run with a short synthesis note that covers six items:
+Deliver one synthesized artifact (or `no comparison` when fewer than 2 candidates finished) with a 6-item synthesis note:
 
-- **Chosen base.** Name the candidate you picked and state why it won.
-- **Judge verdict.** Summarize the cross-vendor judge's scores and note any disagreement with your scores. If Phase 3 skipped the judge, state why. If the parent vendor check did not run, state that fact.
-- **Grafted ideas.** List each grafted idea and its neutral source label, or state that you made no graft.
-- **Rejected approaches.** Name each other candidate and state why it lost.
-- **Convergence and dropouts.** Note whether candidates converged on one shape. Report any runner that failed and any unavailable vendor family, or state that every runner finished.
-- **Verification status.** Report the outcome from [the verify skill](../verify/SKILL.md) and delivery readiness for implementation runs, or the constraint check and handoff target for design runs.
+- **Chosen base** (or `no comparison`)
+- **Judge verdict**
+- **Grafted ideas** (by neutral label, or none)
+- **Rejected approaches**
+- **Convergence and dropouts**
+- **Verification status**

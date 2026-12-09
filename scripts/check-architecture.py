@@ -22,6 +22,9 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +66,69 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
 }
 
 PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
+
+
+@dataclass(frozen=True)
+class LegacySuppression:
+    max_count: int
+    reason: str
+    expires: date
+
+
+LEGACY_SUPPRESSION_EXPIRY = date.fromisoformat("2027-06-30")
+ALLOWED_PROD_SUPPRESSIONS = {
+    ("crates/sonlo-ai/src/client.rs", "deprecated"): LegacySuppression(
+        1, "Preserve the existing rustls provider initialization.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-ai/src/client.rs", "clippy::too_many_arguments"): LegacySuppression(
+        1, "Preserve the frame handler's explicit session inputs.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-ai/src/credentials.rs", "clippy::implicit_hasher"): LegacySuppression(
+        2, "Allow callers to pass None without a hasher type annotation.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-core/src/state_machine.rs", "clippy::needless_pass_by_value"): LegacySuppression(
+        1, "Keep owned input consistent with preflight.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-core/src/transcript.rs", "clippy::too_many_arguments"): LegacySuppression(
+        1, "Preserve explicit transcript generations and fragment metadata.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+}
+
+RUST_NON_CODE = re.compile(
+    r'//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<raw_hashes>#{0,255})"|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'"
+)
+RUST_BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
+
+
+def mask_source(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def strip_comments_and_strings(text: str) -> str:
+    """Blank Rust comments and literals while preserving offsets and line numbers."""
+    code: list[str] = []
+    pos = 0
+    while match := RUST_NON_CODE.search(text, pos):
+        end = match.end()
+        if match.group() == "/*":
+            depth = 1
+            for marker in RUST_BLOCK_COMMENT_MARKER.finditer(text, end):
+                depth += 1 if marker.group() == "/*" else -1
+                if depth == 0:
+                    end = marker.end()
+                    break
+            else:
+                end = len(text)
+        elif (hashes := match.group("raw_hashes")) is not None:
+            terminator = '"' + hashes
+            close = text.find(terminator, end)
+            end = len(text) if close == -1 else close + len(terminator)
+        code.append(text[pos : match.start()])
+        code.append(mask_source(text[match.start() : end]))
+        pos = end
+    code.append(text[pos:])
+    return "".join(code)
 
 
 def check_cargo_metadata(root: Path, errors: list[str]) -> None:
@@ -185,7 +251,7 @@ def extract_balanced_braces(text: str, open_brace_idx: int) -> str | None:
 
 def split_prod_and_test_code(text: str) -> tuple[str, str]:
     """Strip only balanced `#[cfg(test)]` items instead of discarding the entire file tail."""
-    cfg_re = re.compile(r"(?m)^\s*#\[cfg\(test\)\]")
+    cfg_re = re.compile(r"(?m)^[ \t]*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
     prod_parts: list[str] = []
     test_parts: list[str] = []
     pos = 0
@@ -219,7 +285,9 @@ def split_prod_and_test_code(text: str) -> tuple[str, str]:
         else:
             end_pos = n
 
-        test_parts.append(text[match.start() : end_pos])
+        item = text[match.start() : end_pos]
+        test_parts.append(item)
+        prod_parts.append(mask_source(item))
         pos = end_pos
 
     return "".join(prod_parts), "".join(test_parts)
@@ -227,6 +295,47 @@ def split_prod_and_test_code(text: str) -> tuple[str, str]:
 
 def strip_cfg_test_tail(text: str) -> str:
     return split_prod_and_test_code(text)[0]
+
+
+def check_prod_lint_suppressions(root: Path, errors: list[str]) -> None:
+    attr_re = re.compile(r"#\s*!?\s*\[\s*(?:allow|expect)\s*\(([^()]*)\)\s*\]")
+    lint_re = re.compile(r"\w+(?:\s*::\s*\w+)*")
+    observed: Counter[tuple[str, str]] = Counter()
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        code = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+        prod_text = split_prod_and_test_code(code)[0]
+        for attr in attr_re.finditer(prod_text):
+            for item in attr.group(1).split(","):
+                if not lint_re.fullmatch(item.strip()):
+                    continue
+                lint = re.sub(r"\s+", "", item)
+                key = (rel, lint)
+                observed[key] += 1
+                entry = ALLOWED_PROD_SUPPRESSIONS.get(key)
+                if entry is None or observed[key] > entry.max_count:
+                    line = prod_text.count("\n", 0, attr.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: {lint} suppression is unallowlisted or exceeds its limit; "
+                        "fix the underlying code or signature instead of adding a lint suppression "
+                        "(e.g., pass Copy types by value; never add suppressions to match a test signature). "
+                        "For unavoidable external/FFI constraints, add an expiring allowlist entry in "
+                        "scripts/check-architecture.py (`ALLOWED_PROD_SUPPRESSIONS`) with explicit human approval."
+                    )
+
+    today = date.today()
+    for key, entry in ALLOWED_PROD_SUPPRESSIONS.items():
+        rel, lint = key
+        if today > entry.expires:
+            errors.append(
+                f"{rel}: {lint} suppression expired on {entry.expires} ({entry.reason}). "
+                "Fix the underlying code and remove the expired ALLOWED_PROD_SUPPRESSIONS entry."
+            )
+        if root == ROOT and observed[key] < entry.max_count:
+            errors.append(
+                f"{rel}: stale ALLOWED_PROD_SUPPRESSIONS entry for {lint}: observed {observed[key]} "
+                f"of {entry.max_count}. Reduce max_count to the observed count or remove the entry."
+            )
 
 
 def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
@@ -358,6 +467,7 @@ def main() -> int:
     checks = {
         "metadata": check_cargo_metadata,
         "traits": check_traits_and_nongoals,
+        "suppressions": check_prod_lint_suppressions,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

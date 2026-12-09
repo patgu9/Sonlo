@@ -354,12 +354,8 @@ fn hud_log(msg: &str) {
     let _ = err.flush();
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "The AEC banner helper contract takes a config reference."
-)]
 fn format_aec_status_line(
-    aec_config: &AecConfig,
+    aec_config: AecConfig,
     telemetry: Option<&CaptureTelemetry>,
     mock_local: bool,
     has_input_wav: bool,
@@ -826,7 +822,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         route: output_pipeline.route(),
         input_source: &input_source_label,
         aec_status: &format_aec_status_line(
-            &opts.aec_config,
+            opts.aec_config,
             telemetry,
             opts.mock_local,
             !opts.input_wav.is_empty(),
@@ -2048,7 +2044,7 @@ mod tests {
             ..AecConfig::default()
         };
         let mut telemetry = vpio_telemetry(OutputRouteKind::ExternalSpeaker);
-        let active = format_aec_status_line(&config, Some(&telemetry), false, false);
+        let active = format_aec_status_line(config, Some(&telemetry), false, false);
         for term in [
             "Apple VoiceProcessingIO",
             "AEC",
@@ -2061,20 +2057,20 @@ mod tests {
         }
         telemetry.agc_enabled = false;
         telemetry.advanced_ducking = false;
-        let standard = format_aec_status_line(&config, Some(&telemetry), false, false);
+        let standard = format_aec_status_line(config, Some(&telemetry), false, false);
         assert!(standard.contains("AGC off"), "{standard}");
         assert!(
             standard.contains("mid") && standard.contains("standard"),
             "{standard}"
         );
         telemetry.ducking_configured = false;
-        let unavailable = format_aec_status_line(&config, Some(&telemetry), false, false);
+        let unavailable = format_aec_status_line(config, Some(&telemetry), false, false);
         assert!(unavailable.contains("Ducking unavailable"), "{unavailable}");
 
         telemetry.active_backend = CaptureBackendKind::Cpal;
         telemetry.aec_enabled = false;
         telemetry.fallback_reason = Some("unit unavailable".into());
-        let fallback = format_aec_status_line(&config, Some(&telemetry), false, false);
+        let fallback = format_aec_status_line(config, Some(&telemetry), false, false);
         assert!(
             fallback.contains("cpal") && fallback.contains("unit unavailable"),
             "{fallback}"
@@ -2083,14 +2079,14 @@ mod tests {
 
         telemetry.fallback_reason = None;
         telemetry.plan_reason = "AEC bypassed for headphones output".into();
-        let bypass = format_aec_status_line(&config, Some(&telemetry), false, false);
+        let bypass = format_aec_status_line(config, Some(&telemetry), false, false);
         assert!(
             bypass.contains("cpal") && bypass.contains(&telemetry.plan_reason),
             "{bypass}"
         );
 
         for (mock_local, has_input_wav, source) in [(true, false, "mock"), (false, true, "WAV")] {
-            let no_mic = format_aec_status_line(&config, None, mock_local, has_input_wav);
+            let no_mic = format_aec_status_line(config, None, mock_local, has_input_wav);
             for term in ["mode=on", "ducking=max", source, "未打开物理麦克风"] {
                 assert!(no_mic.contains(term), "{no_mic} is missing {term}");
             }

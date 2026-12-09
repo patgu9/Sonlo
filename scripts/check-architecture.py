@@ -13,6 +13,9 @@ Replaces unstructured prose rules with deterministic CI checks:
      - `#[ignore]` is mandatory on every `e2e_live` test and forbidden in offline (`L0`-`L2`) tests.
      - Every test function has a `/// [TC-...]` doc tag and behavioral snake_case name (`>= 2` underscores).
      - No bare `std::env::temp_dir()` + manual `remove_dir_all` cleanup outside a `Drop` impl.
+  7. Production lint suppressions are limited to expiring legacy entries.
+  8. Real-time audio callbacks avoid locks, allocations, and logging.
+  9. Screen lock releases PTT and mutes physical capture before teardown.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -105,7 +109,7 @@ def mask_source(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def strip_comments_and_strings(text: str) -> str:
+def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
     """Blank Rust comments and literals while preserving offsets and line numbers."""
     code: list[str] = []
     pos = 0
@@ -125,7 +129,8 @@ def strip_comments_and_strings(text: str) -> str:
             close = text.find(terminator, end)
             end = len(text) if close == -1 else close + len(terminator)
         code.append(text[pos : match.start()])
-        code.append(mask_source(text[match.start() : end]))
+        token = text[match.start() : end]
+        code.append(token if keep_c_abi and token == '"C"' else mask_source(token))
         pos = end
     code.append(text[pos:])
     return "".join(code)
@@ -190,62 +195,29 @@ def check_cargo_metadata(root: Path, errors: list[str]) -> None:
             )
 
 
-def extract_balanced_braces(text: str, open_brace_idx: int) -> str | None:
-    """Return contents inside `{ ... }` starting at `open_brace_idx`, ignoring strings/comments."""
-    if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
-        return None
-    depth = 0
-    i = open_brace_idx
-    n = len(text)
-    in_str = False
-    in_line_comment = False
-    in_block_comment = 0
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if in_block_comment > 0:
-            if ch == "/" and nxt == "*":
-                in_block_comment += 1
-                i += 2
-                continue
-            if ch == "*" and nxt == "/":
-                in_block_comment -= 1
-                i += 2
-                continue
-            i += 1
-            continue
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = 1
-            i += 2
-            continue
-        if ch == '"':
-            in_str = True
-            i += 1
-            continue
-        if ch == "{":
+def closing_delimiter_index(code: str, start: int) -> int | None:
+    opening = code[start]
+    closing = {"(": ")", "[": "]", "{": "}"}[opening]
+    depth = 1
+    for index in range(start + 1, len(code)):
+        if code[index] == opening:
             depth += 1
-        elif ch == "}":
+        elif code[index] == closing:
             depth -= 1
             if depth == 0:
-                return text[open_brace_idx + 1 : i]
-        i += 1
+                return index
+    return None
+
+
+def find_top_level_token(code: str, start: int, end: int, token: str) -> int | None:
+    token_or_group = re.compile(re.escape(token) + r"|[({\[]")
+    while match := token_or_group.search(code, start, end):
+        if match.group() == token:
+            return match.start()
+        group_end = closing_delimiter_index(code, match.start())
+        if group_end is None:
+            break
+        start = group_end + 1
     return None
 
 
@@ -256,32 +228,30 @@ def split_prod_and_test_code(text: str) -> tuple[str, str]:
     test_parts: list[str] = []
     pos = 0
     n = len(text)
+    code = strip_comments_and_strings(text)
 
     while pos < n:
-        match = cfg_re.search(text, pos)
+        match = cfg_re.search(code, pos)
         if not match:
             prod_parts.append(text[pos:])
             break
 
         prod_parts.append(text[pos : match.start()])
         cursor = match.end()
-        # Skip subsequent attributes/whitespace before the item body.
-        while cursor < n:
-            ws = re.match(r"\s*(?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*", text[cursor:])
-            if ws and ws.end() > 0:
-                cursor += ws.end()
-            break
+        attrs = re.match(r"\s*(?:#\[[^\]]*\]\s*)*", code[cursor:])
+        if attrs:
+            cursor += attrs.end()
 
         # Advance to either `{` (balanced block item) or `;` (use/extern/type/const item).
         item_end = cursor
-        while item_end < n and text[item_end] not in "{;":
+        while item_end < n and code[item_end] not in "{;":
             item_end += 1
 
-        if item_end < n and text[item_end] == ";":
+        if item_end < n and code[item_end] == ";":
             end_pos = item_end + 1
-        elif item_end < n and text[item_end] == "{":
-            body = extract_balanced_braces(text, item_end)
-            end_pos = item_end + 2 + len(body) if body is not None else n
+        elif item_end < n and code[item_end] == "{":
+            close = closing_delimiter_index(code, item_end)
+            end_pos = close + 1 if close is not None else n
         else:
             end_pos = n
 
@@ -303,8 +273,7 @@ def check_prod_lint_suppressions(root: Path, errors: list[str]) -> None:
     observed: Counter[tuple[str, str]] = Counter()
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root).as_posix()
-        code = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
-        prod_text = split_prod_and_test_code(code)[0]
+        prod_text = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
         for attr in attr_re.finditer(prod_text):
             for item in attr.group(1).split(","):
                 if not lint_re.fullmatch(item.strip()):
@@ -336,6 +305,78 @@ def check_prod_lint_suppressions(root: Path, errors: list[str]) -> None:
                 f"{rel}: stale ALLOWED_PROD_SUPPRESSIONS entry for {lint}: observed {observed[key]} "
                 f"of {entry.max_count}. Reduce max_count to the observed count or remove the entry."
             )
+
+
+RT_TOKEN_PATTERNS = {
+    ".lock(": r"\.\s*lock\s*\(",
+    ".try_lock(": r"\.\s*try_lock\s*\(",
+    "Mutex::": r"\bMutex\s*::",
+    "RwLock::": r"\bRwLock\s*::",
+    "Vec::new": r"\bVec\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
+    "Vec::with_capacity": r"\bVec\s*::\s*(?:<[^<>]*>\s*::\s*)?with_capacity\b",
+    "vec![": r"\bvec\s*!\s*[\[({]",
+    "format!(": r"\bformat\s*!\s*[\[({]",
+    ".to_string(": r"\.\s*to_string\s*\(",
+    ".to_owned(": r"\.\s*to_owned\s*\(",
+    "Box::new": r"\bBox\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
+    "extract_channel_zero(": r"\bextract_channel_zero\s*\(",
+    "tracing::": r"\btracing\s*::",
+    "println!(": r"\bprintln\s*!\s*[\[({]",
+    "eprintln!(": r"\beprintln\s*!\s*[\[({]",
+}
+RT_FORBIDDEN_TOKENS = {token: re.compile(pattern) for token, pattern in RT_TOKEN_PATTERNS.items()}
+
+
+def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
+    c_fn = re.compile(r'\bextern\s+"C"\s+fn\s+(\w+)\s*\(')
+    body_or_declaration = re.compile(r"[{;]")
+    for callback in c_fn.finditer(code):
+        params_end = closing_delimiter_index(code, callback.end() - 1)
+        if params_end is None:
+            continue
+        body = body_or_declaration.search(code, params_end + 1)
+        if body is not None and body.group() == "{":
+            body_end = closing_delimiter_index(code, body.start())
+            if body_end is not None:
+                yield callback.group(1), body.end(), body_end
+
+    stream = re.compile(r"\.\s*(build_(?:input|output)_stream)\s*\(")
+    closure_start = re.compile(r"\s*(?:move\s+)?\|")
+    closure_body = re.compile(r"\s*(?:->\s*\(\s*\)\s*)?\{")
+    for call in stream.finditer(code):
+        args_end = closing_delimiter_index(code, call.end() - 1)
+        if args_end is None:
+            continue
+        config_end = find_top_level_token(code, call.end(), args_end, ",")
+        if config_end is None:
+            continue
+        data = closure_start.match(code, config_end + 1, args_end)
+        if data is None:
+            continue
+        params_end = find_top_level_token(code, data.end(), args_end, "|")
+        if params_end is None:
+            continue
+        body = closure_body.match(code, params_end + 1, args_end)
+        if body is not None:
+            body_end = closing_delimiter_index(code, body.end() - 1)
+            if body_end is not None:
+                yield call.group(1), body.end(), body_end
+
+
+def check_rt_audio_callbacks(root: Path, errors: list[str]) -> None:
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root)
+        prod_text = split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0]
+        code = strip_comments_and_strings(prod_text, keep_c_abi=True)
+        for cb_label, start, end in rt_callback_bodies(code):
+            for token, pattern in RT_FORBIDDEN_TOKENS.items():
+                for violation in pattern.finditer(code, start, end):
+                    line = code.count("\n", 0, violation.start()) + 1
+                    errors.append(
+                        f"{rel}:{line} (`{cb_label}`): real-time audio callback must not use `{token}` (INV-6); "
+                        "use lock-free `ringbuf::HeapRb` SPSC rings, pre-allocated buffers, and `Atomic*` counters "
+                        "(or `sonlo_audio::capture::PhysicalMicCapture` for mic input)."
+                    )
 
 
 def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
@@ -374,23 +415,27 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
             "crates/sonlo-core/src/state_machine.rs: `transition_to` must enforce SafetyGate non-audio silence & capture closure via `debug_assert!`."
         )
 
-    # 2. SimulateScreenLock (SIGHUP) must invoke force_release_ptt synchronously BEFORE teardown.
+    # 2. SimulateScreenLock (SIGHUP) must release PTT and mute capture before teardown.
     ptt_path = root / "crates/sonlo-cli/src/ptt.rs"
-    ptt_text = ptt_path.read_text(encoding="utf-8")
+    ptt_text = strip_comments_and_strings(ptt_path.read_text(encoding="utf-8"))
     lock_header = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{", ptt_text)
-    lock_body = extract_balanced_braces(ptt_text, lock_header.end() - 1) if lock_header else None
-    if lock_body is None:
+    lock_end = closing_delimiter_index(ptt_text, lock_header.end() - 1) if lock_header else None
+    if lock_header is None or lock_end is None:
         errors.append(
             "crates/sonlo-cli/src/ptt.rs: missing `UserControl::SimulateScreenLock => { ... }` handler (TR19)."
         )
     else:
-        pos_force = lock_body.find("force_release_ptt")
-        teardown_positions = [
-            p for tok in ("flush_barge_in", "clear_all", "close_connection") if (p := lock_body.find(tok)) != -1
-        ]
-        if pos_force == -1 or not teardown_positions or pos_force > min(teardown_positions):
+        lock_body = ptt_text[lock_header.end() : lock_end]
+        force = re.search(r"\.\s*force_release_ptt\s*\(", lock_body)
+        mute = re.search(r"\.\s*set_capture_active\s*\(\s*false\s*,?\s*\)", lock_body)
+        teardown = re.search(
+            r"(?:\bpreroll\s*\.\s*reset_idle|\.\s*(?:flush_barge_in|clear_all|close_connection))\s*\(", lock_body
+        )
+        if not (force and mute and teardown and force.start() < mute.start() < teardown.start()):
             errors.append(
-                "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` synchronously before buffer/connection teardown (TR19)."
+                "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` "
+                "then `PhysicalMicCapture::set_capture_active(false)` synchronously before buffer/connection "
+                "teardown (INV-4, TR19)."
             )
 
     for expected in ("AudioBackend", "RealtimeTranslator"):
@@ -468,6 +513,7 @@ def main() -> int:
         "metadata": check_cargo_metadata,
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,
+        "rt_callbacks": check_rt_audio_callbacks,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

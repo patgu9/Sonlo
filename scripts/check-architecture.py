@@ -13,14 +13,23 @@ Replaces unstructured prose rules with deterministic CI checks:
      - `#[ignore]` is mandatory on every `e2e_live` test and forbidden in offline (`L0`-`L2`) tests.
      - Every test function has a `/// [TC-...]` doc tag and behavioral snake_case name (`>= 2` underscores).
      - No bare `std::env::temp_dir()` + manual `remove_dir_all` cleanup outside a `Drop` impl.
+  7. Production lint suppressions are limited to expiring legacy entries.
+  8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
+  9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
+ 10. AGENTS.md uses the current rule table and references existing repo files.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
 import sys
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,15 +67,79 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "sonlo-audio",
         "sonlo-cli",
     },
+    "sonlo-cli": {"cpal", "coreaudio-sys", "core-foundation-sys"},
 }
 
 PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
 
 
-def check_cargo_metadata(errors: list[str]) -> None:
+@dataclass(frozen=True)
+class LegacySuppression:
+    max_count: int
+    reason: str
+    expires: date
+
+
+LEGACY_SUPPRESSION_EXPIRY = date.fromisoformat("2027-06-30")
+ALLOWED_PROD_SUPPRESSIONS = {
+    ("crates/sonlo-ai/src/client.rs", "deprecated"): LegacySuppression(
+        1, "Preserve the existing rustls provider initialization.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-ai/src/client.rs", "clippy::too_many_arguments"): LegacySuppression(
+        1, "Preserve the frame handler's explicit session inputs.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-ai/src/credentials.rs", "clippy::implicit_hasher"): LegacySuppression(
+        2, "Allow callers to pass None without a hasher type annotation.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-core/src/state_machine.rs", "clippy::needless_pass_by_value"): LegacySuppression(
+        1, "Keep owned input consistent with preflight.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    ("crates/sonlo-core/src/transcript.rs", "clippy::too_many_arguments"): LegacySuppression(
+        1, "Preserve explicit transcript generations and fragment metadata.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+}
+
+RUST_NON_CODE = re.compile(
+    r'//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<raw_hashes>#{0,255})"|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'"
+)
+RUST_BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
+
+
+def mask_source(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
+    code: list[str] = []
+    pos = 0
+    while match := RUST_NON_CODE.search(text, pos):
+        end = match.end()
+        if match.group() == "/*":
+            depth = 1
+            for marker in RUST_BLOCK_COMMENT_MARKER.finditer(text, end):
+                depth += 1 if marker.group() == "/*" else -1
+                if depth == 0:
+                    end = marker.end()
+                    break
+            else:
+                end = len(text)
+        elif (hashes := match.group("raw_hashes")) is not None:
+            terminator = '"' + hashes
+            close = text.find(terminator, end)
+            end = len(text) if close == -1 else close + len(terminator)
+        code.append(text[pos : match.start()])
+        token = text[match.start() : end]
+        code.append(token if keep_c_abi and token in ('"C"', '"C-unwind"', '"system"') else mask_source(token))
+        pos = end
+    code.append(text[pos:])
+    return "".join(code)
+
+
+def check_cargo_metadata(root: Path, errors: list[str]) -> None:
     proc = subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
-        cwd=ROOT,
+        cwd=root,
         capture_output=True,
         text=True,
     )
@@ -92,7 +165,7 @@ def check_cargo_metadata(errors: list[str]) -> None:
             continue
 
         manifest_path = Path(pkg["manifest_path"])
-        rel_manifest = manifest_path.relative_to(ROOT)
+        rel_manifest = manifest_path.relative_to(root)
 
         if lic != "Apache-2.0":
             errors.append(f"{rel_manifest}: workspace crate `{name}` must declare Apache-2.0 license.")
@@ -104,113 +177,118 @@ def check_cargo_metadata(errors: list[str]) -> None:
         forbidden = FORBIDDEN_DEPS.get(name, set())
         for dep in pkg.get("dependencies", []):
             dep_name = dep["name"]
-            if dep_name in forbidden:
+            if dep_name not in forbidden:
+                continue
+            if name == "sonlo-cli":
+                errors.append(
+                    f"{rel_manifest}: crate `sonlo-cli` must not depend on `{dep_name}`; route physical mic capture through "
+                    "`sonlo_audio::capture::PhysicalMicCapture` and HAL ops through `sonlo-audio`."
+                )
+            else:
                 errors.append(f"{rel_manifest}: crate `{name}` must not depend on `{dep_name}` (boundary violation).")
 
     for crate in PURE_RUST_NO_UNSAFE_CRATES:
-        lib_rs = ROOT / "crates" / crate / "src" / "lib.rs"
+        lib_rs = root / "crates" / crate / "src" / "lib.rs"
         if not lib_rs.is_file() or "#![forbid(unsafe_code)]" not in lib_rs.read_text(encoding="utf-8"):
             errors.append(
                 f"crates/{crate}/src/lib.rs: pure-Rust crate `{crate}` must declare `#![forbid(unsafe_code)]`."
             )
 
 
-def extract_balanced_braces(text: str, open_brace_idx: int) -> str | None:
-    """Return contents inside `{ ... }` starting at `open_brace_idx`, ignoring strings/comments."""
-    if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
-        return None
-    depth = 0
-    i = open_brace_idx
-    n = len(text)
-    in_str = False
-    in_line_comment = False
-    in_block_comment = 0
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if in_block_comment > 0:
-            if ch == "/" and nxt == "*":
-                in_block_comment += 1
-                i += 2
-                continue
-            if ch == "*" and nxt == "/":
-                in_block_comment -= 1
-                i += 2
-                continue
-            i += 1
-            continue
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = 1
-            i += 2
-            continue
-        if ch == '"':
-            in_str = True
-            i += 1
-            continue
-        if ch == "{":
+def closing_delimiter_index(code: str, start: int) -> int | None:
+    opening = code[start]
+    closing = {"(": ")", "[": "]", "{": "}"}[opening]
+    depth = 1
+    for index in range(start + 1, len(code)):
+        if code[index] == opening:
             depth += 1
-        elif ch == "}":
+        elif code[index] == closing:
             depth -= 1
             if depth == 0:
-                return text[open_brace_idx + 1 : i]
-        i += 1
+                return index
     return None
+
+
+def closing_generic_index(code: str, start: int) -> int | None:
+    generic_token = re.compile(r"->|[<>({\[]")
+    depth = 1
+    pos = start + 1
+    while match := generic_token.search(code, pos):
+        token = match.group()
+        pos = match.end()
+        if token == "<":
+            depth += 1
+        elif token == ">":
+            depth -= 1
+            if depth == 0:
+                return match.start()
+        elif token != "->":
+            group_end = closing_delimiter_index(code, match.start())
+            if group_end is None:
+                return None
+            pos = group_end + 1
+    return None
+
+
+def find_top_level_token(code: str, start: int, end: int, token: str) -> int | None:
+    token_or_group = re.compile(re.escape(token) + r"|::\s*<|[({\[]")
+    while match := token_or_group.search(code, start, end):
+        if match.group() == token:
+            return match.start()
+        if match.group().startswith("::"):
+            group_end = closing_generic_index(code, match.end() - 1)
+        else:
+            group_end = closing_delimiter_index(code, match.start())
+        if group_end is None:
+            break
+        start = group_end + 1
+    return None
+
+
+def comma_separated_items(code: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    while (comma := find_top_level_token(code, start, end, ",")) is not None:
+        yield start, comma
+        start = comma + 1
+    yield start, end
 
 
 def split_prod_and_test_code(text: str) -> tuple[str, str]:
     """Strip only balanced `#[cfg(test)]` items instead of discarding the entire file tail."""
-    cfg_re = re.compile(r"(?m)^\s*#\[cfg\(test\)\]")
+    cfg_re = re.compile(r"(?m)^[ \t]*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
     prod_parts: list[str] = []
     test_parts: list[str] = []
     pos = 0
     n = len(text)
+    code = strip_comments_and_strings(text)
 
     while pos < n:
-        match = cfg_re.search(text, pos)
+        match = cfg_re.search(code, pos)
         if not match:
             prod_parts.append(text[pos:])
             break
 
         prod_parts.append(text[pos : match.start()])
         cursor = match.end()
-        # Skip subsequent attributes/whitespace before the item body.
-        while cursor < n:
-            ws = re.match(r"\s*(?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*", text[cursor:])
-            if ws and ws.end() > 0:
-                cursor += ws.end()
-            break
+        attrs = re.match(r"\s*(?:#\[[^\]]*\]\s*)*", code[cursor:])
+        if attrs:
+            cursor += attrs.end()
 
         # Advance to either `{` (balanced block item) or `;` (use/extern/type/const item).
         item_end = cursor
-        while item_end < n and text[item_end] not in "{;":
+        while item_end < n and code[item_end] not in "{;":
             item_end += 1
 
-        if item_end < n and text[item_end] == ";":
+        if item_end < n and code[item_end] == ";":
             end_pos = item_end + 1
-        elif item_end < n and text[item_end] == "{":
-            body = extract_balanced_braces(text, item_end)
-            end_pos = item_end + 2 + len(body) if body is not None else n
+        elif item_end < n and code[item_end] == "{":
+            close = closing_delimiter_index(code, item_end)
+            end_pos = close + 1 if close is not None else n
         else:
             end_pos = n
 
-        test_parts.append(text[match.start() : end_pos])
+        item = text[match.start() : end_pos]
+        test_parts.append(item)
+        prod_parts.append(mask_source(item))
         pos = end_pos
 
     return "".join(prod_parts), "".join(test_parts)
@@ -220,13 +298,182 @@ def strip_cfg_test_tail(text: str) -> str:
     return split_prod_and_test_code(text)[0]
 
 
-def check_traits_and_nongoals(errors: list[str]) -> None:
-    canonical_traits = ROOT / "crates/sonlo-core/src/traits.rs"
+SUPPRESSION_ATTR = re.compile(r"\s*(allow|expect|cfg_attr)\s*\(")
+LINT_NAME = re.compile(r"\w+(?:\s*::\s*\w+)*")
+
+
+def suppressed_lints(code: str, start: int, end: int) -> Iterator[str]:
+    attr = SUPPRESSION_ATTR.match(code, start, end)
+    if attr is None:
+        return
+    close = closing_delimiter_index(code, attr.end() - 1)
+    if close is None or close >= end:
+        return
+
+    items = comma_separated_items(code, attr.end(), close)
+    if attr.group(1) == "cfg_attr":
+        condition_start, condition_end = next(items)
+        if code[condition_start:condition_end].strip() != "test":
+            for item_start, item_end in items:
+                yield from suppressed_lints(code, item_start, item_end)
+        return
+
+    for item_start, item_end in items:
+        item = code[item_start:item_end].strip()
+        if LINT_NAME.fullmatch(item):
+            yield re.sub(r"\s+", "", item)
+
+
+def check_prod_lint_suppressions(root: Path, errors: list[str]) -> None:
+    attr_re = re.compile(r"#\s*!?\s*\[")
+    observed: Counter[tuple[str, str]] = Counter()
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        prod_text = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
+        for attr in attr_re.finditer(prod_text):
+            end = closing_delimiter_index(prod_text, attr.end() - 1)
+            if end is None:
+                continue
+            for lint in suppressed_lints(prod_text, attr.end(), end):
+                key = (rel, lint)
+                observed[key] += 1
+                entry = ALLOWED_PROD_SUPPRESSIONS.get(key)
+                if entry is None or observed[key] > entry.max_count:
+                    line = prod_text.count("\n", 0, attr.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: {lint} suppression is unallowlisted or exceeds its limit; "
+                        "fix the underlying code or signature instead of adding a lint suppression "
+                        "(e.g., pass Copy types by value; never add suppressions to match a test signature). "
+                        "For unavoidable external/FFI constraints, add an expiring allowlist entry in "
+                        "scripts/check-architecture.py (`ALLOWED_PROD_SUPPRESSIONS`) with explicit human approval."
+                    )
+
+    today = date.today()
+    for key, entry in ALLOWED_PROD_SUPPRESSIONS.items():
+        rel, lint = key
+        if today > entry.expires:
+            errors.append(
+                f"{rel}: {lint} suppression expired on {entry.expires} ({entry.reason}). "
+                "Fix the underlying code and remove the expired ALLOWED_PROD_SUPPRESSIONS entry."
+            )
+        if root == ROOT and observed[key] < entry.max_count:
+            errors.append(
+                f"{rel}: stale ALLOWED_PROD_SUPPRESSIONS entry for {lint}: observed {observed[key]} "
+                f"of {entry.max_count}. Reduce max_count to the observed count or remove the entry."
+            )
+
+
+RT_TOKEN_PATTERNS = {
+    ".lock(": r"\.\s*lock\s*\(",
+    ".try_lock(": r"\.\s*try_lock\s*\(",
+    "Mutex::": r"\bMutex\s*::",
+    "RwLock::": r"\bRwLock\s*::",
+    "Condvar::": r"\bCondvar\s*::",
+    "thread::sleep": r"\bthread\s*::\s*sleep\b",
+    "std::fs": r"\bstd\s*::\s*fs\b",
+    "File::": r"\bFile\s*::",
+    "std::io::": r"\bstd\s*::\s*io\s*::",
+    "TcpStream::": r"\bTcpStream\s*::",
+    "UdpSocket::": r"\bUdpSocket\s*::",
+    "Command::": r"\bCommand\s*::",
+    ".recv(": r"\.\s*recv\s*\(",
+    ".recv_timeout(": r"\.\s*recv_timeout\s*\(",
+    "Vec::new": r"\bVec\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
+    "Vec::with_capacity": r"\bVec\s*::\s*(?:<[^<>]*>\s*::\s*)?with_capacity\b",
+    "vec![": r"\bvec\s*!\s*[\[({]",
+    "format!(": r"\bformat\s*!\s*[\[({]",
+    ".to_string(": r"\.\s*to_string\s*\(",
+    ".to_owned(": r"\.\s*to_owned\s*\(",
+    ".collect(": r"\.\s*collect\s*(?:::\s*<[^(){};]*>\s*)?\(",
+    ".to_vec(": r"\.\s*to_vec\s*\(",
+    "String::from": r"\bString\s*::\s*from\b",
+    "String::new": r"\bString\s*::\s*new\b",
+    "Arc::new": r"\bArc\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
+    ".extend_from_slice(": r"\.\s*extend_from_slice\s*\(",
+    ".push(": r"\.\s*push\s*\(",
+    "Box::new": r"\bBox\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
+    "extract_channel_zero(": r"\bextract_channel_zero\s*\(",
+    "tracing::": r"\btracing\s*::",
+    "println!(": r"\bprintln\s*!\s*[\[({]",
+    "eprintln!(": r"\beprintln\s*!\s*[\[({]",
+    "dbg!(": r"\bdbg\s*!\s*[\[({]",
+    "log::": r"\blog\s*::",
+}
+RT_FORBIDDEN_TOKENS = {token: re.compile(pattern) for token, pattern in RT_TOKEN_PATTERNS.items()}
+
+
+def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
+    c_fn = re.compile(r'\bextern\s+"(?:C(?:-unwind)?|system)"\s+fn\s+(\w+)\s*')
+    params_start = re.compile(r"\s*\(")
+    body_or_declaration = re.compile(r"[{;]")
+    for callback in c_fn.finditer(code):
+        after_name = callback.end()
+        if code.startswith("<", after_name):
+            generics_end = closing_generic_index(code, after_name)
+            if generics_end is None:
+                continue
+            after_name = generics_end + 1
+        params = params_start.match(code, after_name)
+        if params is None:
+            continue
+        params_end = closing_delimiter_index(code, params.end() - 1)
+        if params_end is None:
+            continue
+        body = body_or_declaration.search(code, params_end + 1)
+        if body is not None and body.group() == "{":
+            body_end = closing_delimiter_index(code, body.start())
+            if body_end is not None:
+                yield callback.group(1), body.end(), body_end
+
+    stream = re.compile(r"\.\s*(build_(?:input|output)_stream(?:_raw)?)(?:\s*::\s*<[^<>]*>)?\s*\(")
+    closure_start = re.compile(r"\s*(?:move\s+)?\|")
+    for call in stream.finditer(code):
+        args_end = closing_delimiter_index(code, call.end() - 1)
+        if args_end is None:
+            continue
+        config_end = find_top_level_token(code, call.end(), args_end, ",")
+        if config_end is None:
+            continue
+        data_start = config_end + 1
+        if call.group(1).endswith("_raw"):
+            format_end = find_top_level_token(code, data_start, args_end, ",")
+            if format_end is None:
+                continue
+            data_start = format_end + 1
+        data = closure_start.match(code, data_start, args_end)
+        if data is None:
+            continue
+        params_end = find_top_level_token(code, data.end(), args_end, "|")
+        if params_end is None:
+            continue
+        body_start = params_end + 1
+        body_end = find_top_level_token(code, body_start, args_end, ",")
+        yield call.group(1), body_start, body_end if body_end is not None else args_end
+
+
+def check_rt_audio_callbacks(root: Path, errors: list[str]) -> None:
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root)
+        prod_text = split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0]
+        code = strip_comments_and_strings(prod_text, keep_c_abi=True)
+        for cb_label, start, end in rt_callback_bodies(code):
+            for token, pattern in RT_FORBIDDEN_TOKENS.items():
+                for violation in pattern.finditer(code, start, end):
+                    line = code.count("\n", 0, violation.start()) + 1
+                    errors.append(
+                        f"{rel}:{line} (`{cb_label}`): real-time audio callback must not use `{token}` (INV-6); "
+                        "use lock-free `ringbuf::HeapRb` SPSC rings, pre-allocated buffers, and `Atomic*` counters "
+                        "(or `sonlo_audio::capture::PhysicalMicCapture` for mic input)."
+                    )
+
+
+def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
+    canonical_traits = root / "crates/sonlo-core/src/traits.rs"
     trait_re = re.compile(r"\btrait\s+(AudioBackend|RealtimeTranslator)\b")
     found_traits: set[str] = set()
 
-    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
-        rel = rs_file.relative_to(ROOT)
+    for rs_file in sorted((root / "crates").rglob("*.rs")):
+        rel = rs_file.relative_to(root)
         text = rs_file.read_text(encoding="utf-8")
         prod_text = strip_cfg_test_tail(text)
 
@@ -246,9 +493,8 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
                 f"{rel}: pass API keys as `Zeroizing<String>` or `&str`, never owned `api_key: String` (TR26)."
             )
 
-    # Recurring failure mode guards derived from empirical ablation:
-    # 1. CoreStateMachine::transition_to must enforce SafetyGate silence/capture invariant via debug_assert!.
-    sm_path = ROOT / "crates/sonlo-core/src/state_machine.rs"
+    # Guard the SafetyGate silence and capture invariant in CoreStateMachine::transition_to.
+    sm_path = root / "crates/sonlo-core/src/state_machine.rs"
     sm_text = sm_path.read_text(encoding="utf-8")
     tr_match = re.search(r"fn\s+transition_to\b.*?^    \}", sm_text, re.S | re.M)
     if not tr_match or "debug_assert!" not in tr_match.group(0) or "is_capture_open" not in tr_match.group(0):
@@ -256,23 +502,33 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
             "crates/sonlo-core/src/state_machine.rs: `transition_to` must enforce SafetyGate non-audio silence & capture closure via `debug_assert!`."
         )
 
-    # 2. SimulateScreenLock (SIGHUP) must invoke force_release_ptt synchronously BEFORE teardown.
-    ptt_path = ROOT / "crates/sonlo-cli/src/ptt.rs"
-    ptt_text = ptt_path.read_text(encoding="utf-8")
+    ptt_path = root / "crates/sonlo-cli/src/ptt.rs"
+    ptt_text = strip_comments_and_strings(ptt_path.read_text(encoding="utf-8"))
     lock_header = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{", ptt_text)
-    lock_body = extract_balanced_braces(ptt_text, lock_header.end() - 1) if lock_header else None
-    if lock_body is None:
+    lock_end = closing_delimiter_index(ptt_text, lock_header.end() - 1) if lock_header else None
+    if lock_header is None or lock_end is None:
         errors.append(
             "crates/sonlo-cli/src/ptt.rs: missing `UserControl::SimulateScreenLock => { ... }` handler (TR19)."
         )
     else:
-        pos_force = lock_body.find("force_release_ptt")
-        teardown_positions = [
-            p for tok in ("flush_barge_in", "clear_all", "close_connection") if (p := lock_body.find(tok)) != -1
-        ]
-        if pos_force == -1 or not teardown_positions or pos_force > min(teardown_positions):
+        lock_body = ptt_text[lock_header.end() : lock_end]
+        force = re.search(r"\.\s*force_release_ptt\s*\(", lock_body)
+        mute = re.search(r"\.\s*set_capture_active\s*\(\s*false\s*,?\s*\)", lock_body)
+        teardown = re.search(
+            r"(?:\bpreroll\s*\.\s*reset_idle|\.\s*(?:flush_barge_in|clear_all|close_connection))\s*\(", lock_body
+        )
+        deferred = re.compile(r"\b(?:(?:tokio|thread)\s*::\s*spawn|async)\b")
+        if not (
+            force
+            and mute
+            and teardown
+            and force.start() < mute.start() < teardown.start()
+            and not deferred.search(lock_body, 0, mute.end())
+        ):
             errors.append(
-                "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` synchronously before buffer/connection teardown (TR19)."
+                "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` "
+                "then `PhysicalMicCapture::set_capture_active(false)` synchronously before buffer/connection "
+                "teardown (INV-4, TR19)."
             )
 
     for expected in ("AudioBackend", "RealtimeTranslator"):
@@ -280,13 +536,44 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
             errors.append(f"crates/sonlo-core/src/traits.rs: missing canonical `trait {expected}` definition.")
 
 
-def check_test_hygiene(errors: list[str]) -> None:
-    for crate_dir in sorted((ROOT / "crates").iterdir()):
+def check_agents_md(root: Path, errors: list[str]) -> None:
+    agents_path = root / "AGENTS.md"
+    if not agents_path.is_file():
+        errors.append("AGENTS.md: add the required project rule table in `AGENTS.md`.")
+        return
+
+    text = agents_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if len(lines) > 50:
+        errors.append(f"AGENTS.md: keep the file at 50 lines or fewer (found {len(lines)}).")
+    if "| Rule | Enforced by |" not in lines:
+        errors.append("AGENTS.md: add the Rule Table with the header `| Rule | Enforced by |`.")
+
+    legacy_skill_re = re.compile(
+        r"(?<![\w-])(?:architecture-design|feature-tech-design|implement-slice|e2e-suite|"
+        r"change-review|qa-verify|technical-writing)(?![\w-])|`(?:bugfix|compound)`"
+    )
+    stale_skills = sorted({skill.strip("`") for skill in legacy_skill_re.findall(text)})
+    if stale_skills:
+        skills = ", ".join(f"`{skill}`" for skill in stale_skills)
+        errors.append(f"AGENTS.md: replace stale skill references with the active rule table: {skills}.")
+
+    path_re = re.compile(r"`((?:\./)?(?:scripts|doc)/[A-Za-z0-9._/-]+)(?:[ \t]+[^`\n]*)?`")
+    for ref in sorted(set(path_re.findall(text))):
+        path = (root / ref).resolve()
+        if not path.is_relative_to(root) or not path.exists():
+            errors.append(
+                f"AGENTS.md: `{ref}` does not exist in the repository; update the reference to a current path."
+            )
+
+
+def check_test_hygiene(root: Path, errors: list[str]) -> None:
+    for crate_dir in sorted((root / "crates").iterdir()):
         tests_dir = crate_dir / "tests"
         if not tests_dir.is_dir():
             continue
         for entry in sorted(tests_dir.iterdir()):
-            rel = entry.relative_to(ROOT)
+            rel = entry.relative_to(root)
             if entry.is_file() and entry.suffix == ".rs":
                 if entry.name.endswith(("_tdd.rs", "_functional.rs")):
                     errors.append(f"{rel}: monolithic flat test file forbidden; use `tests/<suite>/main.rs`.")
@@ -296,8 +583,8 @@ def check_test_hygiene(errors: list[str]) -> None:
     test_attr_re = re.compile(r"^\s*#\[(?:tokio::)?test(?:\s*\([^)]*\))?\]")
     fn_re = re.compile(r"\bfn\s+([a-zA-Z0-9_]+)\s*\(")
 
-    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
-        rel = rs_file.relative_to(ROOT)
+    for rs_file in sorted((root / "crates").rglob("*.rs")):
+        rel = rs_file.relative_to(root)
         rel_str = rel.as_posix()
         text = rs_file.read_text(encoding="utf-8")
         lines = text.splitlines()
@@ -346,10 +633,23 @@ def check_test_hygiene(errors: list[str]) -> None:
 
 
 def main() -> int:
+    checks = {
+        "metadata": check_cargo_metadata,
+        "traits": check_traits_and_nongoals,
+        "suppressions": check_prod_lint_suppressions,
+        "rt_callbacks": check_rt_audio_callbacks,
+        "agents_md": check_agents_md,
+        "test_hygiene": check_test_hygiene,
+    }
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=ROOT, help="repository or extracted Git archive to check")
+    parser.add_argument("--check", choices=("all", *checks), default="all")
+    args = parser.parse_args()
+    root = args.root.resolve()
     errors: list[str] = []
-    check_cargo_metadata(errors)
-    check_traits_and_nongoals(errors)
-    check_test_hygiene(errors)
+    for name, check in checks.items():
+        if args.check in ("all", name):
+            check(root, errors)
 
     if errors:
         print("[arch] ERROR: Architectural or test-hygiene check failed:", file=sys.stderr)

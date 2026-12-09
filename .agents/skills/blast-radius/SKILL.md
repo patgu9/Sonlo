@@ -1,54 +1,44 @@
 ---
 name: blast-radius
-description: "Find downstream breakage that a diff may cause beyond grep hits. Run real code to prove the main safety fact. Use for /blast-radius or on demand from verify, investigation, or dev_mode."
+description: "Find non-obvious downstream breakage beyond grep hits and prove the main safety fact with real code. Use /blast-radius or route from verify, investigation, or pangu."
 disable-model-invocation: true
 ---
 
 # Blast radius
 
-Find non-obvious cross-layer breakage that a diff may cause. Do not stop at a list of direct callers from grep.
+Find non-obvious cross-layer breakage beyond direct grep callers. Use `/blast-radius` as a companion to [how](../how/SKILL.md) and [why](../why/SKILL.md).
 
-Run `/blast-radius` on demand or from `verify`, `investigation`, or `dev_mode`. Use `/blast-radius` as a companion to [the how skill](../how/SKILL.md) and [the why skill](../why/SKILL.md).
+## Proof levels
 
-## Apply the five proof levels
+Prove the main safety fact at the highest cheap level and record where proof stopped:
 
-Do not trust your own writeup. Prove each safety fact that the diff depends on at the highest level that is cheap to reach. State the level where proof stopped. These five levels rank proof from weakest to strongest:
-
-1. An assertion alone proves nothing. Treat level 1 as unproven.
-2. A citation gives a real `file:line` in the repository or in the source of a pinned dependency.
-3. A step-by-step walkthrough shows that callers cannot reach the failure path.
-4. An executable test or script calls the real code and fails with an explicit error when the safety fact is false.
-5. A live check confirms the safety fact in the running app.
+1. Bare assertion (`unproven`).
+2. Real `file:line` citation in the repo or pinned dependency source.
+3. Step-by-step walkthrough showing callers cannot reach the failure path.
+4. Executable test or script calling real code that fails explicitly when the safety fact is false.
+5. Live check in the running app.
 
 ## Trace breakage and prove safety
 
-Run these steps in order:
-
-1. Inspect the diff, the changed symbols, the commits, and any implicit behavior changes.
-
-2. Identify the single main safety fact that the diff depends on. Spend your effort to prove or disprove that fact. Do not list vague guesses.
-
-3. Trace beyond grep hits. For a broad trace, follow [the agent-dispatch skill](../agent-dispatch/SKILL.md) to delegate work to a read-only `research` subagent. Cover five areas that grep misses:
-   - Read the source of each pinned dependency and any local patch to it.
-   - Trace callers several hops downstream from the changed symbols.
-   - Check microtasks, lifecycle timing, and teardown timing.
-   - Verify JSON formats, wire formats, database columns, and code in another language that reads the same bytes.
-   - Inspect feature flags and config schemas.
-
-4. Rate each confirmed risk by real likelihood and real impact. Attach an exact `file:line` citation to each risk. Keep cleared items separate. Treat a search that finds nothing as a valid answer. Never invent callers or APIs.
-
-5. Prove the safety fact at level 4 or level 5. Run a focused read-only probe script in `.tmp/` or inside an isolated worktree against the real function or shipped dependency, and leave tracked files clean. Record the raw output.
-
-6. When the diff is wide or high-stakes, escalate to [the arena skill](../arena/SKILL.md) or [the interrogate skill](../interrogate/SKILL.md). Use multiple models to look for different failures.
+1. Inspect the diff, changed symbols, commits, and implicit behavior changes.
+2. Identify the single main safety fact the diff depends on and focus effort on proving or disproving it.
+3. Delegate broad read-only tracing under [agent-dispatch](../agent-dispatch/SKILL.md) covering five beyond-grep areas:
+   - Source and local patches of pinned dependencies.
+   - Multi-hop downstream callers.
+   - Microtasks, lifecycle timing, and teardown timing.
+   - JSON or wire formats, DB columns, and cross-language readers of the same bytes.
+   - Feature flags and config schemas.
+4. Rate confirmed risks by real likelihood and impact with exact `file:line` citations. Separate cleared items. Treat an empty search as a valid answer and never invent callers.
+5. Prove the safety fact at level 4 or 5. Reuse existing executable tests or run a focused read-only probe in `.tmp/` (or an isolated worktree outside read-only `investigation`) leaving tracked files and git state clean. Record raw output.
+6. For wide or high-stakes diffs needing failure hunting, escalate to [interrogate](../interrogate/SKILL.md) (reserve [arena](../arena/SKILL.md) for redesigns). Preserve read-only mode during [investigation](../pangu/playbooks/investigation.md) without mutating git state. Defer adversarial escalation to `verify` Step 5 when invoked from [verify](../verify/SKILL.md).
 
 ## Write the report
 
-Include five parts in the report:
+Include six parts, cleaned with [unslop](../unslop/SKILL.md) (strip private context if public):
 
-- **What changed.** Summarize the diff, the changed symbols, and any implicit behavior changes.
-- **Safety proof.** State the main safety fact, the proof level you reached, and the proof. Include raw output from level 4 or level 5. If proof stopped at level 1 or failed, mark the safety fact `unproven`.
-- **Confirmed risks.** Record each risk with what breaks, its exact `file:line`, real likelihood, real impact, and how to check it. Paste the proof for important risks.
-- **Cleared items.** List each path or caller that you checked. State why each one is safe.
-- **Before you merge.** Name the cheapest test or reproduction that catches the bug. Include the script you wrote. Route any new regression test to an `implementation` worktree worker under [the agent-dispatch skill](../agent-dispatch/SKILL.md) and [the tdd skill](../tdd/SKILL.md).
-
-Before you reply, edit the report with [the unslop skill](../unslop/SKILL.md). If the report goes anywhere public, strip all private context.
+- **What changed.** Diff summary, changed symbols, and implicit behavior changes.
+- **Safety proof.** Main safety fact, proof level reached, and raw output from level 4 or 5. Mark `unproven` if proof stopped below level 4 or failed.
+- **Confirmed risks.** What breaks, `file:line`, likelihood, impact, check method, and proof.
+- **Cleared items.** Checked paths and why each is safe.
+- **Affected modules to re-verify.** Downstream modules, test suites, and matching `verify-<app>/features/` entries. Feed them into [verify](../verify/SKILL.md) during implementation or verification workflows. Include them only in the report during read-only [investigation](../pangu/playbooks/investigation.md).
+- **Before you merge.** Cheapest regression test or reproduction plus probe script. Route new regression tests to an `implementation` worktree worker under [agent-dispatch](../agent-dispatch/SKILL.md) and [tdd](../tdd/SKILL.md) during implementation or `verify`. Report them without writing code during read-only [investigation](../pangu/playbooks/investigation.md).

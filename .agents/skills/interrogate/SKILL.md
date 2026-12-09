@@ -1,55 +1,50 @@
 ---
 name: interrogate
-description: "Run cross-vendor adversaries in isolated worktrees to break a diff or design, and keep only failures that real commands prove. Use for /interrogate or on escalation from verify or dev_mode."
+description: "Run cross-vendor adversaries in isolated worktrees to break a diff or design, keeping only failures proven by real commands. Use /interrogate or escalate from verify or pangu."
 disable-model-invocation: true
 ---
 
 # Interrogate
 
-Run cross-vendor adversaries in isolated worktrees to break a diff or design. Report only verified findings. Do not apply fixes inside `interrogate`. Send code fixes for verified findings back through [the tdd skill](../tdd/SKILL.md) and [the verify skill](../verify/SKILL.md).
+Run cross-vendor adversaries in isolated worktrees to break a diff or design. Report only verified findings. Never apply fixes inside `interrogate`. Route fixes through [tdd](../tdd/SKILL.md) and [verify](../verify/SKILL.md).
 
-## Frame the scope and intent
+## Frame scope and intent
 
-Define the scope and intent before you dispatch any adversary:
-
-1. Inspect the branch diff from the merge base with the base branch, plus any working tree changes. When the user names a scope, inspect only that scope.
-2. Read user messages, commits, and PR descriptions, and read `doc/<slug>/product-design.md` when that file exists. Restate the intent with [the in-your-own-words skill](../in-your-own-words/SKILL.md).
-3. Ask the user only when the intent stays unclear after you read those sources.
+1. Inspect the branch diff from the merge base plus working-tree changes (or only the user's named scope).
+2. Read user messages, commits, PR descriptions, and `doc/<slug>/product-design.md` when present. Restate the intent with [in-your-own-words](../in-your-own-words/SKILL.md).
+3. Ask the user only if intent stays unclear.
 
 ## Fan out adversaries
 
-`delegate_task` worktrees start from `HEAD` and omit uncommitted changes. Before you fan out, commit every scoped working tree change to `HEAD` as [the agent-dispatch skill](../agent-dispatch/SKILL.md) specifies. When those changes are not ready to keep, make a temporary commit on `HEAD`, and reset or drop that temporary commit before handback or [the ship skill](../ship/SKILL.md). Leave no scoped change uncommitted.
+- **Committed `HEAD`.** Dispatch adversaries directly (safe during read-only [investigations](../pangu/playbooks/investigation.md), since isolated worktrees leave the caller's branch and tree untouched).
+- **Uncommitted scoped edits.** Never mutate git state during a read-only [investigation](../pangu/playbooks/investigation.md) (inspect committed `HEAD` or run read-only diff review instead). Outside read-only investigations, snapshot in-scope edits on an isolated temporary branch or separate checkout or index per [agent-dispatch](../agent-dispatch/SKILL.md#snapshot-uncommitted-changes), leaving the caller's branch, index, and working tree completely untouched.
 
-Follow [the agent-dispatch skill](../agent-dispatch/SKILL.md) for `orchestrator_capabilities` discovery, cross-vendor model selection, and `Worker Rules`. Dispatch 2 or 3 adversaries from distinct enabled vendor families. Call `delegate_task` with `role: "review"`, `isolation: "worktree"`, and `mode: "async"`. Put `Worker Rules` on line 1 and `Read <abs-path>/dev_mode/worker.md before anything else.` on line 2 of every prompt.
+Dispatch 2 or 3 adversaries from distinct enabled vendor families (`delegate_task`, `role: "review"`, `isolation: "worktree"`, `mode: "async"`) with `Worker Rules` under [agent-dispatch](../agent-dispatch/SKILL.md).
 
-When an adversary drops out or a vendor family is unavailable, continue with the remaining adversaries.
+Continue with remaining adversaries if one drops out. If zero adversaries complete, or completing adversaries return zero audited in-scope probe receipts, report `BLOCKED` with the gap.
 
-Give every adversary the scope, the restated intent, and these rules:
+Brief every adversary with scope, restated intent, and these rules:
 
-- Break the change with a real run against the code. Use a test that fails, a reproduction script, or a command whose output shows the wrong behavior.
-- For a design or plan, run a prototype or run a code probe against the current tree.
-- Keep every reproduction script, test, and prototype inside your own worktree.
-- For each finding, return a title, the exact command, the printed output, and the output that the intent requires.
-- Omit anything you did not run. That rule excludes style, naming, structure, and risks that need a future change to matter.
-- When no command proves a failure, return no findings. An empty report is valid.
+- Break the change with a real command, failing test, reproduction script, prototype, or code probe.
+- Keep every probe inside your own worktree (throwaway only, never integrated).
+- Return at least one executed in-scope probe receipt (command and printed output), even when no failure occurs.
+- For each finding, return title, exact command, printed output, and required output.
+- Report only executed probes. Omit style, naming, structure, and speculative future risks.
+- When probes find no failure, return the probe receipts with `"no verified findings"`.
 
 ## Verify every finding
 
-Keep every verified finding across all adversaries. Do not run a cross-vendor judge or pick one adversary's list, because different adversaries catch different failures.
+Keep every verified finding across all adversaries rather than running a judge.
 
-After the adversaries reply, verify every reported finding:
-
-1. Rerun every reported command yourself. When a command uses a file that the adversary created, run the command in that adversary's worktree.
-2. Keep a finding only when the output reproduces a failure in scope and that failure breaks the intent.
-3. Drop every other finding.
-4. Merge verified findings that share one root cause. List every adversary that found the root cause.
+1. Screen every reported command and script for destructive or external side effects first. Once confirmed safe and local, rerun it inside that adversary's isolated worktree (never on the caller's tree).
+2. Keep a finding only when output reproduces an in-scope failure that breaks intent. Classify whether the diff introduced, copied, or newly reached the failure versus a pre-existing base bug for [verify](../verify/SKILL.md) Step 6.
+3. Drop unverified findings and merge verified findings sharing one root cause, listing all adversaries that caught it.
 
 ## Report the results
 
-Include these three sections in your final report:
+Include:
 
-- **Intent.** Write the restated intent.
-- **Findings.** List each verified finding with its title, the exact command, and the reproduced output. State how the failure breaks the intent, and list the adversaries that found the failure. When no finding survives verification, write "no verified findings".
-- **Dropped.** For each adversary, report the count of dropped findings and why you dropped each finding.
-
-When an adversary drops out or a vendor family is unavailable, report that gap after these three sections.
+- **Intent.** Restated intent.
+- **Findings.** Each verified finding with title, exact command, reproduced output, base-attribution classification, intent break, and discovering adversaries. When none survive, write `"no verified findings"` plus the audited probe receipts.
+- **Dropped.** Dropped count per adversary and reason for each drop.
+- **Gaps (if any).** Any adversary dropout or unavailable vendor family.

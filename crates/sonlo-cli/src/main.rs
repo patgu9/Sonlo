@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use sonlo_audio::capture::{AecConfig, AecDuckingLevel, AecMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -107,7 +108,7 @@ enum Commands {
         #[arg(long)]
         mock_local: bool,
     },
-    /// Inspect local input devices & verify device-manifest.json anti-loopback rules.
+    /// Inspect local inputs, anti-loopback rules, and the default output route.
     Devices,
     /// Inspect provider-scoped API key configuration status (Gemini, Microsoft, `OpenAI`, Custom) without printing secrets.
     Providers {
@@ -135,6 +136,18 @@ enum Commands {
         /// Optional physical microphone name substring to capture instead of system default (e.g., "`MacBook` Pro").
         #[arg(long)]
         input_device: Option<String>,
+        /// Acoustic echo cancellation mode (honors `SONLO_AEC_MODE`, defaults to auto).
+        #[arg(long, value_name = "auto|on|off")]
+        aec: Option<String>,
+        /// `VoiceProcessingIO` ducking level (honors `SONLO_AEC_DUCKING`, defaults to default).
+        #[arg(long, value_name = "default|min|mid|max")]
+        aec_ducking: Option<String>,
+        /// Disable `VoiceProcessingIO` automatic gain control.
+        #[arg(long)]
+        no_aec_agc: bool,
+        /// Use standard `VoiceProcessingIO` ducking.
+        #[arg(long)]
+        no_advanced_ducking: bool,
         /// Optional directory to save per-turn 16 kHz input & 24 kHz output WAV recordings for diagnostics.
         #[arg(long)]
         dump_audio_dir: Option<PathBuf>,
@@ -267,6 +280,10 @@ async fn main() -> Result<()> {
             target_lang,
             source_lang,
             input_device,
+            aec,
+            aec_ducking,
+            no_aec_agc,
+            no_advanced_ducking,
             dump_audio_dir,
             api_key_file,
             env_file,
@@ -284,6 +301,22 @@ async fn main() -> Result<()> {
             let provider_kind = resolve_cli_provider(provider, env_file.as_ref())?;
             let resolved_source_lang = source_lang
                 .or_else(|| sonlo_ai::resolve_setting("SONLO_AI_SOURCE_LANG", env_file.as_deref()));
+            let aec_config = AecConfig {
+                mode: aec
+                    .or_else(|| sonlo_ai::resolve_setting("SONLO_AEC_MODE", env_file.as_deref()))
+                    .as_deref()
+                    .map(AecMode::parse)
+                    .transpose()?
+                    .unwrap_or_default(),
+                ducking_level: aec_ducking
+                    .or_else(|| sonlo_ai::resolve_setting("SONLO_AEC_DUCKING", env_file.as_deref()))
+                    .as_deref()
+                    .map(AecDuckingLevel::parse)
+                    .transpose()?
+                    .unwrap_or_default(),
+                agc_enabled: !no_aec_agc,
+                advanced_ducking: !no_advanced_ducking,
+            };
             ptt::run_ptt_simulation(ptt::PttCliOptions {
                 provider: provider_kind,
                 model,
@@ -291,6 +324,7 @@ async fn main() -> Result<()> {
                 target_lang,
                 source_lang: resolved_source_lang,
                 input_device,
+                aec_config,
                 dump_audio_dir,
                 api_key_file,
                 env_file,

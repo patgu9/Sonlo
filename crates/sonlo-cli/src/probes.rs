@@ -2,11 +2,10 @@
 
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ringbuf::traits::Consumer;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -16,8 +15,12 @@ use sonlo_ai::credentials::{
     default_dotenv_path, inspect_all_providers, resolve_provider_api_key, resolve_setting,
     ResolvedApiKey,
 };
+use sonlo_audio::capture::{
+    resolve_capture_plan, AecConfig, AecMode, CaptureBackendKind, PhysicalMicCapture,
+};
 use sonlo_audio::devices::{
-    enumerate_cpal_input_devices, extract_channel_zero, qualify_input_devices,
+    enumerate_cpal_input_devices, inspect_default_output_device, qualify_input_devices,
+    OutputRouteKind,
 };
 use sonlo_audio::manifest::load_device_manifest;
 use sonlo_audio::passthrough::{ClockDriftController, PassthroughBuffer};
@@ -884,35 +887,42 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
 
     let mut mic_capture_report = Value::Null;
     if let Some(secs) = capture_mic_secs {
-        let host = cpal::default_host();
-        let dev = host
-            .default_input_device()
-            .context("no default physical microphone available for capture")?;
-        let name = dev.name().unwrap_or_else(|_| "unknown".into());
-        let cfg = dev.default_input_config()?;
-        let channels = cfg.channels() as usize;
-        let sample_rate = cfg.sample_rate().0;
-        let captured = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let cap_clone = Arc::clone(&captured);
-
-        let stream = dev.build_input_stream(
-            &cfg.into(),
-            move |data: &[f32], _| {
-                let mono = extract_channel_zero(data, channels);
-                if let Ok(mut buf) = cap_clone.lock() {
-                    buf.extend_from_slice(&mono);
-                }
-            },
-            |err| tracing::warn!(error = %err, "cpal capture error"),
+        let manifest = load_device_manifest()?;
+        let (capture, mut consumer) = PhysicalMicCapture::start(
             None,
+            &manifest,
+            AecConfig {
+                mode: AecMode::Off,
+                ..AecConfig::default()
+            },
         )?;
-        stream.play()?;
-        std::thread::sleep(Duration::from_secs(secs));
-        drop(stream);
+        let mut samples = Vec::new();
+        let mut buffer = [0.0; 4096];
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(secs))
+            .context("microphone capture duration is too large")?;
+        capture.set_capture_active(true);
+        while Instant::now() < deadline {
+            let count = consumer.pop_slice(&mut buffer);
+            samples.extend_from_slice(&buffer[..count]);
+            std::thread::sleep(
+                Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        capture.set_capture_active(false);
+        loop {
+            let count = consumer.pop_slice(&mut buffer);
+            if count == 0 {
+                break;
+            }
+            samples.extend_from_slice(&buffer[..count]);
+        }
+        let telemetry = capture.telemetry().clone();
+        tracing::debug!(stats = ?capture.stats(), "P0-5 physical mic capture complete");
+        drop(capture);
 
-        let samples = captured.lock().map(|g| g.clone()).unwrap_or_default();
         let mut engine = RollingPreRollEngine::new(PreRollConfig {
-            sample_rate,
+            sample_rate: telemetry.sample_rate,
             ..PreRollConfig::default_16k()
         });
         engine.begin_press(99);
@@ -922,9 +932,10 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
         }
         let res = engine.finish_press(engine.current_cap_seq());
         mic_capture_report = json!({
-            "device_name": name,
-            "sample_rate": sample_rate,
-            "channels": channels,
+            "device_name": telemetry.device_name,
+            "sample_rate": telemetry.sample_rate,
+            "channels": 1,
+            "backend": telemetry.active_backend.as_str(),
             "captured_mono_samples": samples.len(),
             "decision": format!("{:?}", res.decision),
             "chunks_emitted": chunks_emitted + res.trailing_chunks.len(),
@@ -1034,16 +1045,29 @@ pub async fn run_p0_6(mock_local: bool) -> Result<Value> {
     }))
 }
 
-/// Inspects local `cpal` input devices and validates them against `device-manifest.json`.
+/// Qualifies input devices against the manifest and inspects the default output route.
 pub fn run_devices() -> Result<Value> {
     let manifest = load_device_manifest()?;
     let raw = enumerate_cpal_input_devices();
     let qualified = qualify_input_devices(&raw, &manifest);
+    let default_output = inspect_default_output_device();
+    let output_route = default_output
+        .as_ref()
+        .map_or(OutputRouteKind::Unknown, |d| d.route_kind);
+    let vpio_aec_recommended = resolve_capture_plan(
+        &AecConfig::default(),
+        output_route,
+        cfg!(target_os = "macos"),
+    )
+    .is_ok_and(|plan| plan.backend == CaptureBackendKind::VoiceProcessingIo);
 
     Ok(json!({
         "manifest": manifest,
         "raw_input_devices": raw,
         "qualified_physical_mics": qualified.physical_mics,
         "default_input_error": qualified.default_input_error,
+        "default_output_device": default_output,
+        "speaker_output_detected": output_route.is_speaker_output(),
+        "vpio_aec_recommended": vpio_aec_recommended,
     }))
 }

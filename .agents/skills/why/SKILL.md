@@ -1,6 +1,6 @@
 ---
 name: why
-description: "Answer design rationale, tradeoffs, regressions, postmortems, and data-backed thresholds from the written record. Return cited decisions from commits, PRs, issues, and other records. Do not guess intent from current code. Use this skill for /why or on demand from dev_mode. For runtime behavior, use the how skill."
+description: "Answer design rationale, tradeoffs, regressions, postmortems, and data-backed thresholds from the written record. Return cited decisions from commits, PRs, issues, and other records. Do not guess intent from current code. Use this skill for /why or on demand from pangu. For runtime behavior, use the how skill."
 disable-model-invocation: true
 ---
 

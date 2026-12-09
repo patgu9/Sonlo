@@ -2,7 +2,7 @@
 //!
 //! Exercises the complete real-time Sonlo pipeline end-to-end (Solution A: non-interrupting
 //! pipelined dual-connection turns + ordered FIFO playback):
-//! - Physical mic capture (`cpal` lock-free SPSC ring buffer) or `--input-wav`
+//! - `PhysicalMicCapture` (`VoiceProcessingIO` or `cpal`) or `--input-wav`
 //!   -> stateful anti-aliased `StreamingMonoResampler` (`rubato::SincFixedIn` -> 16 kHz)
 //!   -> `RollingPreRollEngine` (300 ms pre-roll + onset gate)
 //! - `CoreStateMachine` (7 canonical states, non-interrupting `DetachTailForDrain`) + `SafetyGate`
@@ -21,18 +21,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use ringbuf::traits::{Consumer, Producer, Split};
-use ringbuf::HeapRb;
+use ringbuf::traits::Consumer;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use sonlo_ai::client::{AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode};
 use sonlo_ai::protocol::DEFAULT_LIVE_TRANSLATE_MODEL;
+use sonlo_audio::capture::{AecConfig, CaptureTelemetry, PhysicalMicCapture};
 use sonlo_audio::cutoff::OrderedTurnAudioQueue;
-use sonlo_audio::devices::enumerate_cpal_input_devices;
-use sonlo_audio::devices::qualify_input_devices;
+use sonlo_audio::devices::{
+    enumerate_cpal_input_devices, inspect_default_output_device, qualify_input_devices,
+    OutputRouteKind,
+};
 use sonlo_audio::manifest::load_device_manifest;
 use sonlo_audio::preroll::{PreRollConfig, RollingPreRollEngine, SpeechDecision};
 use sonlo_audio::resampler::StreamingMonoResampler;
@@ -94,6 +95,7 @@ pub struct PttCliOptions {
     pub target_lang: String,
     pub source_lang: Option<String>,
     pub input_device: Option<String>,
+    pub aec_config: AecConfig,
     pub dump_audio_dir: Option<PathBuf>,
     pub api_key_file: Option<PathBuf>,
     pub env_file: Option<PathBuf>,
@@ -352,6 +354,99 @@ fn hud_log(msg: &str) {
     let _ = err.flush();
 }
 
+fn format_aec_status_line(
+    aec_config: AecConfig,
+    telemetry: Option<&CaptureTelemetry>,
+    mock_local: bool,
+    has_input_wav: bool,
+) -> String {
+    let Some(telemetry) = telemetry else {
+        let source = if has_input_wav {
+            "（WAV）"
+        } else if mock_local {
+            "（mock）"
+        } else {
+            ""
+        };
+        return format!(
+            "mode={}, ducking={}，未打开物理麦克风{source}",
+            aec_config.mode.as_str(),
+            aec_config.ducking_level.as_str(),
+        );
+    };
+
+    if telemetry.aec_enabled {
+        let agc = if telemetry.agc_enabled { "on" } else { "off" };
+        let ducking = if telemetry.ducking_configured {
+            let style = if telemetry.advanced_ducking {
+                "advanced"
+            } else {
+                "standard"
+            };
+            format!("Ducking {} ({style})", telemetry.ducking_level.as_str())
+        } else {
+            "Ducking unavailable".into()
+        };
+        format!("Apple VoiceProcessingIO 硬件 AEC 已开启，AGC {agc}，{ducking}，支持外放免耳机")
+    } else if let Some(reason) = &telemetry.fallback_reason {
+        format!("VoiceProcessingIO 已回退到 cpal：{reason}")
+    } else {
+        format!("cpal（{}）", telemetry.plan_reason)
+    }
+}
+
+fn speaker_echo_advisory(
+    telemetry: Option<&CaptureTelemetry>,
+    monitor_speakers: bool,
+    mock_local: bool,
+) -> Option<String> {
+    if mock_local || telemetry.is_some_and(|t| t.aec_enabled) {
+        return None;
+    }
+    (monitor_speakers || telemetry.is_some_and(|t| t.output_route.is_speaker_output())).then(|| {
+        "⚠️ 扬声器输出时 VoiceProcessingIO AEC 未启用。建议使用 --aec auto 或 --aec on，或佩戴耳机。".into()
+    })
+}
+
+fn capture_aec_report(capture: Option<&PhysicalMicCapture>, config: AecConfig) -> Value {
+    if let Some(capture) = capture {
+        let telemetry = capture.telemetry();
+        return json!({
+            "requested_mode": telemetry.requested_mode,
+            "active_backend": telemetry.active_backend,
+            "aec_enabled": telemetry.aec_enabled,
+            "agc_enabled": telemetry.agc_enabled,
+            "ducking_configured": telemetry.ducking_configured,
+            "advanced_ducking": telemetry.advanced_ducking,
+            "ducking_level": telemetry.ducking_level,
+            "output_device_name": telemetry.output_device_name,
+            "output_route": telemetry.output_route,
+            "plan_reason": telemetry.plan_reason,
+            "fallback_reason": telemetry.fallback_reason,
+            "runtime_stats": capture.stats(),
+        });
+    }
+
+    let output = inspect_default_output_device();
+    let output_route = output
+        .as_ref()
+        .map_or(OutputRouteKind::Unknown, |device| device.route_kind);
+    json!({
+        "requested_mode": config.mode,
+        "active_backend": "none",
+        "aec_enabled": false,
+        "agc_enabled": config.agc_enabled,
+        "ducking_configured": false,
+        "advanced_ducking": config.advanced_ducking,
+        "ducking_level": config.ducking_level,
+        "output_device_name": output.map(|device| device.name),
+        "output_route": output_route,
+        "plan_reason": "no physical mic opened (mock/WAV input)",
+        "fallback_reason": null,
+        "runtime_stats": null,
+    })
+}
+
 struct BannerInfo<'a> {
     pid: u32,
     provider: AiProviderKind,
@@ -363,9 +458,10 @@ struct BannerInfo<'a> {
     mode: PttInputMode,
     route: &'a str,
     input_source: &'a str,
+    aec_status: &'a str,
+    echo_advisory: Option<&'a str>,
     bluetooth_mic_warning: bool,
     mock_local: bool,
-    monitor_speakers: bool,
 }
 
 fn print_banner(info: &BannerInfo<'_>) {
@@ -391,14 +487,15 @@ fn print_banner(info: &BannerInfo<'_>) {
     hud_log(&format!("  目标语言      : {}", info.target_lang));
     hud_log(&format!("  音频输入源    : {}", info.input_source));
     hud_log(&format!("  音频输出路由  : {}", info.route));
+    hud_log(&format!("  回声消除(AEC) : {}", info.aec_status));
     hud_log(&format!("  交互模式      : {}", info.mode.label()));
     hud_log("  播报策略      : 双连接流水线队列 + 120ms 抗抖动起播缓冲（不打断前段输出）");
     if info.bluetooth_mic_warning && !info.mock_local {
         hud_log("  蓝牙麦提示    : ⚠️ 当前输入为蓝牙 HFP 麦克风（<=24kHz），易导致音质压缩与切 HFP 卡顿；");
         hud_log("                  建议用 --input-device \"MacBook Pro\" 拾音，同时保持耳机 48kHz A2DP 听译音");
     }
-    if info.monitor_speakers && !info.mock_local {
-        hud_log("  回声提示      : ⚠️ 已开启扬声器监听，请佩戴耳机以避免外放译音被麦克风二次拾入");
+    if let Some(advisory) = info.echo_advisory {
+        hud_log(&format!("  回声提示      : {advisory}"));
     }
     hud_log("  快捷键 (TTY)  : [Space] 说话  |  [m] 切换 Hold/Toggle  |  [l] 切换语言  |  [x] 模拟锁屏  |  [q] 退出");
     hud_log(&format!(
@@ -597,92 +694,36 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         scripted_wavs_16k.push(resampled);
     }
 
-    let mic_capture_active = Arc::new(AtomicBool::new(false));
-    let mut mic_cons: Option<ringbuf::HeapCons<f32>> = None;
-    let mut uplink_resampler: Option<StreamingMonoResampler> = None;
-    let mut input_source_label = String::from("synthetic (fallback)");
-    let mut bluetooth_mic_warning = false;
-    let mut mic_stream: Option<cpal::Stream> = None;
-
-    if !opts.input_wav.is_empty() {
-        input_source_label = if opts.input_wav.len() == 1 {
+    let mut mic_capture = None;
+    let mut mic_cons = None;
+    let mut uplink_resampler = None;
+    let input_source_label = if !opts.input_wav.is_empty() {
+        if opts.input_wav.len() == 1 {
             format!("WAV file ({})", opts.input_wav[0].display())
         } else {
             format!("WAV playlist ({} files)", opts.input_wav.len())
-        };
-    } else if !opts.mock_local {
-        let host = cpal::default_host();
-        let chosen_dev = if let Some(ref filter) = opts.input_device {
-            let needle = filter.to_ascii_lowercase();
-            let found = host.input_devices().ok().and_then(|mut it| {
-                it.find(|d| {
-                    d.name().is_ok_and(|n| {
-                        n != manifest.visible_device_name
-                            && n != manifest.hidden_writer_name
-                            && n.to_ascii_lowercase().contains(&needle)
-                    })
-                })
-            });
-            if found.is_none() {
-                let avail: Vec<String> = qualified
-                    .physical_mics
-                    .iter()
-                    .map(|m| m.name.clone())
-                    .collect();
-                anyhow::bail!(
-                    "no physical input device matching --input-device '{filter}'. Available: {avail:?}"
-                );
-            }
-            found
-        } else {
-            host.default_input_device()
-        };
-
-        if let Some(dev) = chosen_dev {
-            let dev_name = dev.name().unwrap_or_else(|_| "unknown".into());
-            let cfg = dev.default_input_config()?;
-            let channels = cfg.channels() as usize;
-            let sr = cfg.sample_rate().0;
-            let rb = HeapRb::<f32>::new((sr as usize) * 4);
-            let (mut prod, cons) = rb.split();
-            let active_flag = Arc::clone(&mic_capture_active);
-            // Real-time CoreAudio callback: lock-free, allocation-free channel-0 push!
-            let stream = dev.build_input_stream(
-                &cfg.into(),
-                move |data: &[f32], _| {
-                    if !active_flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if channels <= 1 {
-                        let _ = prod.push_slice(data);
-                    } else {
-                        for frame in data.chunks_exact(channels) {
-                            let _ = prod.try_push(frame[0]);
-                        }
-                    }
-                },
-                |err| tracing::warn!(error = %err, "physical mic capture error"),
-                None,
-            )?;
-            stream.play()?;
-            let lower_name = dev_name.to_ascii_lowercase();
-            if sr <= 24_000
-                || lower_name.contains("airpods")
-                || lower_name.contains("bluetooth")
-                || lower_name.contains("hands-free")
-            {
-                bluetooth_mic_warning = true;
-                // Allow macOS Bluetooth HFP profile negotiation to settle before opening speaker monitor.
-                tokio::time::sleep(Duration::from_millis(180)).await;
-            }
-            input_source_label = format!("{dev_name} ({sr} Hz -> 16 kHz rubato SincFixedIn)");
-            mic_cons = Some(cons);
-            uplink_resampler = Some(StreamingMonoResampler::new(sr, 16_000));
-            mic_stream = Some(stream);
         }
+    } else if !opts.mock_local {
+        let (cap, cons) =
+            PhysicalMicCapture::start(opts.input_device.as_deref(), &manifest, opts.aec_config)?;
+        let telemetry = cap.telemetry();
+        if telemetry.bluetooth_mic_warning {
+            // Let macOS settle the Bluetooth HFP profile before opening the speaker monitor.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+        let sample_rate = telemetry.sample_rate;
+        let label = format!(
+            "{} ({sample_rate} Hz -> 16 kHz rubato SincFixedIn, backend={})",
+            telemetry.device_name,
+            telemetry.active_backend.as_str(),
+        );
+        mic_cons = Some(cons);
+        uplink_resampler = Some(StreamingMonoResampler::new(sample_rate, 16_000));
+        mic_capture = Some(cap);
+        label
     } else {
-        input_source_label = "mock synthetic voice (16 kHz)".into();
-    }
+        "mock synthetic voice (16 kHz)".into()
+    };
 
     // Start continuous real-time virtual mic + optional speaker monitor output pipeline AFTER
     // physical mic initialization so output stream sample rates match settled CoreAudio state.
@@ -768,6 +809,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 
     let mut input_mode = opts.mode;
     let pid = std::process::id();
+    let telemetry = mic_capture.as_ref().map(PhysicalMicCapture::telemetry);
     print_banner(&BannerInfo {
         pid,
         provider: opts.provider,
@@ -779,9 +821,16 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         mode: input_mode,
         route: output_pipeline.route(),
         input_source: &input_source_label,
-        bluetooth_mic_warning,
+        aec_status: &format_aec_status_line(
+            opts.aec_config,
+            telemetry,
+            opts.mock_local,
+            !opts.input_wav.is_empty(),
+        ),
+        echo_advisory: speaker_echo_advisory(telemetry, opts.monitor_speakers, opts.mock_local)
+            .as_deref(),
+        bluetooth_mic_warning: telemetry.is_some_and(|t| t.bluetooth_mic_warning),
         mock_local: opts.mock_local,
-        monitor_speakers: opts.monitor_speakers,
     });
     hud_log(&format!(
         "[状态] 🟢 {} — 等待按下空格或发送 SIGUSR1 开始说话",
@@ -976,6 +1025,9 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                     UserControl::SimulateScreenLock => {
                         // TR19 safety override: synchronously close SafetyGate BEFORE async/buffer teardown!
                         let _ = sm.force_release_ptt(ForceReleaseReason::ScreenLock, session_start.elapsed());
+                        if let Some(ref cap) = mic_capture {
+                            cap.set_capture_active(false);
+                        }
                         let was_keyboard_hold = ptt_is_down
                             && input_mode == PttInputMode::Hold
                             && last_space_key_at.is_some();
@@ -990,7 +1042,6 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                             sm.set_physical_hotkey_pressed(false);
                             screen_lock_key_zero_deadline = None;
                         }
-                        mic_capture_active.store(false, Ordering::Release);
                         preroll.reset_idle();
                         if let Some(ref mut rs) = uplink_resampler {
                             rs.reset();
@@ -1667,7 +1718,9 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
                         rs.reset();
                     }
                     preroll.begin_press(press_seq);
-                    mic_capture_active.store(true, Ordering::Release);
+                    if let Some(ref cap) = mic_capture {
+                        cap.set_capture_active(true);
+                    }
 
                     if sm.state() == TransportState::Translating {
                         // Register this turn in strict FIFO playback order behind any draining turn.
@@ -1724,7 +1777,9 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         if trigger_ptt_up {
             trigger_ptt_up = false;
             ptt_is_down = false;
-            mic_capture_active.store(false, Ordering::Release);
+            if let Some(ref cap) = mic_capture {
+                cap.set_capture_active(false);
+            }
 
             // TR19/F4-AC3: PassthroughLive release must stop raw mic audio immediately with zero tail!
             if sm.state() == TransportState::PassthroughLive {
@@ -1859,7 +1914,9 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     }
 
     stop_reader.store(true, Ordering::Release);
-    mic_capture_active.store(false, Ordering::Release);
+    if let Some(ref cap) = mic_capture {
+        cap.set_capture_active(false);
+    }
     output_pipeline.wait_for_drain(Duration::from_secs(2));
     if let Some(t) = active_turn.take() {
         if let Some(c) = t.client {
@@ -1878,7 +1935,8 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         c.close_connection(cg);
     }
     let _ = sm.stop_session(session_start.elapsed());
-    drop(mic_stream);
+    let aec = capture_aec_report(mic_capture.as_ref(), opts.aec_config);
+    drop(mic_capture);
     state_transitions.push(sm.state().canonical_label().to_string());
 
     let pipeline_stats = output_pipeline.stats();
@@ -1905,6 +1963,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         "estimated_audio_cost_usd": total_cost_usd,
         "driver_tr24_isolation_passed": driver_inspection.tr24_isolation_passed,
         "audio_pipeline": pipeline_stats,
+        "aec": aec,
         "passed": turns_completed >= 1 && sm.state() == TransportState::Disconnected
     }))
 }
@@ -1912,6 +1971,127 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonlo_audio::capture::{AecDuckingLevel, AecMode, CaptureBackendKind};
+
+    fn vpio_telemetry(output_route: OutputRouteKind) -> CaptureTelemetry {
+        CaptureTelemetry {
+            requested_mode: AecMode::Auto,
+            active_backend: CaptureBackendKind::VoiceProcessingIo,
+            device_name: "Test mic".into(),
+            device_uid: "test-mic".into(),
+            sample_rate: 48_000,
+            aec_enabled: true,
+            agc_enabled: true,
+            ducking_configured: true,
+            advanced_ducking: true,
+            ducking_level: AecDuckingLevel::Mid,
+            output_device_name: Some("Test output".into()),
+            output_route,
+            plan_reason: "AEC enabled".into(),
+            fallback_reason: None,
+            bluetooth_mic_warning: false,
+        }
+    }
+
+    /// [TC-CLI-L0-002] [Speaker AEC]
+    #[test]
+    fn speaker_echo_advisory_lifts_headphone_warning_when_vpio_aec_is_active() {
+        for route in [
+            OutputRouteKind::BuiltInSpeaker,
+            OutputRouteKind::ExternalSpeaker,
+        ] {
+            let active = vpio_telemetry(route);
+            assert!(speaker_echo_advisory(Some(&active), true, false).is_none());
+            assert!(speaker_echo_advisory(Some(&active), false, false).is_none());
+
+            let fallback = CaptureTelemetry {
+                active_backend: CaptureBackendKind::Cpal,
+                aec_enabled: false,
+                fallback_reason: Some("unit unavailable".into()),
+                ..active
+            };
+            assert!(speaker_echo_advisory(Some(&fallback), true, false).is_some());
+        }
+    }
+
+    /// [TC-CLI-L0-003] [Speaker AEC]
+    #[test]
+    fn speaker_echo_advisory_warns_when_speakers_used_without_aec() {
+        let mut inactive = CaptureTelemetry {
+            active_backend: CaptureBackendKind::Cpal,
+            aec_enabled: false,
+            ..vpio_telemetry(OutputRouteKind::BuiltInSpeaker)
+        };
+        let advisory = speaker_echo_advisory(Some(&inactive), false, false)
+            .expect("built-in speaker without AEC requires an advisory");
+        for term in ["VoiceProcessingIO", "--aec auto", "--aec on", "耳机"] {
+            assert!(advisory.contains(term), "{advisory}");
+        }
+
+        inactive.output_route = OutputRouteKind::Headphones;
+        assert!(speaker_echo_advisory(Some(&inactive), false, false).is_none());
+        assert!(speaker_echo_advisory(Some(&inactive), true, false).is_some());
+        assert!(speaker_echo_advisory(None, true, false).is_some());
+        assert!(speaker_echo_advisory(Some(&inactive), true, true).is_none());
+    }
+
+    /// [TC-CLI-L0-004] [AEC HUD]
+    #[test]
+    fn aec_status_line_formats_vpio_fallback_bypass_and_mock_states() {
+        let config = AecConfig {
+            mode: AecMode::On,
+            ducking_level: AecDuckingLevel::Max,
+            ..AecConfig::default()
+        };
+        let mut telemetry = vpio_telemetry(OutputRouteKind::ExternalSpeaker);
+        let active = format_aec_status_line(config, Some(&telemetry), false, false);
+        for term in [
+            "Apple VoiceProcessingIO",
+            "AEC",
+            "AGC on",
+            "mid",
+            "advanced",
+            "外放免耳机",
+        ] {
+            assert!(active.contains(term), "{active} is missing {term}");
+        }
+        telemetry.agc_enabled = false;
+        telemetry.advanced_ducking = false;
+        let standard = format_aec_status_line(config, Some(&telemetry), false, false);
+        assert!(standard.contains("AGC off"), "{standard}");
+        assert!(
+            standard.contains("mid") && standard.contains("standard"),
+            "{standard}"
+        );
+        telemetry.ducking_configured = false;
+        let unavailable = format_aec_status_line(config, Some(&telemetry), false, false);
+        assert!(unavailable.contains("Ducking unavailable"), "{unavailable}");
+
+        telemetry.active_backend = CaptureBackendKind::Cpal;
+        telemetry.aec_enabled = false;
+        telemetry.fallback_reason = Some("unit unavailable".into());
+        let fallback = format_aec_status_line(config, Some(&telemetry), false, false);
+        assert!(
+            fallback.contains("cpal") && fallback.contains("unit unavailable"),
+            "{fallback}"
+        );
+        assert!(!fallback.contains("外放免耳机"), "{fallback}");
+
+        telemetry.fallback_reason = None;
+        telemetry.plan_reason = "AEC bypassed for headphones output".into();
+        let bypass = format_aec_status_line(config, Some(&telemetry), false, false);
+        assert!(
+            bypass.contains("cpal") && bypass.contains(&telemetry.plan_reason),
+            "{bypass}"
+        );
+
+        for (mock_local, has_input_wav, source) in [(true, false, "mock"), (false, true, "WAV")] {
+            let no_mic = format_aec_status_line(config, None, mock_local, has_input_wav);
+            for term in ["mode=on", "ducking=max", source, "未打开物理麦克风"] {
+                assert!(no_mic.contains(term), "{no_mic} is missing {term}");
+            }
+        }
+    }
 
     /// [TC-CLI-L0-001] [P0-A] [Comfort Noise]
     #[test]

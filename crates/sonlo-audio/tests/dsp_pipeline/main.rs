@@ -5,6 +5,7 @@
 //! raw passthrough anti-reread & PI clock-drift compensation (`TR10`/`P0-6`),
 //! anti-aliased resampling, and device manifest / anti-loopback qualification (`TR11`/`TR24`/`TR27`).
 
+mod capture_aec;
 #[path = "../common/mod.rs"]
 mod common;
 mod cutoff_and_queue;

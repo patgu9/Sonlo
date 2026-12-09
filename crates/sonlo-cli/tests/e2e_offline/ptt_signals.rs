@@ -1,6 +1,140 @@
 #[cfg(unix)]
 use crate::common::{run_ptt_signal_turns, TempDirGuard};
 
+#[cfg(unix)]
+fn read_ptt_report_at_idle(command: &mut std::process::Command) -> (serde_json::Value, String) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sonlo-cli ptt");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let mut log = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let line = line.expect("read PTT HUD");
+            if line.contains("已就绪（静音） — 等待") {
+                let _ = ready_tx.try_send(());
+            }
+            log.push_str(&line);
+            log.push('\n');
+        }
+        log
+    });
+
+    let ready = ready_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    if ready {
+        // SAFETY: send SIGTERM to our own child process to get its shutdown report.
+        let status = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(status, 0);
+    } else {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().expect("wait for sonlo-cli ptt");
+    let hud = reader.join().expect("read PTT HUD");
+    assert!(
+        ready && out.status.success(),
+        "PTT failed to start or exit: {hud}"
+    );
+    let report = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    (report, hud)
+}
+
+/// [TC-CLI-020] [AEC configuration]
+#[cfg(unix)]
+#[test]
+fn cli_ptt_aec_flags_and_env_propagate_and_reject_invalid_values() {
+    use std::process::Command;
+
+    let tmp = TempDirGuard::new("ptt_aec");
+    let dotenv = tmp.join(".env");
+    let command = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
+        child
+            .args(["ptt", "--mock-local", "--provider", "gemini", "--env-file"])
+            .arg(&dotenv)
+            .env_remove("SONLO_AEC_MODE")
+            .env_remove("SONLO_AEC_DUCKING");
+        child
+    };
+
+    std::fs::write(&dotenv, "").expect("write empty .env file");
+    let (defaults, _) = read_ptt_report_at_idle(&mut command());
+    assert_eq!(defaults["aec"]["requested_mode"], "auto");
+    assert_eq!(defaults["aec"]["ducking_level"], "default");
+    assert_eq!(defaults["aec"]["agc_enabled"], true);
+    assert_eq!(defaults["aec"]["advanced_ducking"], true);
+
+    std::fs::write(&dotenv, "SONLO_AEC_MODE=off\nSONLO_AEC_DUCKING=min\n")
+        .expect("write AEC settings to .env file");
+    let (from_dotenv, _) = read_ptt_report_at_idle(&mut command());
+    assert_eq!(from_dotenv["aec"]["requested_mode"], "off");
+    assert_eq!(from_dotenv["aec"]["ducking_level"], "min");
+
+    let (from_env, _) = read_ptt_report_at_idle(
+        command()
+            .env("SONLO_AEC_MODE", "auto")
+            .env("SONLO_AEC_DUCKING", "mid"),
+    );
+    assert_eq!(from_env["aec"]["requested_mode"], "auto");
+    assert_eq!(from_env["aec"]["ducking_level"], "mid");
+
+    let (from_flags, hud) = read_ptt_report_at_idle(command().args([
+        "--aec",
+        "on",
+        "--aec-ducking",
+        "max",
+        "--no-aec-agc",
+        "--no-advanced-ducking",
+    ]));
+    let aec = &from_flags["aec"];
+    assert_eq!(aec["requested_mode"], "on");
+    assert_eq!(aec["ducking_level"], "max");
+    assert_eq!(aec["agc_enabled"], false);
+    assert_eq!(aec["advanced_ducking"], false);
+    assert_eq!(aec["active_backend"], "none");
+    assert_eq!(aec["aec_enabled"], false);
+    assert_eq!(aec["ducking_configured"], false);
+    assert_eq!(aec.get("fallback_reason"), Some(&serde_json::Value::Null));
+    assert_eq!(aec.get("runtime_stats"), Some(&serde_json::Value::Null));
+    assert!(aec.get("output_device_name").is_some());
+    assert!(aec["output_route"].is_string());
+    assert_eq!(
+        aec["plan_reason"],
+        "no physical mic opened (mock/WAV input)"
+    );
+    assert!(
+        hud.contains("回声消除(AEC) :") && hud.contains("mode=on") && hud.contains("ducking=max"),
+        "{hud}"
+    );
+    assert!(!hud.contains("回声提示"), "{hud}");
+
+    for (flag, expected_values) in [
+        ("--aec", "auto, on, or off"),
+        ("--aec-ducking", "default, min, mid, or max"),
+    ] {
+        let rejected = command()
+            .args([flag, "invalid-test-value"])
+            .output()
+            .expect("run sonlo-cli ptt");
+        assert!(
+            !rejected.status.success(),
+            "{flag} accepted an invalid value"
+        );
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            stderr.contains("invalid-test-value") && stderr.contains(expected_values),
+            "{stderr}"
+        );
+    }
+}
+
 /// [TC-CLI-009] [F3-E2] [F4-AC2]
 #[cfg(unix)]
 #[test]

@@ -1,12 +1,12 @@
 ---
 name: reframe
-description: "Teach domain terms for an unclear requirement or bug report, borrow concepts from neighboring fields, and rewrite the description. Use this skill for /reframe or when dev_mode invokes it on demand."
+description: "Teach domain terms for an unclear requirement or bug report, borrow concepts from neighboring fields, and rewrite the description. Use this skill for /reframe or when pangu or product-design invokes it on demand."
 disable-model-invocation: true
 ---
 
 # Reframe
 
-Teach domain terms for any task, such as a product idea, a feature, or an unclear bug report. Use this skill on demand with `/reframe` or from `dev_mode`.
+Teach domain terms for any task, such as a product idea, a feature, or an unclear bug report. Use this skill on demand with `/reframe` or from `pangu`.
 
 ## Scope, sources, and output
 
@@ -47,7 +47,7 @@ Name two or three neighboring fields that solved the same kind of problem under 
 
 ## Name what the user omitted
 
-List what the user did not mention but should care about.
+List what the user did not mention but must account for.
 
 ## Rewrite the description and stop or continue
 
@@ -55,4 +55,4 @@ Rewrite the user's description with the new terms.
 
 When the user runs `/reframe` outside another skill, stop after the rewritten description so the user can confirm or edit it.
 
-If you run this skill as an on-demand pre-step inside `dev_mode`, continue into the active stage or playbook with the rewritten description. Pause only if unresolved user or product forks remain.
+If you run this skill as an on-demand pre-step inside `pangu` or `product-design`, continue into the active stage or playbook with the rewritten description. Pause only if unresolved user or product forks remain.

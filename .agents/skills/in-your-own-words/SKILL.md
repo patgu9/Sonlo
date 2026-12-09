@@ -1,6 +1,6 @@
 ---
 name: in-your-own-words
-description: "Restate the user's goals, problem, and constraints in your own words before you plan or change code. Run this skill with /in-your-own-words or on demand from dev_mode."
+description: "Restate the user's goals, problem, and constraints in your own words before you plan or change code. Run this skill with /in-your-own-words or on demand from pangu, product-design, or interrogate."
 disable-model-invocation: true
 ---
 
@@ -23,4 +23,4 @@ If you find no ambiguity or contradiction, do not invent one. State that you fou
 
 When the user runs `/in-your-own-words` outside another skill, stop so the user can confirm or correct the restatement.
 
-If you run this skill inside another skill, such as `interrogate` or `dev_mode`, do not stop. Continue that skill with the restatement.
+If you run this skill inside another skill, such as `interrogate`, `product-design`, or `pangu`, do not stop. Continue that skill with the restatement.

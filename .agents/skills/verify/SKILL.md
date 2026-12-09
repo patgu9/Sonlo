@@ -1,100 +1,101 @@
 ---
 name: verify
-description: "Run the standalone mandatory post-coding verification gate before you declare work done or enter ship. This gate requires cleanup, TDD audit, real-execution proof, non-author sign-off, and optional adversarial review. Use /verify or follow mandatory routing from dev_mode."
+description: "Run the mandatory post-coding verification gate before declaring work done or entering ship: scope audit, code hygiene, TDD audit, real-execution and formal proof, single or swarm non-author verification, and blast-radius checks. Use /verify or route from pangu."
 disable-model-invocation: true
 ---
 
 # Verify
 
-Use `verify` as the standalone mandatory quality gate after every coding workflow. The required workflows are `feature`, `bug-fix`, `refactoring`, `perf-forensics`, and review fixes.
+Run `verify` after every coding workflow (`feature`, `bug-fix`, `refactoring`, `perf-forensics`, and review fixes), with or without a PR. The implementation author never signs off alone. Compilation, type checks, lint, mocked tests, and green CI never replace real-execution proof.
 
-`verify` has no dependency on [the ship skill](../ship/SKILL.md). Local work with no PR still requires `verify`.
+Follow these six steps in order.
 
-The implementation author never signs off alone. Compilation, type checks, lint, mocked tests, and green CI never replace real-execution proof. Follow the six steps below in order before you report a verdict.
+## Step 1. Audit scope, clean code, and map impact
 
-## Clean code and comments
+1. **Audit scope first.** Check `git status` and `git diff --stat <merge-base>..<head>` against settled `architect` file scope (or agreed task scope and kickoff bounds when `architect` was skipped). Exclude unrelated edits by default. Revert only edits confirmed to belong to the current agent run, preserving unrelated user files, hunks, and staging. Split unapproved cross-module edits into a separate task or PR.
+2. **Doc-only fast path.** When a change edits only unbundled documentation (Markdown not consumed by build or runtime, leaving code, tests, scripts, and lint config untouched), skip to Step 4. Run one read-only non-author review at the exact head.
+3. **Run code hygiene.** Run [the code-hygiene skill](../code-hygiene/SKILL.md) and integrate accepted commits to `HEAD` **before** Step 4 pins `HEAD`. Step 1 owns active cleanup (Pass 1/2 deletions and root-cause fixes for `MUST KILL` suppressions or workarounds)—never skip or fold it into a read-only Step 4 review lane. Skip this only if `verify` was invoked directly from standalone `/code-hygiene` that already returned `CLEAN` at the exact same `HEAD`. Stop immediately on `code-hygiene: FAIL` (route to [tdd](../tdd/SKILL.md)) or `BLOCKED` (report the blocker). Never edit code in the main thread.
+4. **Map cross-module impact.** Whenever the diff crosses module boundaries or touches shared helpers, public types, wire formats, schemas, or configs, run [the blast-radius skill](../blast-radius/SKILL.md) to prove the main safety fact at Level 4 or 5 before Steps 3 and 4—never reduce it to a one-line caller check inside Step 4. Feed every confirmed affected downstream module and `verify-<app>/features/` entry into Steps 3 and 4.
 
-Clean the full diff before you audit tests. Route every code cleanup, workaround root-cause fix, suppression fix, constraint guard, and surprise refactor through an `implementation` worktree worker under [the agent-dispatch skill](../agent-dispatch/SKILL.md) and [the tdd skill](../tdd/SKILL.md). Integrate those reviewed commits to `HEAD` before you run independent verification:
+## Step 2. Audit TDD compliance
 
-- Remove AI slop, unused compatibility paths, speculative defensive branches, dead code, and unrelated edits.
-- Delete narration, banners, commented-out code, and excuse comments.
+Inspect `git log -p` and test output against [the tdd skill](../tdd/SKILL.md):
 
-Run the comment cleanup pass after you commit `HEAD` with a fresh non-author reviewer. Dispatch that reviewer with `delegate_task` through [the agent-dispatch skill](../agent-dispatch/SKILL.md), with `role: "review"` and `isolation: "worktree"`. Let the reviewer delete invalid comments and flag workaround symbols, and forbid edits to application logic. Inspect the reviewer diff in the main thread, integrate accepted comment deletions to `HEAD`, reject out-of-scope edits, and route each flagged workaround to an `implementation` worktree worker to fix at its root cause without symptom guards.
+- Commit ordering and proof match the change-type table in [tdd](../tdd/SKILL.md#proof-by-change-type).
+- Assertions check observable behavior through public interfaces—never asserting private helpers, using brittle mocks, weakening existing checks, or adding lint suppressions on production code to match a Red test signature.
+- Tests cover every applicable `F<n>-AC<m>`, `F<n>-E<m>`, and `Pre-ship` `SC<n>` (including legacy `SC<n>` rows without a `Check window`), or the `architect` Pre-ship outcome checks when `product-design` was skipped. For `Post-launch` `SC<n>` metrics, verify only in-scope telemetry hooks.
+- No check is disabled or soft-failed. Any loosened repo gate (raised budget or allowlist entry) requires verifier proof plus user approval, or pre-authorized run bounds flagged `Assumed default (TBD)` in the report and PR.
 
-Keep only these five comment types in the diff:
+## Step 3. Produce real-execution and formal proof
 
-- Legal or license headers.
-- Public API doc contracts.
-- Verified constraints forced by an external dependency, platform, vendor, or protocol that you cannot change.
-- `prettier-ignore` and lint suppressions for faulty, pedantic, or style-only rules.
-- Issue or RFC links for a constraint that code cannot express.
+Verify actual written state, output, or diffs directly. Treat any inconclusive run, mismatched channel, or missing critical dependency on the primary path as `FAIL` or `BLOCKED`, never `PASS+NOTES`. Initialization or non-zero-output smoke tests never substitute for proving the change's core user-facing goal. Never hand an automatable core-goal check to the human as `PASS+NOTES`; if a check is genuinely physically or subjectively unautomatable (e.g., human room-acoustic perception), prove every automatable proxy and explicitly state the unverified subjective boundary.
 
-Inspect every `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, and similar suppression in the diff. Look up the suppressed rule. When that rule catches bugs or protects correctness or safety, route the change to an `implementation` worktree worker to delete the suppression and fix the root cause under [the tdd skill](../tdd/SKILL.md).
+- **Feature or UI.** Run the real app, CLI, or API end to end and check persisted side effects for every `Pre-ship` `SC<n>` (including legacy unclassified rows), `F<n>-E<m>`, and in-scope `Post-launch` telemetry hook—or the `architect` Pre-ship outcome checks when `product-design` was skipped. E2E driver priority: repo-local `verify-<app>` from [verify-infra](../verify-infra/SKILL.md), then the repo E2E suite, then a repeatable real-channel script. Use T3 `preview_*` tools when the user requests browser work.
+- **Bug fix.** Paste raw fail-then-pass output from the same real channel where the bug occurred.
+- **Refactoring.** Run an old-versus-new output equivalence check and confirm lower reader load.
+- **Performance.** Complete the 7-question audit in [benchmark-checklist](../benchmark-checklist/SKILL.md).
+- **Formal invariants.** For concurrency, retries, state machines, parsers, or unsafe invariants covered by a repo-local `verify-formal-<area>` skill, run it and confirm its sync commit matches current code. Complete any [verify-formal](../verify-formal/SKILL.md) Mode 1 or Mode 2 updates **before** Step 4 pins `HEAD` (either allow formal files in scope, or keep maintenance on a separate branch or PR).
 
-Treat comments with `IMPORTANT`, `do not remove`, `too risky`, or long justifications as suspect claims. Read nearby code, trace the symbol, and run [the why skill](../why/SKILL.md) to check whether the constraint holds today. Handle each claimed constraint or code surprise with these rules:
+## Step 4. Run independent verification
 
-- Keep the comment only when you prove it documents an external behavior that you cannot change.
-- Encode a verified constraint in code you own through an `implementation` worktree worker with the cheapest in-scope type, runtime check, lint rule, or test, and delete the comment once that guard exists. If the guard is out of scope or unapproved, delete the comment and report the constraint open.
-- Refactor code you own through an `implementation` worktree worker when a comment explains a surprise, then delete the comment.
-- Delete any comment that stays doubtful after your check. Never polish a bad comment into a shorter excuse.
+Compute the whitespace-sensitive diff identity with `git diff <merge-base>..<head> | git patch-id --verbatim` and bind receipts to `<head>`, `<merge-base>`, and changed symbols and hunk context.
 
-## Audit TDD compliance
+### Re-verification depth
 
-Inspect `git log -p` and the test output against [the tdd skill](../tdd/SKILL.md). Confirm that the commit history and tests meet these requirements:
+| Change since last verdict | Required verification |
+| --- | --- |
+| New behavior, redesign, or large diff | Full verification at the new head. |
+| Clean rebase with matching `--verbatim` `git patch-id`, unchanged symbol and hunk meaning, and unchanged base callers, schemas, and dependencies | Carry prior verdict forward locally before push. Require fresh green CI on the pushed SHA before merging. |
+| Clean rebase where base callers or hunk mapping are ambiguous | Recheck affected behavior on the rebased head. |
+| Non-clean rebase, conflict resolution, test, script, or lint-config edit, or minor code fix | Single non-author verifier at the new head. |
+| Unbundled doc-only edit (Markdown not consumed by build or runtime) | Single read-only review on the edited lines at the exact head. |
+| Wording-only edit inside a file consumed by build or runtime | Deterministic build-output equality (reporting noise kinds and files) plus one read-only review. Rerun any live lane that lacks deterministic build output. |
 
-- A Red test failed before the Green implementation existed.
-- Test assertions check observable behavior without brittle mocks or weakened checks.
-- Every applicable `SC<n>`, `F<n>-AC<m>`, and `F<n>-E<m>` case has test coverage.
-- The diff never disables or soft-fails a check. Any loosened repo-level gate, such as a raised budget or an allowlist entry, has verifier proof plus explicit user approval, or stays within pre-authorized run bounds and is flagged in the report and PR as `Assumed default (TBD)`.
+### Verifier topology and tasks
 
-## Produce real-execution proof
+Dispatch fresh non-author workers through `delegate_task` under [agent-dispatch](../agent-dispatch/SKILL.md), preferring a vendor family distinct from the implementation author:
 
-Verify the actual written state, output, or diff directly. Reject proxies such as file timestamps, cached output, and self-reports. When a check passes too easily or fails unexpectedly, inspect the check itself before you trust its result. If you can script a repeatable check, prefer that script over a one-time manual look. Treat any inconclusive run or mismatched channel as `FAIL`.
+- **Single verifier.** Localized change in one module and channel (`role: "test"`, `isolation: "worktree"` for live or compiled probe runs, or `role: "review"`, `isolation: "shared"` for strictly read-only reviews on a clean tree).
+- **Parallel verification swarm.** Fan out 2 to 6 async workers when work spans multiple `verify-<app>/features/` entries, crosses module boundaries, touches shared contracts, exercises multiple channels, or needs broad regression or fuzzing coverage. Partition into disjoint lanes with explicit evidence contracts and **deduplicated execution**: assign full offline lint/unit/integration suites to **one** worktree execution lane rather than repeating identical offline runs across the main thread, read-only audit lanes, and live lanes. Keep `isolation: "shared"` review lanes strictly read-only (no repo builds or edits; any lane compiling or executing throwaway probes uses `isolation: "worktree"` or self-cleaned `/tmp` probes leaving the repo untouched).
 
-Produce real-execution proof for each applicable change type:
+Include `<base_sha>..<head_sha>`, `--verbatim` `git patch-id`, assigned slice, required evidence type, and pass predicates in every brief. Instruct workers to report every defect they can prove.
 
-- For a feature or UI change, run the real app, CLI, or API end to end. Check persisted side effects. Verify every applicable `SC<n>` and `F<n>-E<m>` case. When a repo-local `verify-<app>` skill from [the verify-infra skill](../verify-infra/SKILL.md) exists, use that skill. When the user requests browser verification, use T3 `preview_*` tools.
-- For a bug fix, paste raw fail-then-pass output from the same real channel where the bug occurred.
-- For refactoring, run an old-versus-new output equivalence check and confirm lower reader load.
-- For a performance change, complete the 7-question audit in [the benchmark-checklist skill](../benchmark-checklist/SKILL.md).
+Across the verifier or swarm lanes, require:
 
-## Run independent verification
+1. Rerunning all required unit, integration, and E2E suites for affected downstream modules (assigned once to an execution lane in a swarm).
+2. Auditing TDD commit ordering, public-interface test quality, and absence of test-induced lint suppressions.
+3. Running live end-to-end proof on assigned live lanes (and formal checks when covered). Read-only audit and doc-only lanes return review receipts instead of live execution proof.
+4. Independently auditing change scope, Step 1 `code-hygiene` and `blast-radius` outcomes, and structural elegance against settled [architect](../architect/SKILL.md) contracts (this audit verifies Step 1 rather than replacing it).
+5. Returning one worker status (`PASS`, `ISSUES`, or `BLOCKED`) with exact command or review receipts, head SHA, base SHA, and `--verbatim` `git patch-id`.
 
-Run full independent verification once at the code-ready head after cleanup and local checks pass. Compute the diff identity as `git diff <merge-base>..<head> | git patch-id --stable`, and match later re-verification depth to the update:
+Audit every receipt in the main thread. Drop any result missing commit SHAs, `--verbatim` `git patch-id`, or assigned evidence, and respawn once. After a second miss, record the gap and treat that slice as `BLOCKED`.
 
-- Rerun full verification for new behavior, a redesign, or a large diff.
-- Carry the prior verdict forward after a clean rebase whose `git patch-id` matches, and still require fresh green CI on the new head before shipping.
-- Run a single verifier at the new head after a rebase whose `git patch-id` changed, a merge-conflict resolution, or a minor code fix.
-- For a doc-only or wording-only edit that leaves production code unchanged, skip full live re-verification and run a single review check on the edited lines.
+## Step 5. Escalate high-risk and specialist checks
 
-Dispatch a fresh non-author worker with `delegate_task` through [the agent-dispatch skill](../agent-dispatch/SKILL.md). Pass `role: "test"` and `isolation: "worktree"` when the verifier runs live builds, tests, or reproduction scripts, and pass `role: "review"` and `isolation: "shared"` for a read-only diff review. When available, pick a model from a vendor family distinct from the implementation author.
+Run specialist checks before computing the final verdict when triggered:
 
-Require the verifier to complete four tasks:
+- **Contested, high-risk, or cross-layer designs.** Run [the interrogate skill](../interrogate/SKILL.md).
+- **Late-discovered high-stakes invariants.** When Step 4 uncovers uncovered concurrency, retry, state-machine, parser, or unsafe risks, run [the verify-formal skill](../verify-formal/SKILL.md). Keep new formal files on a separate branch or follow-up PR, or re-run affected Step 4 checks and recompute `--verbatim` `git patch-id` if committed onto `HEAD`.
 
-1. Rerun all required checks at the current head.
-2. Audit TDD test quality against the diff and acceptance criteria.
-3. Run live behavior proof against the diff and acceptance criteria.
-4. Return `PASS`, `PASS+NOTES`, or `FAIL` with exact command receipts and the `git diff <merge-base>..<head> | git patch-id --stable` value.
+## Step 6. Record the verdict and hand off
 
-Audit the verifier receipts before you accept `PASS` or `PASS+NOTES`. Never trust a bare summary or self-report. Confirm that the receipts show the head SHA, passing checks, and live behavior proof. A verdict is not clean without live proof and audited receipts.
+Reduce all applicable results once, after Steps 1 through 5 finish. **Enforce gate applicability:** for every conditional gate below (`code-hygiene`, `blast-radius`, `interrogate`, `verify-formal`, `benchmark-checklist`), explicitly record either `RAN (<status & receipt>)` or `EXEMPT (<exact matched exemption>)`. If a gate's trigger condition matched and it was skipped without a valid exemption, treat that gate as `BLOCKED`, never clean.
 
-Block only on a defect that you can prove at this head. Valid blockers are a real user bug, a failed check, missing TDD proof, or a doc line that this change made wrong. A pre-existing bug in the base branch or a lower stacked PR does not block unless this change copies that bug or newly reaches it. Record any non-blocking finding or unrelated base bug in one line as follow-up work.
+Apply one base-attribution rule across every lane and specialist: block only on defects this change introduced, copied, or newly reached. Record pre-existing unreached base bugs in one line as follow-up work.
 
-## Escalate high-risk changes
+| Source | `FAIL` when | `BLOCKED` when | Clean when |
+| --- | --- | --- | --- |
+| Step 4 lane | `ISSUES` | `BLOCKED` or missing receipts | Audited `PASS` with lane evidence |
+| `code-hygiene` (mandatory unless doc-only or standalone `CLEAN` at exact `HEAD`) | `FAIL`, or avoidable lint suppression / hygiene defect introduced by this diff | `BLOCKED`, or triggered and skipped | `CLEAN`, or valid `EXEMPT` |
+| `blast-radius` (mandatory on cross-module / shared-contract diffs) | Downstream breakage proven | Main safety fact `unproven`, or triggered and skipped | Safety fact proven at Level 4/5, or valid `EXEMPT` |
+| `verify-formal` (when covered or triggered) | `property: bug` attributed to this change | `property: blocked`, `sync: blocked`, or triggered and skipped | `sync` is `in sync` or `updated` and `property: pass` (or only pre-existing unreached base `bug`), or valid `EXEMPT` |
+| `interrogate` (when escalated in Step 5) | Verified finding attributed to this change | Zero completing adversaries, zero audited probe receipts, or triggered and skipped | At least one audited probe receipt and zero findings attributed to this change, or valid `EXEMPT` |
+| `benchmark-checklist` (when perf-scoped) | `slower`, missed speedup target, or `no measurable difference` when speedup required | `inconclusive`, or triggered and skipped | Target met (`faster` meeting target, or `no measurable difference` when preserving latency), or valid `EXEMPT` |
 
-When a change has design or integration risk, run extra review before you accept the verdict:
+Precedence: any `FAIL` yields overall `FAIL` (report any `BLOCKED` slices too, and fix proven defects first). Otherwise any `BLOCKED` yields overall `BLOCKED`. Otherwise return `PASS`, or `PASS+NOTES` when non-blocking follow-ups, explicit unautomatable subjective boundaries, or pre-existing unreached base bugs remain. **Never use `PASS+NOTES`** to waive an avoidable lint suppression or `code-hygiene` defect introduced by this diff, or to defer an automatable core-goal check to the human.
 
-- For contested designs, high-risk changes, or cross-layer edits, run [the interrogate skill](../interrogate/SKILL.md).
-- When downstream breakage risk exists, also run [the blast-radius skill](../blast-radius/SKILL.md).
+Handle the final verdict:
 
-## Record the verdict and hand off
-
-Handle the verifier verdict with these rules:
-
-- On `FAIL`, report the exact receipts that failed. Route the work back to implementation through [the tdd skill](../tdd/SKILL.md), and run `verify` again after the fix.
-- On `PASS` or `PASS+NOTES`, record the verified commit SHA, the `git diff <merge-base>..<head> | git patch-id --stable` value, verifier model, and audited proof receipts.
-
-After `PASS` or `PASS+NOTES`, choose the next step:
-
-- When the user requests delivery, hand off to [the ship skill](../ship/SKILL.md).
-- For local work with no PR, finish after you record the receipts.
+- **`FAIL`.** Report failed receipts, route back to implementation via [tdd](../tdd/SKILL.md), and re-run `verify` after the fix.
+- **`BLOCKED`.** Stop without entering `tdd` or `ship`. Report the exact missing dependency, environment failure, skipped mandatory gate, or slice gap.
+- **`PASS` or `PASS+NOTES`.** Record verified commit SHA, base SHA, `--verbatim` `git patch-id`, gate applicability (`RAN` / `EXEMPT`), verifier models, and audited receipts. Prune this task's confirmed `safe` integrated worker worktrees and temporary branches via [worktree-cleanup](../pangu/playbooks/worktree-cleanup.md) before handback. Hand off to [ship](../ship/SKILL.md) when delivery is requested, or finish for local work.

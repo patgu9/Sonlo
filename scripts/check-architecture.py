@@ -14,8 +14,8 @@ Replaces unstructured prose rules with deterministic CI checks:
      - Every test function has a `/// [TC-...]` doc tag and behavioral snake_case name (`>= 2` underscores).
      - No bare `std::env::temp_dir()` + manual `remove_dir_all` cleanup outside a `Drop` impl.
   7. Production lint suppressions are limited to expiring legacy entries.
-  8. Real-time audio callbacks avoid locks, allocations, and logging.
-  9. Screen lock releases PTT and mutes physical capture before teardown.
+  8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
+  9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
  10. AGENTS.md uses the current rule table and references existing repo files.
 """
 
@@ -130,7 +130,7 @@ def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
             end = len(text) if close == -1 else close + len(terminator)
         code.append(text[pos : match.start()])
         token = text[match.start() : end]
-        code.append(token if keep_c_abi and token == '"C"' else mask_source(token))
+        code.append(token if keep_c_abi and token in ('"C"', '"C-unwind"', '"system"') else mask_source(token))
         pos = end
     code.append(text[pos:])
     return "".join(code)
@@ -209,16 +209,47 @@ def closing_delimiter_index(code: str, start: int) -> int | None:
     return None
 
 
+def closing_generic_index(code: str, start: int) -> int | None:
+    generic_token = re.compile(r"->|[<>({\[]")
+    depth = 1
+    pos = start + 1
+    while match := generic_token.search(code, pos):
+        token = match.group()
+        pos = match.end()
+        if token == "<":
+            depth += 1
+        elif token == ">":
+            depth -= 1
+            if depth == 0:
+                return match.start()
+        elif token != "->":
+            group_end = closing_delimiter_index(code, match.start())
+            if group_end is None:
+                return None
+            pos = group_end + 1
+    return None
+
+
 def find_top_level_token(code: str, start: int, end: int, token: str) -> int | None:
-    token_or_group = re.compile(re.escape(token) + r"|[({\[]")
+    token_or_group = re.compile(re.escape(token) + r"|::\s*<|[({\[]")
     while match := token_or_group.search(code, start, end):
         if match.group() == token:
             return match.start()
-        group_end = closing_delimiter_index(code, match.start())
+        if match.group().startswith("::"):
+            group_end = closing_generic_index(code, match.end() - 1)
+        else:
+            group_end = closing_delimiter_index(code, match.start())
         if group_end is None:
             break
         start = group_end + 1
     return None
+
+
+def comma_separated_items(code: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    while (comma := find_top_level_token(code, start, end, ",")) is not None:
+        yield start, comma
+        start = comma + 1
+    yield start, end
 
 
 def split_prod_and_test_code(text: str) -> tuple[str, str]:
@@ -267,18 +298,43 @@ def strip_cfg_test_tail(text: str) -> str:
     return split_prod_and_test_code(text)[0]
 
 
+SUPPRESSION_ATTR = re.compile(r"\s*(allow|expect|cfg_attr)\s*\(")
+LINT_NAME = re.compile(r"\w+(?:\s*::\s*\w+)*")
+
+
+def suppressed_lints(code: str, start: int, end: int) -> Iterator[str]:
+    attr = SUPPRESSION_ATTR.match(code, start, end)
+    if attr is None:
+        return
+    close = closing_delimiter_index(code, attr.end() - 1)
+    if close is None or close >= end:
+        return
+
+    items = comma_separated_items(code, attr.end(), close)
+    if attr.group(1) == "cfg_attr":
+        condition_start, condition_end = next(items)
+        if code[condition_start:condition_end].strip() != "test":
+            for item_start, item_end in items:
+                yield from suppressed_lints(code, item_start, item_end)
+        return
+
+    for item_start, item_end in items:
+        item = code[item_start:item_end].strip()
+        if LINT_NAME.fullmatch(item):
+            yield re.sub(r"\s+", "", item)
+
+
 def check_prod_lint_suppressions(root: Path, errors: list[str]) -> None:
-    attr_re = re.compile(r"#\s*!?\s*\[\s*(?:allow|expect)\s*\(([^()]*)\)\s*\]")
-    lint_re = re.compile(r"\w+(?:\s*::\s*\w+)*")
+    attr_re = re.compile(r"#\s*!?\s*\[")
     observed: Counter[tuple[str, str]] = Counter()
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root).as_posix()
         prod_text = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
         for attr in attr_re.finditer(prod_text):
-            for item in attr.group(1).split(","):
-                if not lint_re.fullmatch(item.strip()):
-                    continue
-                lint = re.sub(r"\s+", "", item)
+            end = closing_delimiter_index(prod_text, attr.end() - 1)
+            if end is None:
+                continue
+            for lint in suppressed_lints(prod_text, attr.end(), end):
                 key = (rel, lint)
                 observed[key] += 1
                 entry = ALLOWED_PROD_SUPPRESSIONS.get(key)
@@ -312,26 +368,55 @@ RT_TOKEN_PATTERNS = {
     ".try_lock(": r"\.\s*try_lock\s*\(",
     "Mutex::": r"\bMutex\s*::",
     "RwLock::": r"\bRwLock\s*::",
+    "Condvar::": r"\bCondvar\s*::",
+    "thread::sleep": r"\bthread\s*::\s*sleep\b",
+    "std::fs": r"\bstd\s*::\s*fs\b",
+    "File::": r"\bFile\s*::",
+    "std::io::": r"\bstd\s*::\s*io\s*::",
+    "TcpStream::": r"\bTcpStream\s*::",
+    "UdpSocket::": r"\bUdpSocket\s*::",
+    "Command::": r"\bCommand\s*::",
+    ".recv(": r"\.\s*recv\s*\(",
+    ".recv_timeout(": r"\.\s*recv_timeout\s*\(",
     "Vec::new": r"\bVec\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
     "Vec::with_capacity": r"\bVec\s*::\s*(?:<[^<>]*>\s*::\s*)?with_capacity\b",
     "vec![": r"\bvec\s*!\s*[\[({]",
     "format!(": r"\bformat\s*!\s*[\[({]",
     ".to_string(": r"\.\s*to_string\s*\(",
     ".to_owned(": r"\.\s*to_owned\s*\(",
+    ".collect(": r"\.\s*collect\s*(?:::\s*<[^(){};]*>\s*)?\(",
+    ".to_vec(": r"\.\s*to_vec\s*\(",
+    "String::from": r"\bString\s*::\s*from\b",
+    "String::new": r"\bString\s*::\s*new\b",
+    "Arc::new": r"\bArc\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
+    ".extend_from_slice(": r"\.\s*extend_from_slice\s*\(",
+    ".push(": r"\.\s*push\s*\(",
     "Box::new": r"\bBox\s*::\s*(?:<[^<>]*>\s*::\s*)?new\b",
     "extract_channel_zero(": r"\bextract_channel_zero\s*\(",
     "tracing::": r"\btracing\s*::",
     "println!(": r"\bprintln\s*!\s*[\[({]",
     "eprintln!(": r"\beprintln\s*!\s*[\[({]",
+    "dbg!(": r"\bdbg\s*!\s*[\[({]",
+    "log::": r"\blog\s*::",
 }
 RT_FORBIDDEN_TOKENS = {token: re.compile(pattern) for token, pattern in RT_TOKEN_PATTERNS.items()}
 
 
 def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
-    c_fn = re.compile(r'\bextern\s+"C"\s+fn\s+(\w+)\s*\(')
+    c_fn = re.compile(r'\bextern\s+"(?:C(?:-unwind)?|system)"\s+fn\s+(\w+)\s*')
+    params_start = re.compile(r"\s*\(")
     body_or_declaration = re.compile(r"[{;]")
     for callback in c_fn.finditer(code):
-        params_end = closing_delimiter_index(code, callback.end() - 1)
+        after_name = callback.end()
+        if code.startswith("<", after_name):
+            generics_end = closing_generic_index(code, after_name)
+            if generics_end is None:
+                continue
+            after_name = generics_end + 1
+        params = params_start.match(code, after_name)
+        if params is None:
+            continue
+        params_end = closing_delimiter_index(code, params.end() - 1)
         if params_end is None:
             continue
         body = body_or_declaration.search(code, params_end + 1)
@@ -340,9 +425,8 @@ def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
             if body_end is not None:
                 yield callback.group(1), body.end(), body_end
 
-    stream = re.compile(r"\.\s*(build_(?:input|output)_stream)\s*\(")
+    stream = re.compile(r"\.\s*(build_(?:input|output)_stream(?:_raw)?)(?:\s*::\s*<[^<>]*>)?\s*\(")
     closure_start = re.compile(r"\s*(?:move\s+)?\|")
-    closure_body = re.compile(r"\s*(?:->\s*\(\s*\)\s*)?\{")
     for call in stream.finditer(code):
         args_end = closing_delimiter_index(code, call.end() - 1)
         if args_end is None:
@@ -350,17 +434,21 @@ def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
         config_end = find_top_level_token(code, call.end(), args_end, ",")
         if config_end is None:
             continue
-        data = closure_start.match(code, config_end + 1, args_end)
+        data_start = config_end + 1
+        if call.group(1).endswith("_raw"):
+            format_end = find_top_level_token(code, data_start, args_end, ",")
+            if format_end is None:
+                continue
+            data_start = format_end + 1
+        data = closure_start.match(code, data_start, args_end)
         if data is None:
             continue
         params_end = find_top_level_token(code, data.end(), args_end, "|")
         if params_end is None:
             continue
-        body = closure_body.match(code, params_end + 1, args_end)
-        if body is not None:
-            body_end = closing_delimiter_index(code, body.end() - 1)
-            if body_end is not None:
-                yield call.group(1), body.end(), body_end
+        body_start = params_end + 1
+        body_end = find_top_level_token(code, body_start, args_end, ",")
+        yield call.group(1), body_start, body_end if body_end is not None else args_end
 
 
 def check_rt_audio_callbacks(root: Path, errors: list[str]) -> None:
@@ -405,8 +493,7 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
                 f"{rel}: pass API keys as `Zeroizing<String>` or `&str`, never owned `api_key: String` (TR26)."
             )
 
-    # Recurring failure mode guards derived from empirical ablation:
-    # 1. CoreStateMachine::transition_to must enforce SafetyGate silence/capture invariant via debug_assert!.
+    # Guard the SafetyGate silence and capture invariant in CoreStateMachine::transition_to.
     sm_path = root / "crates/sonlo-core/src/state_machine.rs"
     sm_text = sm_path.read_text(encoding="utf-8")
     tr_match = re.search(r"fn\s+transition_to\b.*?^    \}", sm_text, re.S | re.M)
@@ -430,7 +517,14 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
         teardown = re.search(
             r"(?:\bpreroll\s*\.\s*reset_idle|\.\s*(?:flush_barge_in|clear_all|close_connection))\s*\(", lock_body
         )
-        if not (force and mute and teardown and force.start() < mute.start() < teardown.start()):
+        deferred = re.compile(r"\b(?:(?:tokio|thread)\s*::\s*spawn|async)\b")
+        if not (
+            force
+            and mute
+            and teardown
+            and force.start() < mute.start() < teardown.start()
+            and not deferred.search(lock_body, 0, mute.end())
+        ):
             errors.append(
                 "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` "
                 "then `PhysicalMicCapture::set_capture_active(false)` synchronously before buffer/connection "
@@ -457,14 +551,14 @@ def check_agents_md(root: Path, errors: list[str]) -> None:
 
     legacy_skill_re = re.compile(
         r"(?<![\w-])(?:architecture-design|feature-tech-design|implement-slice|e2e-suite|"
-        r"change-review|qa-verify|bugfix|compound|technical-writing)(?![\w-])"
+        r"change-review|qa-verify|technical-writing)(?![\w-])|`(?:bugfix|compound)`"
     )
-    stale_skills = sorted(set(legacy_skill_re.findall(text)))
+    stale_skills = sorted({skill.strip("`") for skill in legacy_skill_re.findall(text)})
     if stale_skills:
         skills = ", ".join(f"`{skill}`" for skill in stale_skills)
         errors.append(f"AGENTS.md: replace stale skill references with the active rule table: {skills}.")
 
-    path_re = re.compile(r"`((?:\./)?(?:scripts|doc)/[A-Za-z0-9._/-]+)`")
+    path_re = re.compile(r"`((?:\./)?(?:scripts|doc)/[A-Za-z0-9._/-]+)(?:[ \t]+[^`\n]*)?`")
     for ref in sorted(set(path_re.findall(text))):
         path = (root / ref).resolve()
         if not path.is_relative_to(root) or not path.exists():

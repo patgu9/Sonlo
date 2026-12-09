@@ -65,3 +65,4 @@ Pick **one** playbook for the active task (mutually exclusive; read only that fi
 | [Ship](../ship/SKILL.md) | PR creation, release checks, and bottom-up stack landing after a non-author `PASS` or `PASS+NOTES` verdict. |
 | [Verify infra](../verify-infra/SKILL.md) | Create or maintain a repo-local `verify-<app>` skill and feature map for live checks. |
 | [Verify formal](../verify-formal/SKILL.md) | Create or maintain a repo-local `verify-formal-<area>` skill for high-stakes invariants. |
+| [Setup](../setup/SKILL.md) | Configure per-role provider, model, and reasoning-budget defaults (`~/.agents/pangu-models.md` or `.agents/pangu-models.md`) and optionally bootstrap verification skills. |

@@ -111,7 +111,6 @@ def mask_source(text: str) -> str:
 
 
 def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
-    """Blank Rust comments and literals while preserving offsets and line numbers."""
     code: list[str] = []
     pos = 0
     while match := RUST_NON_CODE.search(text, pos):
@@ -416,7 +415,6 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
             "crates/sonlo-core/src/state_machine.rs: `transition_to` must enforce SafetyGate non-audio silence & capture closure via `debug_assert!`."
         )
 
-    # 2. SimulateScreenLock (SIGHUP) must release PTT and mute capture before teardown.
     ptt_path = root / "crates/sonlo-cli/src/ptt.rs"
     ptt_text = strip_comments_and_strings(ptt_path.read_text(encoding="utf-8"))
     lock_header = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{", ptt_text)

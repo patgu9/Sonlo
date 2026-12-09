@@ -17,6 +17,7 @@ Replaces unstructured prose rules with deterministic CI checks:
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
@@ -58,15 +59,16 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "sonlo-audio",
         "sonlo-cli",
     },
+    "sonlo-cli": {"cpal", "coreaudio-sys", "core-foundation-sys"},
 }
 
 PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
 
 
-def check_cargo_metadata(errors: list[str]) -> None:
+def check_cargo_metadata(root: Path, errors: list[str]) -> None:
     proc = subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
-        cwd=ROOT,
+        cwd=root,
         capture_output=True,
         text=True,
     )
@@ -92,7 +94,7 @@ def check_cargo_metadata(errors: list[str]) -> None:
             continue
 
         manifest_path = Path(pkg["manifest_path"])
-        rel_manifest = manifest_path.relative_to(ROOT)
+        rel_manifest = manifest_path.relative_to(root)
 
         if lic != "Apache-2.0":
             errors.append(f"{rel_manifest}: workspace crate `{name}` must declare Apache-2.0 license.")
@@ -104,11 +106,18 @@ def check_cargo_metadata(errors: list[str]) -> None:
         forbidden = FORBIDDEN_DEPS.get(name, set())
         for dep in pkg.get("dependencies", []):
             dep_name = dep["name"]
-            if dep_name in forbidden:
+            if dep_name not in forbidden:
+                continue
+            if name == "sonlo-cli":
+                errors.append(
+                    f"{rel_manifest}: crate `sonlo-cli` must not depend on `{dep_name}`; route physical mic capture through "
+                    "`sonlo_audio::capture::PhysicalMicCapture` and HAL ops through `sonlo-audio`."
+                )
+            else:
                 errors.append(f"{rel_manifest}: crate `{name}` must not depend on `{dep_name}` (boundary violation).")
 
     for crate in PURE_RUST_NO_UNSAFE_CRATES:
-        lib_rs = ROOT / "crates" / crate / "src" / "lib.rs"
+        lib_rs = root / "crates" / crate / "src" / "lib.rs"
         if not lib_rs.is_file() or "#![forbid(unsafe_code)]" not in lib_rs.read_text(encoding="utf-8"):
             errors.append(
                 f"crates/{crate}/src/lib.rs: pure-Rust crate `{crate}` must declare `#![forbid(unsafe_code)]`."
@@ -220,13 +229,13 @@ def strip_cfg_test_tail(text: str) -> str:
     return split_prod_and_test_code(text)[0]
 
 
-def check_traits_and_nongoals(errors: list[str]) -> None:
-    canonical_traits = ROOT / "crates/sonlo-core/src/traits.rs"
+def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
+    canonical_traits = root / "crates/sonlo-core/src/traits.rs"
     trait_re = re.compile(r"\btrait\s+(AudioBackend|RealtimeTranslator)\b")
     found_traits: set[str] = set()
 
-    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
-        rel = rs_file.relative_to(ROOT)
+    for rs_file in sorted((root / "crates").rglob("*.rs")):
+        rel = rs_file.relative_to(root)
         text = rs_file.read_text(encoding="utf-8")
         prod_text = strip_cfg_test_tail(text)
 
@@ -248,7 +257,7 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
 
     # Recurring failure mode guards derived from empirical ablation:
     # 1. CoreStateMachine::transition_to must enforce SafetyGate silence/capture invariant via debug_assert!.
-    sm_path = ROOT / "crates/sonlo-core/src/state_machine.rs"
+    sm_path = root / "crates/sonlo-core/src/state_machine.rs"
     sm_text = sm_path.read_text(encoding="utf-8")
     tr_match = re.search(r"fn\s+transition_to\b.*?^    \}", sm_text, re.S | re.M)
     if not tr_match or "debug_assert!" not in tr_match.group(0) or "is_capture_open" not in tr_match.group(0):
@@ -257,7 +266,7 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
         )
 
     # 2. SimulateScreenLock (SIGHUP) must invoke force_release_ptt synchronously BEFORE teardown.
-    ptt_path = ROOT / "crates/sonlo-cli/src/ptt.rs"
+    ptt_path = root / "crates/sonlo-cli/src/ptt.rs"
     ptt_text = ptt_path.read_text(encoding="utf-8")
     lock_header = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{", ptt_text)
     lock_body = extract_balanced_braces(ptt_text, lock_header.end() - 1) if lock_header else None
@@ -280,13 +289,13 @@ def check_traits_and_nongoals(errors: list[str]) -> None:
             errors.append(f"crates/sonlo-core/src/traits.rs: missing canonical `trait {expected}` definition.")
 
 
-def check_test_hygiene(errors: list[str]) -> None:
-    for crate_dir in sorted((ROOT / "crates").iterdir()):
+def check_test_hygiene(root: Path, errors: list[str]) -> None:
+    for crate_dir in sorted((root / "crates").iterdir()):
         tests_dir = crate_dir / "tests"
         if not tests_dir.is_dir():
             continue
         for entry in sorted(tests_dir.iterdir()):
-            rel = entry.relative_to(ROOT)
+            rel = entry.relative_to(root)
             if entry.is_file() and entry.suffix == ".rs":
                 if entry.name.endswith(("_tdd.rs", "_functional.rs")):
                     errors.append(f"{rel}: monolithic flat test file forbidden; use `tests/<suite>/main.rs`.")
@@ -296,8 +305,8 @@ def check_test_hygiene(errors: list[str]) -> None:
     test_attr_re = re.compile(r"^\s*#\[(?:tokio::)?test(?:\s*\([^)]*\))?\]")
     fn_re = re.compile(r"\bfn\s+([a-zA-Z0-9_]+)\s*\(")
 
-    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
-        rel = rs_file.relative_to(ROOT)
+    for rs_file in sorted((root / "crates").rglob("*.rs")):
+        rel = rs_file.relative_to(root)
         rel_str = rel.as_posix()
         text = rs_file.read_text(encoding="utf-8")
         lines = text.splitlines()
@@ -346,10 +355,20 @@ def check_test_hygiene(errors: list[str]) -> None:
 
 
 def main() -> int:
+    checks = {
+        "metadata": check_cargo_metadata,
+        "traits": check_traits_and_nongoals,
+        "test_hygiene": check_test_hygiene,
+    }
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=ROOT, help="repository or extracted Git archive to check")
+    parser.add_argument("--check", choices=("all", *checks), default="all")
+    args = parser.parse_args()
+    root = args.root.resolve()
     errors: list[str] = []
-    check_cargo_metadata(errors)
-    check_traits_and_nongoals(errors)
-    check_test_hygiene(errors)
+    for name, check in checks.items():
+        if args.check in ("all", name):
+            check(root, errors)
 
     if errors:
         print("[arch] ERROR: Architectural or test-hygiene check failed:", file=sys.stderr)

@@ -1355,7 +1355,6 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
- "cpal",
  "futures-util",
  "libc",
  "ringbuf",

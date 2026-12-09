@@ -1,41 +1,28 @@
 # Project Agent Guide
 
-## Workflow Conventions
+## Conventions
 
 - `docs_root`: `doc`
 - `product_design_lang`: `zh`
 - `engineering_docs_lang`: `en`
+- The architecture source of truth is `doc/architecture/architecture.md`.
+- Before running the checks, set `export PATH="$HOME/.cargo/bin:$PATH"`.
 
-Track `doc/` in Git. Keep `AGENTS.md` `≤ 50` lines (omit file trees, code mirrors, and release recaps).
+## Rule Table
 
-## Track Routing
-
-- **Track 0 (low-risk fix, copy/config tweak, localized regression):** `bugfix` (escalate on product, architecture, high-blast-radius, or 2-pass failure).
-- **Track 1-Lite (`1–2`h single-module `Low`-risk feature, zero architecture delta):** `product-design` (`IN_REVIEW`) → `feature-tech-design` (combined approval committed on `feat/<slug>`) → `implement-slice` → optional `e2e-suite` → single-pass `change-review` → `qa-verify` (if runtime changed) → merge → `compound`.
-- **Track 2 (`Medium`/`High`-risk, multi-module, or release work):** `product-design` → `architecture-design` (0-to-1 or Architecture Delta) → `feature-tech-design` (on `plan/<slug>`, merge non-squash) → `implement-slice` (`feat/<slug>`) → `e2e-suite` (user-facing change or missing harness) → `change-review` → `qa-verify` → merge → `compound`.
-
-## When to Use Each Skill
-
-| Trigger / Stage | Skill | Primary Output |
-| --- | --- | --- |
-| Frame idea, release delta, phase split, L4 product sync | `product-design` | `doc/active/<slug>/product-design.md` |
-| 0-to-1 architecture, boundaries, `INV-<n>`, `ADR-NNN`, L3 sync | `architecture-design` | `doc/architecture/architecture.md`, `adr/` |
-| Vertical slices `S<k>`, QA harness, `features.json`, L2 sync | `feature-tech-design` | `tech-design.md`, `features.json` |
-| TDD slice build, `CR<n>`/`BUG<n>` code fixes, structural gates | `implement-slice` | Code commits, `progress.md`, `verification.md` |
-| Durable E2E specs, `launch`/`doctor`/`seed`/`cleanup`, feature maps | `e2e-suite` | E2E tests, harness helpers, `features/` |
-| Independent white-box review & `CR<n>` sign-off (fresh session) | `change-review` | `code-review.md`, `features.json` review gate |
-| Independent live black-box QA & `BUG<n>` sign-off (fresh session) | `qa-verify` | `qa-report.md`, `features.json` QA gate |
-| Standalone low-risk fix or `pending-gates.md` regression test | `bugfix` | Fix commit, `doc/fixes/YYYY-MM-DD-*.md` |
-| Post-ship distillation, log pruning, archival, phase promotion | `compound` | Living docs, `pending-gates.md`, `doc/archive/` |
-| Draft or tighten workflow docs or skills | `technical-writing` | Technical Writing + 80% STE-100 prose |
-
-## Core Guardrails
-
-- **Context hygiene:** Read `AGENTS.md`, `doc/architecture/architecture.md`, and `doc/active/` first. Skip `doc/archive/` and `doc/planned/` during routine coding unless tracing a declared `Baseline`.
-- **Edit ownership:** Only `implement-slice` and `bugfix` edit production code. `e2e-suite` edits only E2E, harness, and feature-map assets. `change-review`, `qa-verify`, and `compound` stay read-only on code.
-- **Git & approval gates:** Never edit on protected branches (`main`, `master`, `develop`, `release/*`). Use `plan/<slug>` (Track 2, non-squash merge), `feat/<slug>`, `fix/<slug>`, or `chore/closeout-<slug>`. Require explicit human approval for `APPROVED`, push, merge, and `doc/planned/` → `doc/active/` promotion.
-- **Sync & verification:** Sync `L1`–`L4` doc-code drift before review. Run `change-review` and `qa-verify` in fresh sessions against one clean baseline commit SHA.
-
-## Project Rules
-
-- **Verification gates:** Put `~/.cargo/bin` on `PATH`, then run `./scripts/lint.sh`, `cargo test --workspace`, and `cargo test --workspace --no-default-features`.
+| Rule | Enforced by |
+| --- | --- |
+| Pass formatting, Clippy, rustdoc, script, license, and architecture checks. | `./scripts/lint.sh` |
+| Pass locked workspace tests with default features. | `cargo test --workspace --locked` |
+| Pass locked workspace tests with default features disabled. | `cargo test --workspace --no-default-features --locked` |
+| Keep crate dependencies one-way and define canonical traits in `sonlo-core`. Route CLI mic capture through `PhysicalMicCapture` and CoreAudio HAL operations through `sonlo-audio`. | `scripts/check-architecture.py` |
+| Inherit workspace lints. Forbid unsafe code in pure Rust crates and keep production lint exceptions within the expiring allowlist. | `scripts/check-architecture.py` |
+| Keep Apache-2.0 code isolated from copyleft code. | `./scripts/lint.sh` |
+| Keep locks, allocations, and blocking I/O out of real-time callbacks. On screen lock, release PTT and mute physical capture before teardown. | `scripts/check-architecture.py` |
+| Keep credentials scoped and zeroized, omit voiceprint overrides, and follow test hygiene rules. | `scripts/check-architecture.py`, `cargo test --workspace --locked` |
+| Keep this rule table within 50 lines and refer to existing repo paths. | `scripts/check-architecture.py` |
+| Track docs in Git. Read the architecture and any active design docs first. Consult archived or planned docs when tracing a declared baseline. | judgment call |
+| Use Red-before-Green TDD. For a new architecture gate, prove the failure on a historical bad commit and verify the fixed commit. | judgment call |
+| Use a working branch. Keep `main`, `master`, `develop`, and `release/*` protected. Obtain explicit human approval before marking a design `APPROVED`, pushing, merging, or promoting planned docs to active. | judgment call |
+| Sync docs and code before review. Keep review and QA read-only on product code and use the same clean commit. Use a fresh reviewer from a different model vendor when available. | judgment call |
+| Inspect high-risk changes and audio helpers for indirect violations that the architecture checker cannot detect. | judgment call |

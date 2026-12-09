@@ -16,6 +16,7 @@ Replaces unstructured prose rules with deterministic CI checks:
   7. Production lint suppressions are limited to expiring legacy entries.
   8. Real-time audio callbacks avoid locks, allocations, and logging.
   9. Screen lock releases PTT and mutes physical capture before teardown.
+ 10. AGENTS.md uses the current rule table and references existing repo files.
 """
 
 from __future__ import annotations
@@ -443,6 +444,37 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
             errors.append(f"crates/sonlo-core/src/traits.rs: missing canonical `trait {expected}` definition.")
 
 
+def check_agents_md(root: Path, errors: list[str]) -> None:
+    agents_path = root / "AGENTS.md"
+    if not agents_path.is_file():
+        errors.append("AGENTS.md: add the required project rule table in `AGENTS.md`.")
+        return
+
+    text = agents_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if len(lines) > 50:
+        errors.append(f"AGENTS.md: keep the file at 50 lines or fewer (found {len(lines)}).")
+    if "| Rule | Enforced by |" not in lines:
+        errors.append("AGENTS.md: add the Rule Table with the header `| Rule | Enforced by |`.")
+
+    legacy_skill_re = re.compile(
+        r"(?<![\w-])(?:architecture-design|feature-tech-design|implement-slice|e2e-suite|"
+        r"change-review|qa-verify|bugfix|compound|technical-writing)(?![\w-])"
+    )
+    stale_skills = sorted(set(legacy_skill_re.findall(text)))
+    if stale_skills:
+        skills = ", ".join(f"`{skill}`" for skill in stale_skills)
+        errors.append(f"AGENTS.md: replace stale skill references with the active rule table: {skills}.")
+
+    path_re = re.compile(r"`((?:\./)?(?:scripts|doc)/[A-Za-z0-9._/-]+)`")
+    for ref in sorted(set(path_re.findall(text))):
+        path = (root / ref).resolve()
+        if not path.is_relative_to(root) or not path.exists():
+            errors.append(
+                f"AGENTS.md: `{ref}` does not exist in the repository; update the reference to a current path."
+            )
+
+
 def check_test_hygiene(root: Path, errors: list[str]) -> None:
     for crate_dir in sorted((root / "crates").iterdir()):
         tests_dir = crate_dir / "tests"
@@ -514,6 +546,7 @@ def main() -> int:
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,
         "rt_callbacks": check_rt_audio_callbacks,
+        "agents_md": check_agents_md,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

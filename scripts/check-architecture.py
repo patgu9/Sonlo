@@ -16,6 +16,7 @@ Replaces unstructured prose rules with deterministic CI checks:
   7. Production lint suppressions are limited to expiring legacy entries.
   8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
+  10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
 """
 
 from __future__ import annotations
@@ -474,6 +475,47 @@ def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
         yield call.group(1), body_start, body_end if body_end is not None else args_end
 
 
+def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
+    allowed_rel = "crates/sonlo-audio/src/platform/mod.rs"
+    cpal_default_host_re = re.compile(r"\bcpal\s*::\s*default_host\b")
+    cpal_import_default_host_re = re.compile(r"\buse\s+(?:::\s*)?cpal\s*::[^;]*\bdefault_host\b")
+    bare_default_host_re = re.compile(r"\bdefault_host\s*\(")
+    trailing_path_sep_re = re.compile(r"::\s*$")
+
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        if rel == allowed_rel:
+            continue
+        prod_code = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
+        hits: list[int] = [match.start() for match in cpal_default_host_re.finditer(prod_code)]
+        if cpal_import_default_host_re.search(prod_code):
+            for match in bare_default_host_re.finditer(prod_code):
+                if not trailing_path_sep_re.search(prod_code, 0, match.start()):
+                    hits.append(match.start())
+        for pos in sorted(hits):
+            line = prod_code.count("\n", 0, pos) + 1
+            errors.append(
+                f"{rel}:{line}: direct `cpal::default_host()` call is forbidden outside "
+                "`crates/sonlo-audio/src/platform/mod.rs`; use `crate::platform::with_cpal_host` "
+                "so Windows WASAPI host queries stay pinned to the persistent STA worker."
+            )
+
+    platform_mod = root / allowed_rel
+    platform_code = (
+        strip_comments_and_strings(split_prod_and_test_code(platform_mod.read_text(encoding="utf-8"))[0])
+        if platform_mod.is_file()
+        else ""
+    )
+    if not (
+        re.search(r"\bwindows\s*::\s*run_on_wasapi_sta\b", platform_code)
+        and re.search(r"\bfn\s+with_cpal_host\b", platform_code)
+    ):
+        errors.append(
+            "crates/sonlo-audio/src/platform/mod.rs: platform seam must define `fn with_cpal_host` "
+            "and route Windows host queries through `windows::run_on_wasapi_sta`."
+        )
+
+
 def check_rt_audio_callbacks(root: Path, errors: list[str]) -> None:
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root)
@@ -630,6 +672,7 @@ def main() -> int:
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,
         "rt_callbacks": check_rt_audio_callbacks,
+        "cpal_host": check_cpal_host_isolation,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

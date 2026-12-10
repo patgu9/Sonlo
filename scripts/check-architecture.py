@@ -568,7 +568,6 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
             for node in calls:
                 kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
 
-                # 1. subprocess.{run,Popen,check_output,check_call} in text mode
                 call_name: str | None = None
                 if (
                     isinstance(node.func, ast.Attribute)
@@ -591,7 +590,6 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                         )
                     continue
 
-                # 2. Builtin open(...) in text mode
                 if isinstance(node.func, ast.Name) and node.func.id == "open":
                     mode_expr = kwargs.get("mode")
                     if mode_expr is None and len(node.args) >= 2:
@@ -612,7 +610,6 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                         )
                     continue
 
-                # 3. Path.read_text(...) / Path.write_text(...)
                 if isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "write_text"):
                     attr = node.func.attr
                     encoding_expr = kwargs.get("encoding")

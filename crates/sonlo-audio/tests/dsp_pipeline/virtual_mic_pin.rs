@@ -27,11 +27,9 @@ fn streaming_virtual_mic_sink_only_resamples_pauses_and_flushes_cleanly() {
     assert_eq!(initial.loopback_captured_samples, 0);
     assert_eq!(initial.loopback_peak, 0.0);
 
-    // Empty input is a no-op.
     pipeline.push_pcm24k_mono(&[]);
     assert_eq!(pipeline.stats().pushed_output_samples, 0);
 
-    // Push 200 ms @ 24 kHz (4800 samples) -> upsampled to 48 kHz.
     let pcm_24k: Vec<i16> = (0..4_800)
         .map(|i| (((i % 64) as i16) - 32).saturating_mul(256))
         .collect();
@@ -44,7 +42,6 @@ fn streaming_virtual_mic_sink_only_resamples_pauses_and_flushes_cleanly() {
         pcm_24k.len()
     );
 
-    // 150 ms pause at 48 kHz = 7200 samples, plus any flushed resampler tail.
     let expected_pause_samples = (48_000usize * 150) / 1000;
     pipeline.finish_turn_boundary(150);
     let pushed_after_first_boundary = pipeline.stats().pushed_output_samples;
@@ -54,7 +51,6 @@ fn streaming_virtual_mic_sink_only_resamples_pauses_and_flushes_cleanly() {
         pushed_after_push + expected_pause_samples
     );
 
-    // A second turn boundary with no new audio adds exactly the 150 ms pause samples.
     pipeline.finish_turn_boundary(150);
     assert_eq!(
         pipeline.stats().pushed_output_samples,
@@ -76,7 +72,6 @@ fn jitter_playback_gate_48k_pins_onset_rebuffer_draining_and_reset() {
     let mut gate = JitterPlaybackGate::for_sample_rate(48_000);
     assert!(!gate.is_primed());
 
-    // Onset priming threshold: 120 ms @ 48 kHz = 5760 samples.
     assert_eq!(gate.should_play(0, false), (false, false));
     assert!(!gate.is_primed());
     assert_eq!(gate.should_play(5_759, false), (false, false));
@@ -84,11 +79,9 @@ fn jitter_playback_gate_48k_pins_onset_rebuffer_draining_and_reset() {
     assert_eq!(gate.should_play(5_760, false), (true, false));
     assert!(gate.is_primed());
 
-    // Once primed, any positive sample count continues playing.
     assert_eq!(gate.should_play(1, false), (true, false));
     assert!(gate.is_primed());
 
-    // Mid-stream underrun (0 samples while !draining) reports underrun and arms 80 ms rebuffer (3840).
     assert_eq!(gate.should_play(0, false), (false, true));
     assert!(!gate.is_primed());
     assert_eq!(gate.should_play(3_839, false), (false, false));
@@ -96,17 +89,14 @@ fn jitter_playback_gate_48k_pins_onset_rebuffer_draining_and_reset() {
     assert_eq!(gate.should_play(3_840, false), (true, false));
     assert!(gate.is_primed());
 
-    // Normal drain completion does not count as an underrun and resets has_played_once.
     assert_eq!(gate.should_play(0, true), (false, false));
     assert!(!gate.is_primed());
     assert_eq!(gate.should_play(3_840, false), (false, false));
     assert!(!gate.is_primed());
 
-    // Draining releases short utterances immediately below the onset threshold.
     assert_eq!(gate.should_play(1, true), (true, false));
     assert!(gate.is_primed());
 
-    // After mid-stream underrun, reset() restores full onset threshold (5760) instead of rebuffer (3840).
     assert_eq!(gate.should_play(0, false), (false, true));
     assert!(!gate.is_primed());
     gate.reset();
@@ -154,7 +144,6 @@ fn linear_resampler_and_pcm16_conversion_pin_exact_boundary_outputs() {
 fn classify_output_route_pins_macos_fourcc_and_fallback_name_keywords() {
     use OutputRouteKind::{BuiltInSpeaker, ExternalSpeaker, Headphones, Unknown, Virtual};
 
-    // macOS CoreAudio FourCC codes.
     assert_eq!(
         classify_output_route("MacBook Pro", Some(fourcc(*b"bltn")), None, None),
         BuiltInSpeaker
@@ -189,7 +178,6 @@ fn classify_output_route_pins_macos_fourcc_and_fallback_name_keywords() {
         Headphones
     );
 
-    // Fallback name keywords when no transport FourCC is provided.
     assert_eq!(
         classify_output_route("Headphones", None, None, None),
         Headphones

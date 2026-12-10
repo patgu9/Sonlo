@@ -1,5 +1,3 @@
-//! Thin CLI Push-to-Talk adapter (`sonlo-cli ptt`) delegating session orchestration to `sonlo-runtime`.
-
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

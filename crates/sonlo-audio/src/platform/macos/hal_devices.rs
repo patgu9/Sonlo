@@ -1,5 +1,3 @@
-//! macOS `CoreAudio` HAL device enumeration, aggregate sub-device discovery, and output route probing.
-
 use std::ffi::c_void;
 use std::ptr;
 
@@ -384,7 +382,6 @@ fn get_aggregate_sub_device_uids(device_id: AudioDeviceID) -> Vec<String> {
         return uids;
     }
 
-    // Fallback to active sub-device ID list if full list was unavailable
     let active_addr = AudioObjectPropertyAddress {
         mSelector: kAudioAggregateDevicePropertyActiveSubDeviceList,
         mScope: kAudioObjectPropertyScopeGlobal,

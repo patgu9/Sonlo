@@ -405,7 +405,6 @@ fn endpoint_url_resolution_loads_dotenv_and_respects_precedence() {
     )
     .expect("write dotenv");
 
-    // 1. None explicit endpoint loads SONLO_AI_ENDPOINT_URL from .env
     let from_dotenv = resolve_provider_endpoint_url_with_lookup(
         AiProviderKind::OpenAiRealtime,
         None,
@@ -415,7 +414,6 @@ fn endpoint_url_resolution_loads_dotenv_and_respects_precedence() {
     .expect("load SONLO_AI_ENDPOINT_URL from .env when explicit is None");
     assert_eq!(from_dotenv, "wss://dotenv.example.com/live");
 
-    // 2. Blank explicit endpoint also falls back to .env
     let from_dotenv_blank = resolve_provider_endpoint_url_with_lookup(
         AiProviderKind::MicrosoftSpeech,
         Some("   "),
@@ -425,7 +423,6 @@ fn endpoint_url_resolution_loads_dotenv_and_respects_precedence() {
     .expect("load SONLO_AI_ENDPOINT_URL from .env when explicit is blank");
     assert_eq!(from_dotenv_blank, "wss://dotenv.example.com/live");
 
-    // 3. Process environment overrides .env
     let from_env = resolve_provider_endpoint_url_with_lookup(
         AiProviderKind::OpenAiRealtime,
         None,
@@ -438,7 +435,6 @@ fn endpoint_url_resolution_loads_dotenv_and_respects_precedence() {
     .expect("process env SONLO_AI_ENDPOINT_URL overrides .env");
     assert_eq!(from_env, "wss://env-override.example.com/live");
 
-    // 4. Explicit endpoint overrides both process env and .env
     let from_explicit = resolve_provider_endpoint_url_with_lookup(
         AiProviderKind::OpenAiRealtime,
         Some("  wss://explicit.example.com/live  "),
@@ -451,7 +447,6 @@ fn endpoint_url_resolution_loads_dotenv_and_respects_precedence() {
     .expect("explicit endpoint overrides env and .env");
     assert_eq!(from_explicit, "wss://explicit.example.com/live");
 
-    // 5. Insecure cleartext endpoint loaded from .env is still rejected by URL policy
     let bad_dotenv_path = tmp.0.join("insecure.env");
     std::fs::write(
         &bad_dotenv_path,

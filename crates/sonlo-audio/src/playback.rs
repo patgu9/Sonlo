@@ -24,8 +24,8 @@ pub struct JitterPlaybackGate {
 
 impl JitterPlaybackGate {
     pub fn for_sample_rate(sample_rate: u32) -> Self {
-        let initial_prime_samples = ((sample_rate as usize) * 120) / 1000; // 120 ms onset cushion
-        let rebuffer_samples = ((sample_rate as usize) * 80) / 1000; // 80 ms underrun re-buffer
+        let initial_prime_samples = ((sample_rate as usize) * 120) / 1000;
+        let rebuffer_samples = ((sample_rate as usize) * 80) / 1000;
         Self {
             initial_prime_samples: initial_prime_samples.max(256),
             rebuffer_samples: rebuffer_samples.max(128),
@@ -118,9 +118,6 @@ pub(crate) fn fade_samples_for_rate(sample_rate: u32) -> usize {
     (((u64::from(sample_rate) * 3) / 1000) as usize).clamp(16, 256)
 }
 
-/// Real-time lock-free sample puller for a single output callback invocation.
-/// Detects both callback-boundary and mid-callback underruns, unprimes `JitterPlaybackGate`,
-/// and smoothly fades remaining samples down to `0.0` before silence.
 pub(crate) struct CallbackUnderrunPuller {
     playing: bool,
     draining: bool,
@@ -305,7 +302,6 @@ mod tests {
             "mid-callback underrun must unprime JitterPlaybackGate"
         );
         assert!(out[..100].iter().all(|&v| (v - 1.0).abs() < 1e-6));
-        // Fade region (frames 100..132) decreases monotonically to 0.0
         for w in out[100..132].windows(2) {
             assert!(w[0] > w[1], "fade must decrease monotonically: {w:?}");
         }

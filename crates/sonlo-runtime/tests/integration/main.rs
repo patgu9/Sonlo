@@ -1,5 +1,3 @@
-//! L1 Integration Tests for `sonlo-runtime`.
-
 use std::time::Duration;
 
 use base64::Engine;
@@ -299,7 +297,6 @@ async fn runtime_session_screen_lock_forces_release_and_rearms_cleanly() {
             .expect("timed out waiting for ScreenLockForcedRelease")
             .expect("ScreenLock channel open");
 
-        // Subsequent PTT press/release must complete cleanly after screen lock re-arm.
         tx_driver
             .send(SessionCommand::PttDown)
             .await

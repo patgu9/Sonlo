@@ -1,5 +1,3 @@
-//! Platform-isolated terminal raw-mode guard, signal forwarding, and TTY keyboard reader.
-
 use std::io::{self, IsTerminal, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,7 +7,6 @@ use tokio::sync::mpsc;
 
 use sonlo_runtime::SessionCommand;
 
-/// RAII raw-terminal guard so stdin/stdout terminal flags are always restored on exit.
 #[cfg(unix)]
 pub struct RawTermGuard {
     fd: libc::c_int,
@@ -172,7 +169,6 @@ pub fn spawn_tty_keyboard_reader(tx_cmd: mpsc::Sender<SessionCommand>, stop_flag
     });
 }
 
-/// Formats the platform-appropriate signal controls banner line.
 #[cfg(unix)]
 pub fn signal_controls_hint(pid: u32) -> String {
     format!(
@@ -180,7 +176,6 @@ pub fn signal_controls_hint(pid: u32) -> String {
     )
 }
 
-/// Formats the platform-appropriate signal controls banner line on non-Unix platforms.
 #[cfg(not(unix))]
 pub fn signal_controls_hint(pid: u32) -> String {
     format!("  系统信号      : PID={pid} | Ctrl+C 安全退出会话")

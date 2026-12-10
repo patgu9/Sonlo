@@ -1,12 +1,4 @@
 //! Single-actor real-time push-to-talk translation session orchestrator.
-//!
-//! Executes the complete Solution A non-interrupting pipelined dual-connection turn architecture:
-//! - Physical mic (`PhysicalMicCapture`), WAV playlist, or synthetic mock voice
-//!   -> stateful anti-aliased `StreamingMonoResampler` -> `RollingPreRollEngine`
-//! - `CoreStateMachine` + `SafetyGate`
-//! - Isolated per-turn `AiLiveClient` connections with zero-cost background pre-warm and proactive
-//!   105 s idle refresh
-//! - `OrderedTurnAudioQueue` -> `StreamingVirtualMicPipeline`
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -40,24 +32,12 @@ use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
 use crate::diagnostics::{capture_aec_report, format_aec_status_line, speaker_echo_advisory};
 
-/// Main PTT event-loop driver tick interval (ms), aligned with `StreamingMonoResampler` (20 ms)
-/// and `PreRollConfig::default_16k().chunk_ms` (40 ms) to minimize uplink packing latency.
 const PTT_TICK_MS: u64 = 20;
-/// 16 kHz mono samples per driver tick (20 ms = 320 samples).
 const PTT_TICK_SAMPLES_16K: usize = (16_000 * PTT_TICK_MS as usize) / 1000;
-/// Minimum 20 ms comfort-noise flush chunks appended after PTT Up in live mode (90 * 20 ms = 1.8 s)
-/// so the simultaneous translation model's lookahead window always flushes the final words cleanly.
 const LIVE_TAIL_FLUSH_CHUNKS: u32 = 90;
-/// Upper bound on adaptive comfort-noise flush chunks (350 * 20 ms = 7.0 s) while the model is
-/// still actively speaking (prevents premature `audioStreamEnd` truncation on word-order-inverted
-/// translations like ZH->EN where modifiers move to the end of the English sentence).
 const LIVE_TAIL_MAX_FLUSH_CHUNKS: u32 = 350;
-/// Hold `audioStreamEnd` as long as audible translated speech arrived within this window (ms).
 const LIVE_TAIL_SPEECH_ACTIVE_HOLD_MS: u64 = 1200;
-/// Continuous 24 kHz silence duration required after `audioStreamEnd` before declaring tail converged
-/// (1.5 s = 36,000 samples @ 24 kHz; avoids cutting off mid-sentence translation pauses).
 const LIVE_TAIL_SILENCE_CONVERGE_SAMPLES_24K: usize = 36_000;
-/// Short silence separator (ms) written into the FIFO output ring between consecutive turns.
 const INTER_TURN_PAUSE_MS: u32 = 150;
 
 const MAX_PENDING_UPLINK_CHUNKS: usize = 100;
@@ -475,14 +455,12 @@ impl SessionReport {
     }
 }
 
-/// Multiplexed inbound event tagged with the connection that emitted it.
 #[derive(Debug)]
 struct TaggedServerEvent {
     conn_gen: u64,
     event: TranslatorEvent,
 }
 
-/// Result of a background pre-connect task for the next clean per-turn session.
 struct PreconnectReady {
     conn_gen: u64,
     lang: String,
@@ -491,7 +469,6 @@ struct PreconnectReady {
     connected_at: Instant,
 }
 
-/// Independent per-turn state for both active capture and background draining turns (Solution A).
 struct TurnSession {
     turn_gen: u64,
     conn_gen: Option<u64>,
@@ -593,9 +570,6 @@ impl TurnSession {
         healthy
     }
 
-    /// Sends a PCM16 chunk with a tight bounded timeout so a blackholed outbound queue can never
-    /// freeze the main control loop (`ScreenLock` / `Stop` / PTT release). Returns `false` if the
-    /// client stalled or errored and should be treated as disconnected.
     async fn send_or_buffer_pcm16(&mut self, pcm16: Vec<i16>, record_dump: bool) -> bool {
         if pcm16.is_empty() {
             return true;
@@ -626,16 +600,13 @@ impl TurnSession {
     }
 }
 
-/// Generates a 20 ms (320 samples @ 16 kHz) ultra-quiet deterministic comfort-noise chunk
-/// (~-84 dBFS, peak ±2 LSB) to flush the model's lookahead window without digital-zero step
-/// discontinuities that can trigger trailing ASR hallucinations.
 fn comfort_flush_chunk_20ms(chunk_idx: u32) -> [i16; PTT_TICK_SAMPLES_16K] {
     let mut buf = [0i16; PTT_TICK_SAMPLES_16K];
     let mut state = chunk_idx.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1234;
     for s in &mut buf {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let r = ((state >> 29) & 0b11) as i16; // 0..=3
-        *s = r - 1; // -1..=+2 LSB (~-84 dBFS, inaudible comfort floor)
+        let r = ((state >> 29) & 0b11) as i16;
+        *s = r - 1;
     }
     buf
 }
@@ -658,10 +629,6 @@ fn dump_turn_audio_if_enabled(dir: Option<&Path>, turn: &TurnSession) {
     }
 }
 
-/// Completes `done_tg` in `playback_queue` and flushes turn boundaries on `output_pipeline`
-/// ONLY when `done_tg` (or any newly-unblocked already-completed follower) was the active head
-/// streaming into `output_pipeline`. Prevents an early-completing Turn N+1 from flushing/resetting
-/// Turn N's live resampler mid-sentence.
 fn flush_completed_turn_to_output<F>(
     done_tg: u64,
     has_follower: bool,
@@ -696,8 +663,6 @@ fn flush_completed_turn_to_output<F>(
                 output_pipeline.push_pcm24k_mono(&ch);
             }
         }
-        // If `next_tg` had ALREADY completed while queued (so it was popped and is no longer head),
-        // flush its resampler boundary cleanly before the next turn (or final drain).
         let next_already_completed = current_head != Some(next_tg);
         if next_already_completed {
             let more_follow = idx + 1 < total_unblocked || current_head.is_some() || has_follower;
@@ -812,15 +777,12 @@ where
         SessionInputSource::SyntheticMockVoice => "mock synthetic voice (16 kHz)".into(),
     };
 
-    // Start continuous real-time virtual mic + optional speaker monitor output pipeline AFTER
-    // physical mic initialization so output stream sample rates match settled OS audio state.
     let output_pipeline = StreamingVirtualMicPipeline::start(
         &manifest,
         config.monitor_speakers,
         config.mock_local && !config.monitor_speakers,
     )?;
 
-    // Initialize CoreStateMachine with real preflight state.
     let mut sm = CoreStateMachine::new();
     let pf = PreflightInput {
         mic_permission_granted: true,
@@ -890,7 +852,6 @@ where
     let mut screen_lock_key_zero_deadline: Option<Instant> = None;
     let mut sm_tick_counter: u32 = 0;
 
-    // Unified event channel multiplexing all active + draining turn connections.
     let (tx_srv, mut rx_srv) = mpsc::channel::<TaggedServerEvent>(512);
 
     let mut input_mode = config.mode;
@@ -917,13 +878,10 @@ where
         initial_state: sm.state(),
     }));
 
-    // Core interactive loop state
     let mut preroll = RollingPreRollEngine::new(PreRollConfig::default_16k());
     let mut playback_queue = OrderedTurnAudioQueue::new();
     let mut active_turn: Option<TurnSession> = None;
     let mut draining_turns: VecDeque<TurnSession> = VecDeque::new();
-    // Set when the final turn finished server generation and we are waiting non-blockingly for
-    // output buffers to drain before closing output gate to Silence & returning Ready.
     let mut final_hw_drain: Option<(u64, Instant, Option<Instant>)> = None;
 
     let mut press_seq = 0u64;
@@ -970,8 +928,6 @@ where
             }
         }
 
-        // Ensure a fresh 0-cost standby connection is pre-warming whenever we don't hold a ready one
-        // (with capped exponential backoff on failures to prevent tight retry storms).
         if ready_client.is_none()
             && preconnect_rx.is_none()
             && next_preconnect_at.is_none_or(|t| Instant::now() >= t)
@@ -988,7 +944,6 @@ where
             ));
         }
 
-        // If core degraded to PassthroughIdle while a fresh pre-warmed standby is ready, recover to Ready.
         if sm.state() == TransportState::PassthroughIdle && draining_turns.is_empty() {
             let ready_is_fresh = ready_client
                 .as_ref()
@@ -1056,7 +1011,6 @@ where
                         if ptt_is_down {
                             trigger_ptt_up = true;
                         } else if sm.requires_key_zero_before_rearm() {
-                            // Physical key-up after screen lock re-arms PTT cleanly.
                             sm.set_physical_hotkey_pressed(false);
                             screen_lock_key_zero_deadline = None;
                         }
@@ -1077,7 +1031,6 @@ where
                             screen_lock_key_zero_deadline =
                                 Some(Instant::now() + Duration::from_millis(config.hold_timeout_ms));
                         } else {
-                            // Signal/Toggle/FFI mode or idle lock: re-arm cleanly once key-zero is known.
                             sm.set_physical_hotkey_pressed(false);
                             screen_lock_key_zero_deadline = None;
                         }
@@ -1226,7 +1179,6 @@ where
                 }
             }
 
-            // Receive background pre-connect completion for the next turn or language switch
             pre_res = async {
                 if let Some(ref mut rx) = preconnect_rx {
                     rx.await
@@ -1239,7 +1191,6 @@ where
                     Ok(Ok(ready)) if ready.lang == current_lang && ready.lang_ver == lang_ver => {
                         preconnect_failures = 0;
                         next_preconnect_at = None;
-                        // Notify CoreStateMachine if this preconnect corresponds to its pending standby.
                         if sm.standby_conn_gen() == Some(ready.conn_gen) {
                             let promo_actions = sm.handle_event(
                                 CoreEvent::StandbySetupComplete {
@@ -1256,7 +1207,6 @@ where
                                 });
                             }
                         }
-                        // Attach immediately if an active capture or draining turn is waiting for a connection.
                         if let Some(t) = active_turn.as_mut().filter(|t| t.client.is_none()) {
                             if !t
                                 .attach_client(ready.conn_gen, ready.connected_at, ready.client, &tx_srv)
@@ -1311,14 +1261,12 @@ where
                 }
             }
 
-            // Receive multiplexed events from ALL active + draining turn WebSocket connections.
             maybe_tagged = rx_srv.recv() => {
                 if let Some(TaggedServerEvent { conn_gen, event }) = maybe_tagged {
                     enum TargetTurn {
                         Active,
                         Draining(usize),
                     }
-                    // Evict recycled standby `ready_client` immediately if it disconnected while idle.
                     if ready_client.as_ref().is_some_and(|(rcg, _, _)| *rcg == conn_gen)
                         && matches!(event, TranslatorEvent::Disconnected { .. })
                     {
@@ -1515,8 +1463,6 @@ where
             }
 
             _ = tick.tick() => {
-                // 0. Periodic CoreStateMachine tick (every 100ms) for PendingTurn/TTL/GoAway timers
-                //    and Hold-mode key-zero re-arm after screen lock.
                 sm_tick_counter = sm_tick_counter.wrapping_add(1);
                 if sm_tick_counter % 5 == 0 {
                     let tick_actions = sm.handle_event(CoreEvent::Tick, session_start.elapsed());
@@ -1531,7 +1477,6 @@ where
                     }
                 }
 
-                // 1. In HOLD mode, detect Spacebar release via key-repeat inactivity window.
                 if input_mode == PttInputMode::Hold && ptt_is_down {
                     if let Some(last_sp) = last_space_key_at {
                         if last_sp.elapsed() >= Duration::from_millis(config.hold_timeout_ms) {
@@ -1567,7 +1512,6 @@ where
                     }
                 }
 
-                // 3. Stream active capture chunks while PTT is down (anti-aliased 16 kHz PCM).
                 if ptt_is_down
                     && (sm.state() == TransportState::Translating
                         || sm.state() == TransportState::PassthroughLive)
@@ -1650,7 +1594,6 @@ where
                     }
                 }
 
-                // 4. Advance ALL background draining turns independently (never interrupted by Turn N+1).
                 let mut completed_indices: Vec<usize> = Vec::new();
                 for (idx, turn) in draining_turns.iter_mut().enumerate() {
                     if let Some(ref client) = turn.client {
@@ -1707,7 +1650,6 @@ where
                     }
                 }
 
-                // Finalize completed draining turns from back to front so indices remain valid.
                 for idx in completed_indices.into_iter().rev() {
                     let Some(done_turn) = draining_turns.remove(idx) else {
                         continue;
@@ -1749,14 +1691,12 @@ where
                     }
                 }
 
-                // 5. Non-blocking hardware ring drain check before returning Tail -> Ready (Silence).
                 if let Some((done_tg, started_wait, ref mut drained_at)) = final_hw_drain {
                     let ring_empty = output_pipeline.is_drained();
                     let timed_out = started_wait.elapsed() >= Duration::from_secs(4);
                     if ring_empty && drained_at.is_none() {
                         *drained_at = Some(Instant::now());
                     }
-                    // 350 ms hardware margin covers Bluetooth A2DP/HFP output buffers cleanly.
                     let hw_margin_ok =
                         drained_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
 
@@ -1777,7 +1717,6 @@ where
             }
         }
 
-        // Execute deferred PTT Down transition (Solution A: NEVER interrupts earlier draining turn).
         if start_ptt_down {
             start_ptt_down = false;
 
@@ -1827,7 +1766,6 @@ where
                         active_turn = Some(turn);
                     }
 
-                    // Immediately kick off background pre-warm for the NEXT turn (0 cost while idle).
                     if preconnect_rx.is_none()
                         && next_preconnect_at.is_none_or(|t| Instant::now() >= t)
                     {
@@ -1859,7 +1797,6 @@ where
             }
         }
 
-        // Execute deferred PTT Up transition
         if trigger_ptt_up {
             trigger_ptt_up = false;
             ptt_is_down = false;
@@ -1887,7 +1824,6 @@ where
                 continue;
             }
 
-            // Drain any remaining raw mic samples & flush anti-aliased resampler tail before finish_press.
             let rem_16k: Vec<f32> = if let Some(ref mut cons) = mic_cons {
                 let mut raw = Vec::new();
                 while let Some(s) = cons.try_pop() {
@@ -1928,7 +1864,6 @@ where
                             output_pipeline.push_pcm24k_mono(&ch);
                         }
                     }
-                    // Recycle untouched connection cleanly if no audio was sent (preserving original connected_at TTL).
                     if !discarded.sent_any_audio {
                         if let (Some(cg), Some(client)) = (discarded.conn_gen, discarded.client) {
                             let original_ts = discarded.connected_at.unwrap_or_else(Instant::now);

@@ -1,5 +1,3 @@
-//! L1 Integration Tests for `sonlo-ffi`.
-
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -221,7 +219,6 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         )
         .expect("start_session succeeds");
 
-    // Starting a second session concurrently must be rejected.
     assert_eq!(
         engine.start_session(
             cfg,
@@ -239,7 +236,6 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         "timed out waiting for FfiAppEvent::SessionReady"
     );
 
-    // 1. Trigger PTT Down -> ScreenLock mid-speech -> ScreenLockReleased
     engine.ptt_down().expect("ptt_down before lock");
     tokio::time::sleep(Duration::from_millis(200)).await;
     engine.on_screen_lock().expect("on_screen_lock");
@@ -251,7 +247,6 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         "timed out waiting for ScreenLockReleased"
     );
 
-    // 2. Switch target language to ja
     engine
         .set_target_language("ja")
         .expect("set_target_language");
@@ -270,7 +265,6 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         "timed out waiting for LanguageChanged(ja, ready=true)"
     );
 
-    // 3. Complete a real PTT turn after lock + language switch
     engine.ptt_down().expect("ptt_down after lock");
     tokio::time::sleep(Duration::from_millis(450)).await;
     engine.ptt_up().expect("ptt_up after lock");
@@ -294,7 +288,6 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
     assert_eq!(snap.target_lang, "ja");
     assert_eq!(snap.turns_completed, 1);
 
-    // 4. Stop cleanly and verify SessionStopped
     engine.stop_session().expect("stop_session succeeds");
     assert!(
         sink.wait_for(Duration::from_secs(5), |evs| {

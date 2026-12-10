@@ -1,5 +1,3 @@
-//! macOS `CoreAudio` HAL, `VoiceProcessingIO`, and virtual microphone backend.
-
 pub(crate) mod hal_devices;
 pub(crate) mod virtual_mic_hal;
 pub(crate) mod vpio;

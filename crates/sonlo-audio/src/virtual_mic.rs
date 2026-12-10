@@ -225,9 +225,6 @@ impl StreamingVirtualMicPipeline {
             &turn_draining,
             &output_underruns,
         )? {
-            // Open visible read-only Sonlo Virtual Mic to verify live loopback and
-            // optionally forward captured samples to default speakers in real time
-            // via 100% lock-free SPSC rings + background anti-aliased resampler thread.
             let host = cpal::default_host();
             let mic_dev = host.input_devices().ok().and_then(|mut it| {
                 it.find(|d| d.name().ok().as_deref() == Some(manifest.visible_device_name.as_str()))
@@ -261,10 +258,8 @@ impl StreamingVirtualMicPipeline {
                             "speaker monitor output",
                         )?;
 
-                        // Stage 1 SPSC: virtual mic RT callback -> pump thread
                         let stage1 = HeapRb::<f32>::new((mic_rate as usize) * 8);
                         let (s1_prod, s1_cons) = stage1.split();
-                        // Stage 2 SPSC: pump thread -> speaker RT callback
                         let stage2 = HeapRb::<f32>::new((spk_rate as usize) * 24);
                         let (s2_prod, mut s2_cons) = stage2.split();
 
@@ -302,15 +297,12 @@ impl StreamingVirtualMicPipeline {
                     }
                 }
 
-                // Build and start `mic_stream` BEFORE spawning `monitor_pump_thread` so
-                // any early failure here cannot leak a detached background thread.
                 let cap_count = Arc::clone(&loopback_captured_samples);
                 let peak_bits = Arc::clone(&loopback_peak_bits);
                 let s = mdev
                     .build_input_stream(
                         &mcfg.into(),
                         move |data: &[f32], _| {
-                            // Lock-free, allocation-free RT callback!
                             let mut frames = 0usize;
                             let mut local_peak = 0.0_f32;
                             if mic_channels <= 1 {
@@ -364,9 +356,6 @@ impl StreamingVirtualMicPipeline {
                 if let Some((mic_rate, spk_rate, mut s1_cons, mut s2_prod)) =
                     pending_pump_args.take()
                 {
-                    // Background pump thread handles stateful anti-aliased resampling
-                    // (e.g. Virtual Mic 48 kHz -> AirPods HFP 24 kHz) completely off
-                    // real-time audio threads.
                     let stop_flag = Arc::clone(&monitor_pump_stop);
                     let flush_pump = Arc::clone(&flush_epoch);
                     let pending_counter = Arc::clone(&monitor_pending_samples);
@@ -396,8 +385,6 @@ impl StreamingVirtualMicPipeline {
                                 } else {
                                     let epoch_before = seen_epoch;
                                     let out = rs.push(&scratch);
-                                    // Re-check flush epoch before pushing resampled audio
-                                    // into stage 2 so barge-in flushed samples never leak.
                                     let epoch_after = flush_pump.load(Ordering::Acquire);
                                     if epoch_after != epoch_before {
                                         seen_epoch = epoch_after;

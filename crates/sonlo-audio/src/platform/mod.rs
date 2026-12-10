@@ -41,7 +41,6 @@ pub fn current_aec_capability() -> PlatformAecCapability {
     }
 }
 
-/// Internal seam implemented by each OS backend to optionally start a live virtual-mic writer.
 pub(crate) trait VirtualMicWriterBackend: Sized {
     fn try_start(
         manifest: &DeviceManifest,

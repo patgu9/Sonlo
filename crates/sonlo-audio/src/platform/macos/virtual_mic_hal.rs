@@ -470,7 +470,6 @@ unsafe extern "C" fn hidden_writer_io_proc(
         }
         frames_written = idx - start_idx;
     } else {
-        // Non-interleaved buffers: validate and bound every buffer independently by its own size.
         let mut max_frames = 0usize;
         for b in buffers.iter_mut() {
             let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
@@ -533,7 +532,6 @@ pub(crate) fn run_loopback(
     let write_samples = resample_linear_mono(input_mono, input_sample_rate, driver_rate);
     let written_mono_samples = write_samples.len();
 
-    // Open visible Sonlo Virtual Mic input via cpal to read back what the driver loops through.
     let host = cpal::default_host();
     let mic_dev = host
         .input_devices()
@@ -551,12 +549,9 @@ pub(crate) fn run_loopback(
     let mic_channels = (mic_cfg.channels() as usize).max(1);
     let mic_rate = validate_sample_rate(mic_cfg.sample_rate().0, "virtual mic input")?;
 
-    // Lock-free SPSC ring: RT mic input callback pushes raw mono samples with zero locks/allocs;
-    // non-RT polling thread drains, records `captured`, and resamples to speaker monitor.
     let cap_rb = HeapRb::<f32>::new((mic_rate as usize) * 8);
     let (mut cap_prod, mut cap_cons) = cap_rb.split();
 
-    // Optional real-time test-mode speaker monitor: routes captured virtual mic input to default speakers.
     let (mut monitor_prod, mut monitor_resampler, monitor_stream) = if monitor_speakers {
         let spk = host
             .default_output_device()
@@ -599,7 +594,6 @@ pub(crate) fn run_loopback(
         .build_input_stream(
             &mic_cfg.into(),
             move |data: &[f32], _| {
-                // Lock-free, allocation-free RT input callback
                 if mic_channels <= 1 {
                     for &x in data {
                         let _ = cap_prod.try_push(x);
@@ -710,8 +704,6 @@ pub(crate) fn run_loopback(
         }
     }
 
-    // Drain the test-mode speaker monitor ring buffer completely before closing speakers
-    // so the last syllable is never cut off by early stream teardown.
     if let Some(prod) = &monitor_prod {
         let drain_start = std::time::Instant::now();
         while drain_start.elapsed() < Duration::from_secs(3) {
@@ -836,7 +828,6 @@ unsafe extern "C" fn stream_writer_io_proc(
             }
         }
     } else {
-        // Compute max valid frame count across all non-null, aligned, non-empty buffers.
         let mut max_frames = 0usize;
         for b in buffers.iter() {
             let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();

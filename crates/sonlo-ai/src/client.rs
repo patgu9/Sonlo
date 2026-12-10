@@ -1,6 +1,7 @@
 //! WebSocket client for Sonlo AI live bidirectional speech translation with heartbeat half-open
 //! detection, entry-level stale-turn invalidation (TR20 Step 1), and usage accounting (TR1).
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -309,6 +310,32 @@ enum CtrlMsg {
 
 enum OutboundMsg {
     Text(String),
+}
+
+/// Resolves the WebSocket endpoint URL for `provider` without ever falling back to Google
+/// Gemini's default endpoint for non-Gemini providers, and enforces `wss://` or loopback `ws://`.
+pub fn resolve_provider_endpoint_url(
+    provider: AiProviderKind,
+    explicit_endpoint: Option<&str>,
+    env_file: Option<&Path>,
+) -> Result<String, AiError> {
+    let _ = (provider, explicit_endpoint, env_file);
+    Err(AiError::InvalidEndpoint("stub".into()))
+}
+
+/// Deterministic variant of [`resolve_provider_endpoint_url`] accepting a custom environment
+/// lookup closure so callers and tests need not mutate process-global environment variables.
+pub fn resolve_provider_endpoint_url_with_lookup<F>(
+    provider: AiProviderKind,
+    explicit_endpoint: Option<&str>,
+    env_file: Option<&Path>,
+    env_lookup: F,
+) -> Result<String, AiError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let _ = (provider, explicit_endpoint, env_file, env_lookup);
+    Err(AiError::InvalidEndpoint("stub".into()))
 }
 
 fn validate_endpoint_url(raw: &str) -> Result<Url, AiError> {

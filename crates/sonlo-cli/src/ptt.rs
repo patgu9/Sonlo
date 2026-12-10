@@ -356,3 +356,65 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 
     Ok(report.to_ptt_e2e_json())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [TC-CLI-022] [TR26] `PttCliOptions` `Debug` output must redact `endpoint_url` credentials and query tokens.
+    #[test]
+    fn ptt_cli_options_debug_redacts_endpoint_url() {
+        let opts = PttCliOptions {
+            provider: AiProviderKind::CustomLiveWs,
+            model: Some("live-model".into()),
+            endpoint_url: Some(
+                "wss://user:secret-pass@example.com/ws?key=AIzaSecretToken123".into(),
+            ),
+            target_lang: "en".into(),
+            source_lang: Some("zh-CN".into()),
+            input_device: None,
+            aec_config: AecConfig::default(),
+            dump_audio_dir: None,
+            api_key_file: None,
+            env_file: None,
+            mock_local: false,
+            monitor_speakers: false,
+            mode: PttInputMode::Hold,
+            hold_timeout_ms: 15_000,
+            input_wav: Vec::new(),
+            auto_exit_after_turns: None,
+        };
+
+        let dbg = format!("{opts:?}");
+        assert!(
+            !dbg.contains("secret-pass"),
+            "PttCliOptions Debug leaked endpoint_url password: {dbg}"
+        );
+        assert!(
+            !dbg.contains("AIzaSecretToken123"),
+            "PttCliOptions Debug leaked endpoint_url query token: {dbg}"
+        );
+        assert!(
+            !dbg.contains("example.com"),
+            "PttCliOptions Debug leaked endpoint_url host: {dbg}"
+        );
+        assert!(
+            dbg.contains("<redacted>"),
+            "PttCliOptions Debug must redact endpoint_url as <redacted>: {dbg}"
+        );
+
+        let opts_none = PttCliOptions {
+            endpoint_url: None,
+            ..opts
+        };
+        let dbg_none = format!("{opts_none:?}");
+        assert!(
+            !dbg_none.contains("<redacted>"),
+            "PttCliOptions Debug should not show <redacted> when endpoint_url is None: {dbg_none}"
+        );
+        assert!(
+            dbg_none.contains("endpoint_url: None"),
+            "PttCliOptions Debug should show None when endpoint_url is absent: {dbg_none}"
+        );
+    }
+}

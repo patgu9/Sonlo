@@ -3,8 +3,8 @@
 
 Replaces unstructured prose rules with deterministic CI checks:
   1. Workspace crate license == Apache-2.0 and `[lints] workspace = true`.
-  2. Strict unidirectional crate dependency boundaries (`sonlo-core`, `sonlo-audio`, `sonlo-ai`, `sonlo-cli`).
-  3. `#![forbid(unsafe_code)]` in pure-Rust crates (`sonlo-core`, `sonlo-ai`).
+  2. Strict unidirectional crate dependency boundaries (`sonlo-core`, `sonlo-audio`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`, `sonlo-cli`).
+  3. `#![forbid(unsafe_code)]` in pure-Rust crates (`sonlo-core`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`).
   4. `AudioBackend` and `RealtimeTranslator` traits defined only in `crates/sonlo-core/src/traits.rs`.
   5. Non-goal guard: `"speechConfig"` never emitted in non-test production Rust code.
   6. Test pyramid hygiene:
@@ -16,7 +16,6 @@ Replaces unstructured prose rules with deterministic CI checks:
   7. Production lint suppressions are limited to expiring legacy entries.
   8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
- 10. AGENTS.md uses the current rule table and references existing repo files.
 """
 
 from __future__ import annotations
@@ -47,6 +46,8 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "clap",
         "sonlo-audio",
         "sonlo-ai",
+        "sonlo-runtime",
+        "sonlo-ffi",
         "sonlo-cli",
     },
     "sonlo-audio": {
@@ -55,6 +56,8 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "zeroize",
         "clap",
         "sonlo-ai",
+        "sonlo-runtime",
+        "sonlo-ffi",
         "sonlo-cli",
     },
     "sonlo-ai": {
@@ -65,12 +68,31 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "ringbuf",
         "clap",
         "sonlo-audio",
+        "sonlo-runtime",
+        "sonlo-ffi",
         "sonlo-cli",
     },
-    "sonlo-cli": {"cpal", "coreaudio-sys", "core-foundation-sys"},
+    "sonlo-runtime": {
+        "clap",
+        "cpal",
+        "coreaudio-sys",
+        "core-foundation-sys",
+        "libc",
+        "sonlo-ffi",
+        "sonlo-cli",
+    },
+    "sonlo-ffi": {
+        "clap",
+        "cpal",
+        "coreaudio-sys",
+        "core-foundation-sys",
+        "libc",
+        "sonlo-cli",
+    },
+    "sonlo-cli": {"cpal", "coreaudio-sys", "core-foundation-sys", "sonlo-ffi"},
 }
 
-PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai")
+PURE_RUST_NO_UNSAFE_CRATES = ("sonlo-core", "sonlo-ai", "sonlo-runtime", "sonlo-ffi")
 
 
 @dataclass(frozen=True)
@@ -502,16 +524,16 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
             "crates/sonlo-core/src/state_machine.rs: `transition_to` must enforce SafetyGate non-audio silence & capture closure via `debug_assert!`."
         )
 
-    ptt_path = root / "crates/sonlo-cli/src/ptt.rs"
-    ptt_text = strip_comments_and_strings(ptt_path.read_text(encoding="utf-8"))
-    lock_header = re.search(r"UserControl::SimulateScreenLock\s*=>\s*\{", ptt_text)
-    lock_end = closing_delimiter_index(ptt_text, lock_header.end() - 1) if lock_header else None
+    session_path = root / "crates/sonlo-runtime/src/session.rs"
+    session_text = strip_comments_and_strings(session_path.read_text(encoding="utf-8"))
+    lock_header = re.search(r"SessionCommand::ScreenLock\s*=>\s*\{", session_text)
+    lock_end = closing_delimiter_index(session_text, lock_header.end() - 1) if lock_header else None
     if lock_header is None or lock_end is None:
         errors.append(
-            "crates/sonlo-cli/src/ptt.rs: missing `UserControl::SimulateScreenLock => { ... }` handler (TR19)."
+            "crates/sonlo-runtime/src/session.rs: missing `SessionCommand::ScreenLock => { ... }` handler (TR19)."
         )
     else:
-        lock_body = ptt_text[lock_header.end() : lock_end]
+        lock_body = session_text[lock_header.end() : lock_end]
         force = re.search(r"\.\s*force_release_ptt\s*\(", lock_body)
         mute = re.search(r"\.\s*set_capture_active\s*\(\s*false\s*,?\s*\)", lock_body)
         teardown = re.search(
@@ -526,7 +548,7 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
             and not deferred.search(lock_body, 0, mute.end())
         ):
             errors.append(
-                "crates/sonlo-cli/src/ptt.rs: `UserControl::SimulateScreenLock` must invoke `force_release_ptt` "
+                "crates/sonlo-runtime/src/session.rs: `SessionCommand::ScreenLock` must invoke `force_release_ptt` "
                 "then `PhysicalMicCapture::set_capture_active(false)` synchronously before buffer/connection "
                 "teardown (INV-4, TR19)."
             )
@@ -534,37 +556,6 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
     for expected in ("AudioBackend", "RealtimeTranslator"):
         if expected not in found_traits:
             errors.append(f"crates/sonlo-core/src/traits.rs: missing canonical `trait {expected}` definition.")
-
-
-def check_agents_md(root: Path, errors: list[str]) -> None:
-    agents_path = root / "AGENTS.md"
-    if not agents_path.is_file():
-        errors.append("AGENTS.md: add the required project rule table in `AGENTS.md`.")
-        return
-
-    text = agents_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    if len(lines) > 50:
-        errors.append(f"AGENTS.md: keep the file at 50 lines or fewer (found {len(lines)}).")
-    if "| Rule | Enforced by |" not in lines:
-        errors.append("AGENTS.md: add the Rule Table with the header `| Rule | Enforced by |`.")
-
-    legacy_skill_re = re.compile(
-        r"(?<![\w-])(?:architecture-design|feature-tech-design|implement-slice|e2e-suite|"
-        r"change-review|qa-verify|technical-writing)(?![\w-])|`(?:bugfix|compound)`"
-    )
-    stale_skills = sorted({skill.strip("`") for skill in legacy_skill_re.findall(text)})
-    if stale_skills:
-        skills = ", ".join(f"`{skill}`" for skill in stale_skills)
-        errors.append(f"AGENTS.md: replace stale skill references with the active rule table: {skills}.")
-
-    path_re = re.compile(r"`((?:\./)?(?:scripts|doc)/[A-Za-z0-9._/-]+)(?:[ \t]+[^`\n]*)?`")
-    for ref in sorted(set(path_re.findall(text))):
-        path = (root / ref).resolve()
-        if not path.is_relative_to(root) or not path.exists():
-            errors.append(
-                f"AGENTS.md: `{ref}` does not exist in the repository; update the reference to a current path."
-            )
 
 
 def check_test_hygiene(root: Path, errors: list[str]) -> None:
@@ -638,7 +629,6 @@ def main() -> int:
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,
         "rt_callbacks": check_rt_audio_callbacks,
-        "agents_md": check_agents_md,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

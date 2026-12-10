@@ -9,8 +9,8 @@ pub mod protocol;
 
 pub use candidate::{CandidateAction, CandidateManager};
 pub use client::{
-    AiClientConfig, AiError, AiLiveClient, AiProviderKind, SourceLangDeliveryMode,
-    DEFAULT_LIVE_WS_URL,
+    resolve_provider_endpoint_url, resolve_provider_endpoint_url_with_lookup, AiClientConfig,
+    AiError, AiLiveClient, AiProviderKind, SourceLangDeliveryMode, DEFAULT_LIVE_WS_URL,
 };
 pub use credentials::{
     inspect_all_providers, inspect_all_providers_with_lookup, parse_dotenv_str,

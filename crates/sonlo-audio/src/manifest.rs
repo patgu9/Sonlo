@@ -106,9 +106,8 @@ pub fn load_device_manifest_from_path(
 
 /// Loads the active `DeviceManifest`:
 /// - When `mock-manifest` feature is enabled: returns deterministic test fixture.
-/// - Otherwise: checks `SONLO_DEVICE_MANIFEST_PATH`, then executable-relative
-///   `drivers/macos-blackhole/generated/device-manifest.json`, then the `CARGO_MANIFEST_DIR`
-///   development fallback.
+/// - Otherwise: checks `SONLO_DEVICE_MANIFEST_PATH`, then executable-relative OS manifest paths,
+///   then the `CARGO_MANIFEST_DIR` development fallback.
 pub fn load_device_manifest() -> Result<DeviceManifest, ManifestError> {
     #[cfg(feature = "mock-manifest")]
     {
@@ -123,18 +122,29 @@ pub fn load_device_manifest() -> Result<DeviceManifest, ManifestError> {
                 return load_device_manifest_from_path(env_path);
             }
         }
+        let rel_paths = crate::platform::default_manifest_relative_paths();
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
-                let exe_rel =
-                    exe_dir.join("drivers/macos-blackhole/generated/device-manifest.json");
-                if exe_rel.is_file() {
-                    return load_device_manifest_from_path(exe_rel);
+                for rel in rel_paths {
+                    let exe_rel = exe_dir.join(rel);
+                    if exe_rel.is_file() {
+                        return load_device_manifest_from_path(exe_rel);
+                    }
                 }
             }
         }
-        let default_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../drivers/macos-blackhole/generated/device-manifest.json");
-        load_device_manifest_from_path(default_path)
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in rel_paths {
+            let dev_path = manifest_dir.join("../..").join(rel);
+            if dev_path.is_file() {
+                return load_device_manifest_from_path(dev_path);
+            }
+        }
+        let primary = rel_paths
+            .first()
+            .copied()
+            .unwrap_or("drivers/macos-blackhole/generated/device-manifest.json");
+        load_device_manifest_from_path(manifest_dir.join("../..").join(primary))
     }
 }
 

@@ -1,7 +1,7 @@
 //! Implementations of Phase 0 risk probes (`P0-1`, `P0-2`, `P0-3`, `P0-5`, `P0-6`, `devices`).
 
 use std::f32::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use sonlo_ai::candidate::{CandidateAction, CandidateManager};
-use sonlo_ai::client::{AiClientConfig, AiLiveClient, AiProviderKind, DEFAULT_LIVE_WS_URL};
+use sonlo_ai::client::{
+    resolve_provider_endpoint_url, AiClientConfig, AiLiveClient, AiProviderKind,
+};
 use sonlo_ai::credentials::{
     default_dotenv_path, inspect_all_providers, resolve_provider_api_key, resolve_setting,
     ResolvedApiKey,
@@ -35,43 +37,6 @@ use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
 use crate::mock_server::{spawn_local_mock, MockBehavior};
-
-/// Resolves the WebSocket endpoint URL for `provider` without ever falling back to Google Gemini's
-/// default endpoint for non-Gemini providers (prevents cross-vendor API key exfiltration).
-/// Also refuses non-`wss://` endpoints unless the host is loopback (`127.0.0.1`, `localhost`, `::1`).
-pub fn resolve_provider_endpoint_url(
-    provider: AiProviderKind,
-    cli_endpoint: Option<&str>,
-    env_file: Option<&Path>,
-) -> Result<String> {
-    let explicit = cli_endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| resolve_setting("SONLO_AI_ENDPOINT_URL", env_file));
-
-    let url = match explicit {
-        Some(u) => u,
-        None if provider == AiProviderKind::GeminiLive => DEFAULT_LIVE_WS_URL.to_string(),
-        None => bail!(
-            "refusing to default provider '{}' to Google Gemini endpoint; pass --endpoint-url or set SONLO_AI_ENDPOINT_URL",
-            provider.as_str()
-        ),
-    };
-
-    let lower = url.to_ascii_lowercase();
-    let is_wss = lower.starts_with("wss://");
-    let is_loopback_ws = lower.starts_with("ws://127.0.0.1")
-        || lower.starts_with("ws://localhost")
-        || lower.starts_with("ws://[::1]");
-    if !is_wss && !is_loopback_ws {
-        bail!(
-            "refusing cleartext or unsupported endpoint URL scheme for provider '{}'; use wss:// (ws:// is allowed only for loopback)",
-            provider.as_str()
-        );
-    }
-    Ok(url)
-}
 
 /// Loads a provider-scoped AI API key securely from `--api-key-file`, provider-specific env vars,
 /// or local `.env` into `Zeroizing<String>`. Never logs or prints the secret.

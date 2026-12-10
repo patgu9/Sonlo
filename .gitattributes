@@ -1,0 +1,14 @@
+# Enforce LF line endings across macOS and Windows checkouts (matches rustfmt.toml and .editorconfig).
+* text=auto eol=lf
+
+# Windows-native scripts keep CRLF when present.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary fixtures and native media assets.
+*.wav binary
+*.pcm binary
+*.png binary
+*.ico binary
+*.icns binary

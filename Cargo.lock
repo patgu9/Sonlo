@@ -1358,11 +1358,11 @@ dependencies = [
  "futures-util",
  "libc",
  "ringbuf",
- "serde",
  "serde_json",
  "sonlo-ai",
  "sonlo-audio",
  "sonlo-core",
+ "sonlo-runtime",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -1377,6 +1377,43 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "sonlo-ffi"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sonlo-ai",
+ "sonlo-audio",
+ "sonlo-core",
+ "sonlo-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "zeroize",
+]
+
+[[package]]
+name = "sonlo-runtime"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "ringbuf",
+ "serde",
+ "serde_json",
+ "sonlo-ai",
+ "sonlo-audio",
+ "sonlo-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

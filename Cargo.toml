@@ -4,6 +4,8 @@ members = [
     "crates/sonlo-core",
     "crates/sonlo-audio",
     "crates/sonlo-ai",
+    "crates/sonlo-runtime",
+    "crates/sonlo-ffi",
     "crates/sonlo-cli",
 ]
 
@@ -17,6 +19,7 @@ license = "Apache-2.0"
 sonlo-core = { path = "crates/sonlo-core" }
 sonlo-audio = { path = "crates/sonlo-audio" }
 sonlo-ai = { path = "crates/sonlo-ai" }
+sonlo-runtime = { path = "crates/sonlo-runtime" }
 
 anyhow = "1"
 base64 = "0.22"

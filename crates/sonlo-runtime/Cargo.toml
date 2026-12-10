@@ -1,0 +1,31 @@
+[package]
+name = "sonlo-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform real-time session runtime orchestrating sonlo-core, sonlo-audio, and sonlo-ai"
+
+[features]
+default = []
+mock-manifest = ["sonlo-audio/mock-manifest"]
+
+[dependencies]
+sonlo-core.workspace = true
+sonlo-audio.workspace = true
+sonlo-ai.workspace = true
+ringbuf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

@@ -279,3 +279,113 @@ fn cli_ptt_screen_lock_sighup_rearms_cleanly_for_subsequent_turn() {
     assert_eq!(report["passed"], true);
     assert_eq!(report["turns_completed"], 1);
 }
+
+/// [TC-CLI-021] [PTT Report Schema Pin]
+#[cfg(unix)]
+#[test]
+fn cli_ptt_mock_local_single_turn_pins_complete_json_report_schema() {
+    let tmp = TempDirGuard::new("ptt_report_schema_pin");
+    let empty_env = tmp.join(".env");
+    std::fs::write(&empty_env, "").expect("write empty .env file");
+
+    let args = vec![
+        "ptt".to_string(),
+        "--mock-local".to_string(),
+        "--env-file".to_string(),
+        empty_env.to_string_lossy().into_owned(),
+        "--auto-exit-after-turns".to_string(),
+        "1".to_string(),
+    ];
+
+    let (report, _) = run_ptt_signal_turns(&args, &[450], 0);
+    let obj = report
+        .as_object()
+        .expect("PTT report must be a JSON object");
+
+    let mut actual_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    actual_keys.sort_unstable();
+    let mut expected_keys = vec![
+        "probe",
+        "mock_local",
+        "provider",
+        "credential_source",
+        "model",
+        "source_lang",
+        "source_lang_mode",
+        "target_lang",
+        "input_source",
+        "turns_completed",
+        "state_transitions",
+        "input_transcripts",
+        "output_transcripts",
+        "prompt_audio_tokens",
+        "response_audio_tokens",
+        "estimated_audio_cost_usd",
+        "driver_tr24_isolation_passed",
+        "audio_pipeline",
+        "aec",
+        "passed",
+    ];
+    expected_keys.sort_unstable();
+    assert_eq!(actual_keys, expected_keys);
+
+    assert_eq!(report["probe"], "P0-PTT-E2E");
+    assert_eq!(report["mock_local"], true);
+    assert_eq!(report["provider"], "local-mock");
+    assert!(report["credential_source"].is_string());
+    assert!(report["model"].is_string());
+    assert!(report["source_lang"].is_null());
+    assert!(report["source_lang_mode"].is_string());
+    assert_eq!(report["target_lang"], "en");
+    assert_eq!(report["input_source"], "mock synthetic voice (16 kHz)");
+    assert_eq!(report["turns_completed"], 1);
+    assert_eq!(report["passed"], true);
+    assert_eq!(
+        report["input_transcripts"]
+            .as_array()
+            .expect("input_transcripts array")
+            .len(),
+        1
+    );
+    assert_eq!(
+        report["output_transcripts"]
+            .as_array()
+            .expect("output_transcripts array")
+            .len(),
+        1
+    );
+    assert!(report["prompt_audio_tokens"].is_u64());
+    assert!(report["response_audio_tokens"].is_u64());
+    assert!(report["estimated_audio_cost_usd"].is_number());
+    assert!(report["driver_tr24_isolation_passed"].is_boolean());
+
+    let audio_pipeline = &report["audio_pipeline"];
+    assert_eq!(audio_pipeline["route"], "sink_only (offline mock)");
+    assert_eq!(audio_pipeline["output_sample_rate"], 48_000);
+    assert!(
+        audio_pipeline["pushed_output_samples"]
+            .as_u64()
+            .expect("pushed_output_samples u64")
+            > 0
+    );
+    assert_eq!(audio_pipeline["output_underruns"], 0);
+    assert_eq!(audio_pipeline["loopback_captured_samples"], 0);
+    assert!(audio_pipeline["loopback_peak"].is_number());
+
+    let aec = &report["aec"];
+    assert!(aec.is_object());
+    assert_eq!(aec["active_backend"], "none");
+    assert_eq!(aec["aec_enabled"], false);
+
+    let transitions: Vec<&str> = report["state_transitions"]
+        .as_array()
+        .expect("state_transitions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(transitions.first().copied(), Some("未连接"));
+    assert_eq!(transitions.last().copied(), Some("未连接"));
+    assert!(transitions.contains(&"已就绪（静音）"));
+    assert!(transitions.contains(&"拾音与翻译中"));
+    assert!(transitions.contains(&"尾音播报中"));
+}

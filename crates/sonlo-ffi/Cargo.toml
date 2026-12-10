@@ -1,0 +1,30 @@
+[package]
+name = "sonlo-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FFI-ready native application boundary for macOS (SwiftUI/AppKit) and Windows (WinUI 3) shells"
+
+[features]
+default = []
+mock-manifest = ["sonlo-runtime/mock-manifest"]
+
+[dependencies]
+sonlo-core.workspace = true
+sonlo-audio.workspace = true
+sonlo-ai.workspace = true
+sonlo-runtime.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

@@ -208,7 +208,18 @@ fn load_dotenv_map(
 /// Reads an optional non-secret setting (e.g. `SONLO_AI_PROVIDER`, `SONLO_AI_MODEL`) from
 /// process environment first, then from the optional `.env` file.
 pub fn resolve_setting(var_name: &str, env_file: Option<&Path>) -> Option<String> {
-    if let Ok(val) = std::env::var(var_name) {
+    resolve_setting_with_lookup(var_name, env_file, |name| std::env::var(name).ok())
+}
+
+pub(crate) fn resolve_setting_with_lookup<F>(
+    var_name: &str,
+    env_file: Option<&Path>,
+    mut env_lookup: F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(val) = env_lookup(var_name) {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());

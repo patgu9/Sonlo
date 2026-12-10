@@ -1,8 +1,9 @@
 use std::path::Path;
 
+#[cfg(unix)]
+use crate::common::evaluators::normalized_char_lcs_recall;
 use crate::common::evaluators::{
-    analyze_downlink_wav, evaluate_script_purity, normalized_char_lcs_recall,
-    verify_semantic_slots, TargetScript,
+    analyze_downlink_wav, evaluate_script_purity, verify_semantic_slots, TargetScript,
 };
 use crate::common::{
     require_live_gemini_credentials, run_cli_json_live, tts_fixture, TempDirGuard,

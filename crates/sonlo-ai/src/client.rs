@@ -1,6 +1,7 @@
 //! WebSocket client for Sonlo AI live bidirectional speech translation with heartbeat half-open
 //! detection, entry-level stale-turn invalidation (TR20 Step 1), and usage accounting (TR1).
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -311,6 +312,56 @@ enum OutboundMsg {
     Text(String),
 }
 
+/// Resolves the WebSocket endpoint URL for `provider` without ever falling back to Google
+/// Gemini's default endpoint for non-Gemini providers, and enforces `wss://` or loopback `ws://`.
+pub fn resolve_provider_endpoint_url(
+    provider: AiProviderKind,
+    explicit_endpoint: Option<&str>,
+    env_file: Option<&Path>,
+) -> Result<String, AiError> {
+    resolve_provider_endpoint_url_with_lookup(provider, explicit_endpoint, env_file, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// Deterministic variant of [`resolve_provider_endpoint_url`] accepting a custom environment
+/// lookup closure so callers and tests need not mutate process-global environment variables.
+pub fn resolve_provider_endpoint_url_with_lookup<F>(
+    provider: AiProviderKind,
+    explicit_endpoint: Option<&str>,
+    env_file: Option<&Path>,
+    env_lookup: F,
+) -> Result<String, AiError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let configured = explicit_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            crate::credentials::resolve_setting_with_lookup(
+                "SONLO_AI_ENDPOINT_URL",
+                env_file,
+                env_lookup,
+            )
+        });
+
+    let url = match configured {
+        Some(url) => url,
+        None if provider == AiProviderKind::GeminiLive => DEFAULT_LIVE_WS_URL.to_string(),
+        None => {
+            return Err(AiError::InvalidEndpoint(format!(
+                "refusing to default provider '{}' to Google Gemini endpoint; pass an explicit endpoint URL or set SONLO_AI_ENDPOINT_URL",
+                provider.as_str()
+            )));
+        }
+    };
+
+    validate_endpoint_url(&url)?;
+    Ok(url)
+}
+
 fn validate_endpoint_url(raw: &str) -> Result<Url, AiError> {
     let parsed = Url::parse(raw)?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -335,7 +386,7 @@ fn validate_endpoint_url(raw: &str) -> Result<Url, AiError> {
             };
             if !is_loopback {
                 return Err(AiError::InvalidEndpoint(
-                    "cleartext ws:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost)"
+                    "refusing cleartext ws:// for non-loopback host (only 127.0.0.1, ::1, and localhost are allowed)"
                         .into(),
                 ));
             }

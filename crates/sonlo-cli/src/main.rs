@@ -3,6 +3,7 @@
 mod mock_server;
 mod probes;
 mod ptt;
+mod terminal;
 
 use std::path::PathBuf;
 

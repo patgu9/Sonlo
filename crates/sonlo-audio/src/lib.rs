@@ -9,6 +9,8 @@ pub mod cutoff;
 pub mod devices;
 pub mod manifest;
 pub mod passthrough;
+pub mod platform;
+pub mod playback;
 pub mod preroll;
 pub mod resampler;
 pub mod virtual_mic;

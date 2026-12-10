@@ -44,3 +44,40 @@ jobs:
 
       - name: Run offline test suite (--no-default-features)
         run: cargo test --workspace --no-default-features --locked
+
+  windows-build-and-test:
+    name: Build, Clippy & Offline Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (--no-default-features)
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+      - name: Run offline test suite (default features)
+        run: cargo test --workspace --locked
+
+      - name: Run offline test suite (--no-default-features)
+        run: cargo test --workspace --no-default-features --locked
+
+      - name: Run architecture gate
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/check-architecture.py

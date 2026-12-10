@@ -12,3 +12,4 @@ mod cutoff_and_queue;
 mod passthrough;
 mod preroll_gate;
 mod resampler_and_devices;
+mod virtual_mic_pin;

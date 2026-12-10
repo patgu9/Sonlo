@@ -14,6 +14,7 @@ use crate::devices::{
     enumerate_cpal_input_devices, inspect_default_output_device, qualify_input_devices,
     AudioDeviceInfo, OutputRouteKind, QualifiedDevices,
 };
+use crate::platform::PlatformAecCapability;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +119,15 @@ pub struct CapturePlan {
     pub backend: CaptureBackendKind,
     pub allow_fallback_to_cpal: bool,
     pub reason: String,
+}
+
+/// Resolves the initial backend and whether it can fall back to CPAL for a platform AEC capability.
+pub fn resolve_capture_plan_for_capability(
+    _aec: &AecConfig,
+    _output_route: OutputRouteKind,
+    _capability: PlatformAecCapability,
+) -> Result<CapturePlan, SonloError> {
+    Err(SonloError::Audio("unimplemented".into()))
 }
 
 /// Resolves the initial backend and whether it can fall back to CPAL.

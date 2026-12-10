@@ -1,8 +1,9 @@
 use sonlo_audio::capture::{
-    is_bluetooth_mic_hint, resolve_capture_plan, AecConfig, AecDuckingLevel, AecMode,
-    CaptureBackendKind,
+    is_bluetooth_mic_hint, resolve_capture_plan, resolve_capture_plan_for_capability, AecConfig,
+    AecDuckingLevel, AecMode, CaptureBackendKind,
 };
 use sonlo_audio::devices::{classify_output_route, OutputRouteKind};
+use sonlo_audio::platform::{current_aec_capability, PlatformAecCapability};
 use sonlo_core::types::SonloError;
 
 fn route(
@@ -267,5 +268,93 @@ fn bluetooth_mic_hint_checks_rate_boundary_and_device_names() {
     assert!(!is_bluetooth_mic_hint("MacBook Pro Microphone", 48_000));
     for name in ["AirPods Pro", "BLUETOOTH Headset", "Hands-Free Audio"] {
         assert!(is_bluetooth_mic_hint(name, 48_000), "{name}");
+    }
+}
+
+/// [TC-AUD-047] Platform AEC capabilities govern capture plan selection across OS backends.
+#[test]
+fn capture_plan_capability_matrix_selects_backend_and_rejects_unavailable_aec() {
+    use CaptureBackendKind::{Cpal, VoiceProcessingIo};
+    use OutputRouteKind::{BuiltInSpeaker, ExternalSpeaker, Headphones, Unknown, Virtual};
+    use PlatformAecCapability::{MacOsVoiceProcessingIo, None as NoAec, WindowsWasapiAec};
+
+    for capability in [MacOsVoiceProcessingIo, WindowsWasapiAec, NoAec] {
+        for route in [
+            BuiltInSpeaker,
+            ExternalSpeaker,
+            Headphones,
+            Virtual,
+            Unknown,
+        ] {
+            for mode in [AecMode::On, AecMode::Auto, AecMode::Off] {
+                let aec = AecConfig {
+                    mode,
+                    ..AecConfig::default()
+                };
+                let plan = resolve_capture_plan_for_capability(&aec, route, capability);
+                let expected = match (mode, capability, route) {
+                    (AecMode::Off, _, _) => (Cpal, false),
+                    (AecMode::On, MacOsVoiceProcessingIo, _) => (VoiceProcessingIo, false),
+                    (AecMode::On, WindowsWasapiAec, _) => {
+                        let Err(SonloError::Audio(message)) = plan else {
+                            panic!("expected Audio error for On + WindowsWasapiAec, got {plan:?}");
+                        };
+                        assert_eq!(message, "Windows WASAPI AEC backend is not yet implemented");
+                        continue;
+                    }
+                    (AecMode::On, NoAec, _) => {
+                        let Err(SonloError::Audio(message)) = plan else {
+                            panic!("expected Audio error for On + None, got {plan:?}");
+                        };
+                        assert_eq!(message, "AEC mode on requires macOS VoiceProcessingIO");
+                        continue;
+                    }
+                    (AecMode::Auto, MacOsVoiceProcessingIo, BuiltInSpeaker | ExternalSpeaker) => {
+                        (VoiceProcessingIo, true)
+                    }
+                    (AecMode::Auto, MacOsVoiceProcessingIo | WindowsWasapiAec | NoAec, _) => {
+                        (Cpal, false)
+                    }
+                };
+                let plan = plan.expect("capability and mode support a capture backend");
+                assert_eq!(
+                    (plan.backend, plan.allow_fallback_to_cpal),
+                    expected,
+                    "{mode:?} {route:?} capability={capability:?}"
+                );
+                assert!(
+                    !plan.reason.is_empty(),
+                    "capture plan explains the backend selection"
+                );
+            }
+        }
+    }
+}
+
+/// [TC-AUD-048] Current platform AEC capability reports host OS support and serializes cleanly.
+#[test]
+fn platform_aec_capability_reports_host_support_and_serializes_snake_case() {
+    let expected_host = if cfg!(target_os = "macos") {
+        PlatformAecCapability::MacOsVoiceProcessingIo
+    } else {
+        PlatformAecCapability::None
+    };
+    assert_eq!(current_aec_capability(), expected_host);
+
+    for (capability, expected_json) in [
+        (
+            PlatformAecCapability::MacOsVoiceProcessingIo,
+            "mac_os_voice_processing_io",
+        ),
+        (
+            PlatformAecCapability::WindowsWasapiAec,
+            "windows_wasapi_aec",
+        ),
+        (PlatformAecCapability::None, "none"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(capability).expect("capability serializes"),
+            expected_json
+        );
     }
 }

@@ -57,8 +57,8 @@ impl RawTermGuard {
         }
     }
 
-    pub fn restore(self) {
-        drop(self);
+    pub fn restore(guard: Self) {
+        drop(guard);
     }
 }
 
@@ -84,7 +84,7 @@ impl RawTermGuard {
         Self
     }
 
-    pub fn restore(self) {}
+    pub fn restore(_guard: Self) {}
 }
 
 /// Registers POSIX signal handlers (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGALRM`, `SIGTERM`, `SIGINT`)

@@ -7,7 +7,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use sonlo_core::types::{DeviceManifest, SonloError};
 
 use crate::devices::{classify_output_route, AudioDeviceInfo, OutputDeviceInfo};
-use crate::platform::VirtualMicWriterBackend;
+use crate::platform::{with_cpal_host, VirtualMicWriterBackend};
 use crate::virtual_mic::{LoopbackVerificationReport, VirtualMicDriverInspection};
 
 type StaJob = Box<dyn FnOnce() + Send + 'static>;
@@ -37,7 +37,7 @@ fn sta_sender() -> &'static Mutex<mpsc::Sender<StaJob>> {
 /// initialized on whichever thread calls into WASAPI first, and tears down that thread's
 /// STA apartment via `CoUninitialize()` on thread exit. Pinning WASAPI device queries to a
 /// single never-exiting worker keeps the COM apartment valid for the process lifetime.
-pub(crate) fn run_on_wasapi_sta<F, T>(job: F) -> Result<T, SonloError>
+pub(super) fn run_on_wasapi_sta<F, T>(job: F) -> Result<T, SonloError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -62,8 +62,8 @@ where
 }
 
 pub(crate) fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
-    run_on_wasapi_sta(|| {
-        let name = cpal::default_host().default_output_device()?.name().ok()?;
+    with_cpal_host(|host| {
+        let name = host.default_output_device()?.name().ok()?;
         Some(OutputDeviceInfo {
             uid: name.clone(),
             route_kind: classify_output_route(&name, None, None, None),
@@ -78,8 +78,7 @@ pub(crate) fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
 }
 
 pub(crate) fn enumerate_input_devices() -> Vec<AudioDeviceInfo> {
-    run_on_wasapi_sta(|| {
-        let host = cpal::default_host();
+    with_cpal_host(|host| {
         let default_name = host.default_input_device().and_then(|d| d.name().ok());
 
         let Ok(devs) = host.input_devices() else {

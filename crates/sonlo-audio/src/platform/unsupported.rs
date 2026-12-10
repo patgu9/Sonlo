@@ -7,41 +7,47 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use sonlo_core::types::{DeviceManifest, SonloError};
 
 use crate::devices::{classify_output_route, AudioDeviceInfo, OutputDeviceInfo};
-use crate::platform::VirtualMicWriterBackend;
+use crate::platform::{with_cpal_host, VirtualMicWriterBackend};
 use crate::virtual_mic::{LoopbackVerificationReport, VirtualMicDriverInspection};
 
 pub(crate) fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
-    let name = cpal::default_host().default_output_device()?.name().ok()?;
-    Some(OutputDeviceInfo {
-        uid: name.clone(),
-        route_kind: classify_output_route(&name, None, None, None),
-        name,
-        transport_type: None,
-        data_source: None,
-        jack_connected: None,
+    with_cpal_host(|host| {
+        let name = host.default_output_device()?.name().ok()?;
+        Some(OutputDeviceInfo {
+            uid: name.clone(),
+            route_kind: classify_output_route(&name, None, None, None),
+            name,
+            transport_type: None,
+            data_source: None,
+            jack_connected: None,
+        })
     })
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn enumerate_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
-    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+    with_cpal_host(|host| {
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
 
-    let Ok(devs) = host.input_devices() else {
-        return Vec::new();
-    };
+        let Ok(devs) = host.input_devices() else {
+            return Vec::new();
+        };
 
-    devs.filter_map(|d| {
-        let name = d.name().ok()?;
-        let is_default_input = default_name.as_deref() == Some(name.as_str());
-        Some(AudioDeviceInfo {
-            uid: name.clone(),
-            name,
-            is_default_input,
-            is_aggregate: false,
-            sub_device_uids: Vec::new(),
+        devs.filter_map(|d| {
+            let name = d.name().ok()?;
+            let is_default_input = default_name.as_deref() == Some(name.as_str());
+            Some(AudioDeviceInfo {
+                uid: name.clone(),
+                name,
+                is_default_input,
+                is_aggregate: false,
+                sub_device_uids: Vec::new(),
+            })
         })
+        .collect()
     })
-    .collect()
+    .unwrap_or_default()
 }
 
 pub(crate) fn inspect_virtual_mic(manifest: &DeviceManifest) -> VirtualMicDriverInspection {

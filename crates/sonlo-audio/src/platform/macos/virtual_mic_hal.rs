@@ -30,7 +30,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use sonlo_core::types::{DeviceManifest, SonloError};
 
-use crate::platform::VirtualMicWriterBackend;
+use crate::platform::{with_cpal_host, VirtualMicWriterBackend};
 use crate::playback::{
     fade_samples_for_rate, resample_linear_mono, validate_sample_rate, CallbackUnderrunPuller,
     JitterPlaybackGate,
@@ -532,17 +532,24 @@ pub(crate) fn run_loopback(
     let write_samples = resample_linear_mono(input_mono, input_sample_rate, driver_rate);
     let written_mono_samples = write_samples.len();
 
-    let host = cpal::default_host();
-    let mic_dev = host
-        .input_devices()
-        .map_err(|e| SonloError::Audio(format!("input_devices failed: {e}")))?
-        .find(|d| d.name().ok().as_deref() == Some(manifest.visible_device_name.as_str()))
-        .ok_or_else(|| {
-            SonloError::Audio(format!(
-                "visible virtual mic '{}' not found in cpal input devices",
-                manifest.visible_device_name
-            ))
-        })?;
+    let visible_device_name = manifest.visible_device_name.clone();
+    let (mic_dev, monitor_spk) = with_cpal_host(move |host| {
+        let mic_dev = host
+            .input_devices()
+            .map_err(|e| SonloError::Audio(format!("input_devices failed: {e}")))?
+            .find(|d| d.name().ok().as_deref() == Some(visible_device_name.as_str()))
+            .ok_or_else(|| {
+                SonloError::Audio(format!(
+                    "visible virtual mic '{visible_device_name}' not found in cpal input devices"
+                ))
+            })?;
+        let monitor_spk = if monitor_speakers {
+            host.default_output_device()
+        } else {
+            None
+        };
+        Ok::<_, SonloError>((mic_dev, monitor_spk))
+    })??;
     let mic_cfg = mic_dev
         .default_input_config()
         .map_err(|e| SonloError::Audio(format!("virtual mic default_input_config failed: {e}")))?;
@@ -553,8 +560,7 @@ pub(crate) fn run_loopback(
     let (mut cap_prod, mut cap_cons) = cap_rb.split();
 
     let (mut monitor_prod, mut monitor_resampler, monitor_stream) = if monitor_speakers {
-        let spk = host
-            .default_output_device()
+        let spk = monitor_spk
             .ok_or_else(|| SonloError::Audio("no default output speakers for monitor".into()))?;
         let spk_cfg = spk
             .default_output_config()

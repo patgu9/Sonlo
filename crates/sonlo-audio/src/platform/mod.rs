@@ -41,6 +41,45 @@ pub fn current_aec_capability() -> PlatformAecCapability {
     }
 }
 
+trait CpalHostExecutor {
+    fn execute<F, T>(job: F) -> Result<T, SonloError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static;
+}
+
+struct ActiveCpalHostExecutor;
+
+impl CpalHostExecutor for ActiveCpalHostExecutor {
+    fn execute<F, T>(job: F) -> Result<T, SonloError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        #[cfg(target_os = "windows")]
+        {
+            windows::run_on_wasapi_sta(job)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(job())
+        }
+    }
+}
+
+/// Runs a `cpal::Host` query through the active platform audio seam.
+///
+/// On Windows, `cpal 0.15.3` binds its global WASAPI `IMMDeviceEnumerator` to the first
+/// caller thread's COM STA apartment; routing every `cpal::default_host()` call through
+/// this helper pins all WASAPI host queries to the process-wide persistent STA worker.
+pub(crate) fn with_cpal_host<F, T>(job: F) -> Result<T, SonloError>
+where
+    F: FnOnce(cpal::Host) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    ActiveCpalHostExecutor::execute(move || job(cpal::default_host()))
+}
+
 pub(crate) trait VirtualMicWriterBackend: Sized {
     fn try_start(
         manifest: &DeviceManifest,

@@ -483,6 +483,39 @@ CPAL_FORBIDDEN_SYMBOL_RE = "|".join(CPAL_FORBIDDEN_SYMBOLS)
 CPAL_FORBIDDEN_FUNC_RE = r"(?:default_host|host_from_id|available_hosts)"
 
 
+def _collect_use_tree_bindings(tree: str, parent_seg: str) -> set[str]:
+    tree = tree.strip()
+    if not tree or tree == "*":
+        return set()
+    if tree.startswith("{"):
+        close = closing_delimiter_index(tree, 0)
+        if close is not None:
+            bindings: set[str] = set()
+            for item_start, item_end in comma_separated_items(tree, 1, close):
+                bindings |= _collect_use_tree_bindings(tree[item_start:item_end], parent_seg)
+            return bindings
+    brace_idx = tree.find("{")
+    if brace_idx != -1:
+        close = closing_delimiter_index(tree, brace_idx)
+        if close is not None:
+            prefix = tree[:brace_idx].strip()
+            segs = [seg.strip() for seg in prefix.split("::") if seg.strip()]
+            next_parent = segs[-1] if segs else parent_seg
+            return _collect_use_tree_bindings(tree[brace_idx : close + 1], next_parent)
+    as_match = re.search(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", tree)
+    if as_match:
+        alias = as_match.group(1)
+        return {alias} if alias != "_" else set()
+    segs = [seg.strip() for seg in tree.split("::") if seg.strip()]
+    if not segs:
+        return set()
+    last = segs[-1]
+    seg = (segs[-2] if len(segs) >= 2 else parent_seg) if last == "self" else last
+    if seg not in ("_", "self", "*") and seg not in CPAL_FORBIDDEN_SYMBOLS and seg[0].islower():
+        return {seg}
+    return set()
+
+
 def _collect_cpal_aliases(code: str) -> set[str]:
     aliases: set[str] = {"cpal"}
     while True:
@@ -505,6 +538,22 @@ def _collect_cpal_aliases(code: str) -> set[str]:
                 alias = match.group(1)
                 if alias != "_":
                     new_aliases.add(alias)
+        use_path_re = re.compile(rf"\buse\s+(?:::\s*)?({alias_pattern})\s*::")
+        for match in use_path_re.finditer(code):
+            stmt_end = code.find(";", match.end())
+            tree = code[match.end() : len(code) if stmt_end == -1 else stmt_end]
+            new_aliases |= _collect_use_tree_bindings(tree, match.group(1))
+        root_group_re = re.compile(r"\buse\s+(?:::\s*)?\{")
+        root_item_re = re.compile(rf"^({alias_pattern})\s*::")
+        for match in root_group_re.finditer(code):
+            close = closing_delimiter_index(code, match.end() - 1)
+            if close is None:
+                continue
+            for item_start, item_end in comma_separated_items(code, match.end(), close):
+                item = code[item_start:item_end].strip()
+                item_match = root_item_re.match(item)
+                if item_match:
+                    new_aliases |= _collect_use_tree_bindings(item[item_match.end() :], item_match.group(1))
         if new_aliases <= aliases:
             return aliases
         aliases |= new_aliases
@@ -583,7 +632,9 @@ def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
 
 SUBPROCESS_TEXT_FUNCS = frozenset({"run", "Popen", "check_output", "check_call"})
 SUBPROCESS_FORBIDDEN_FUNCS = frozenset({"getoutput", "getstatusoutput"})
-BINARY_OPEN_MODULES = frozenset({"wave", "gzip", "tarfile", "zipfile", "bz2", "lzma"})
+NON_TEXT_OPEN_MODULES = frozenset(
+    {"wave", "gzip", "tarfile", "zipfile", "bz2", "lzma", "os", "webbrowser", "sqlite3", "shelve", "dbm"}
+)
 PATH_CLASS_NAMES = frozenset({"Path", "PosixPath", "WindowsPath"})
 UTF8_ENCODING_NAMES = frozenset({"utf-8", "utf8", "utf-8-sig"})
 
@@ -640,7 +691,7 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
             imported_forbidden_subprocess_fns: dict[str, str] = {}
             io_modules: set[str] = set()
             imported_io_open: set[str] = set()
-            binary_open_modules: set[str] = set(BINARY_OPEN_MODULES)
+            non_text_open_modules: set[str] = set(NON_TEXT_OPEN_MODULES)
             path_classes: set[str] = set()
 
             for node in ast.walk(tree):
@@ -651,8 +702,8 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                             subprocess_modules.add(bound)
                         elif alias.name == "io":
                             io_modules.add(bound)
-                        elif alias.name in BINARY_OPEN_MODULES:
-                            binary_open_modules.add(bound)
+                        elif alias.name in NON_TEXT_OPEN_MODULES:
+                            non_text_open_modules.add(bound)
                 elif isinstance(node, ast.ImportFrom):
                     if node.module == "subprocess":
                         for alias in node.names:
@@ -744,7 +795,7 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                             encoding_pos=3,
                             errors=errors,
                         )
-                    elif isinstance(node.func.value, ast.Name) and node.func.value.id in binary_open_modules:
+                    elif isinstance(node.func.value, ast.Name) and node.func.value.id in non_text_open_modules:
                         continue
                     elif isinstance(node.func.value, ast.Name) and node.func.value.id in path_classes:
                         _check_open_call_encoding(

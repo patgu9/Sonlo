@@ -1,4 +1,6 @@
-//! Flat, FFI-safe DTOs shared across SwiftUI/AppKit (macOS) and WinUI 3 (Windows) shells.
+//! Flat, FFI-safe DTOs shared across `SwiftUI`/`AppKit` (macOS) and `WinUI` 3 (Windows) shells.
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -50,6 +52,16 @@ pub struct FfiDeviceSnapshot {
     pub aec_capability: PlatformAecCapability,
 }
 
+/// Inputs supplied by native shells for separated 5+2 preflight readiness checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiPreflightInput {
+    pub has_api_key: bool,
+    pub target_lang: Option<String>,
+    pub mic_permission_granted: bool,
+    pub input_monitoring_ready: bool,
+    pub hotkey_bound: bool,
+}
+
 /// Separated 5+2 preflight readiness report exposed to native shells.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiPreflightReport {
@@ -85,7 +97,7 @@ pub struct FfiStateSnapshot {
 }
 
 /// Flat application lifecycle event delivered to [`crate::NativeEventSink`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FfiAppEvent {
     SessionReady {
         target_lang: String,
@@ -125,4 +137,72 @@ pub enum FfiAppEvent {
     SessionStopped {
         turns_completed: usize,
     },
+}
+
+impl fmt::Debug for FfiAppEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionReady {
+                target_lang,
+                route,
+                aec_status,
+            } => f
+                .debug_struct("SessionReady")
+                .field("target_lang", target_lang)
+                .field("route", route)
+                .field("aec_status", aec_status)
+                .finish(),
+            Self::StateChanged {
+                state,
+                state_label,
+                target_lang,
+            } => f
+                .debug_struct("StateChanged")
+                .field("state", state)
+                .field("state_label", state_label)
+                .field("target_lang", target_lang)
+                .finish(),
+            Self::LanguageChanged { target_lang, ready } => f
+                .debug_struct("LanguageChanged")
+                .field("target_lang", target_lang)
+                .field("ready", ready)
+                .finish(),
+            Self::TranscriptUpdate {
+                turn_gen,
+                is_input,
+                text,
+                language_code,
+                finished,
+            } => f
+                .debug_struct("TranscriptUpdate")
+                .field("turn_gen", turn_gen)
+                .field("is_input", is_input)
+                .field("text", &format_args!("<redacted len={}>", text.len()))
+                .field("language_code", language_code)
+                .field("finished", finished)
+                .finish(),
+            Self::TurnCompleted {
+                turn_gen,
+                turns_completed,
+            } => f
+                .debug_struct("TurnCompleted")
+                .field("turn_gen", turn_gen)
+                .field("turns_completed", turns_completed)
+                .finish(),
+            Self::ScreenLockReleased { state } => f
+                .debug_struct("ScreenLockReleased")
+                .field("state", state)
+                .finish(),
+            Self::ConnectionStatus { degraded, message } => f
+                .debug_struct("ConnectionStatus")
+                .field("degraded", degraded)
+                .field("message", message)
+                .finish(),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+            Self::SessionStopped { turns_completed } => f
+                .debug_struct("SessionStopped")
+                .field("turns_completed", turns_completed)
+                .finish(),
+        }
+    }
 }

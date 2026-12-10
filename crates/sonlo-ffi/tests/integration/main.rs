@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 
 use sonlo_core::TransportState;
 use sonlo_ffi::{
-    FfiAppEvent, FfiError, FfiPlatform, FfiSessionConfig, NativeAppEngine, NativeEventSink,
+    FfiAppEvent, FfiError, FfiPlatform, FfiPreflightInput, FfiSessionConfig, NativeAppEngine,
+    NativeEventSink,
 };
 
 struct RecordingSink {
@@ -173,7 +174,13 @@ fn ffi_engine_evaluate_preflight_reports_missing_system_and_model_checks() {
     assert_eq!(devices.platform, expected_platform);
 
     let report = engine
-        .evaluate_preflight(false, Some("xx-invalid"), false, false, false)
+        .evaluate_preflight(&FfiPreflightInput {
+            has_api_key: false,
+            target_lang: Some("xx-invalid".into()),
+            mic_permission_granted: false,
+            input_monitoring_ready: false,
+            hotkey_bound: false,
+        })
         .expect("evaluate_preflight succeeds");
     assert!(!report.is_ready);
     assert!(
@@ -187,7 +194,7 @@ fn ffi_engine_evaluate_preflight_reports_missing_system_and_model_checks() {
 }
 
 /// [TC-FFI-002] [FFI Boundary] [Session Lifecycle]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events() {
     let url = spawn_mock_ws_server().await;
     let engine = NativeAppEngine::new().expect("create NativeAppEngine");

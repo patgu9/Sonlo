@@ -162,14 +162,15 @@ async fn runtime_session_single_turn_completes_with_transcripts_and_report() {
     let (tx_cmd, rx_cmd) = mpsc::channel(32);
     let (tx_ready, mut rx_ready) = mpsc::channel(4);
 
+    let tx_driver = tx_cmd.clone();
     let driver = tokio::spawn(async move {
         rx_ready.recv().await.expect("StartupReady signal");
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttDown)
             .await
             .expect("send PttDown");
         tokio::time::sleep(Duration::from_millis(450)).await;
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttUp)
             .await
             .expect("send PttUp");
@@ -223,9 +224,10 @@ async fn runtime_session_set_target_language_switches_and_emits_ready_event() {
     let (tx_ready, mut rx_ready) = mpsc::channel(4);
     let (tx_lang_ready, mut rx_lang_ready) = mpsc::channel(4);
 
+    let tx_driver = tx_cmd.clone();
     let driver = tokio::spawn(async move {
         rx_ready.recv().await.expect("StartupReady signal");
-        tx_cmd
+        tx_driver
             .send(SessionCommand::SetTargetLanguage("ja".into()))
             .await
             .expect("send SetTargetLanguage");
@@ -235,12 +237,12 @@ async fn runtime_session_set_target_language_switches_and_emits_ready_event() {
             .expect("LanguageReady channel open");
         assert_eq!(switched, "ja");
 
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttDown)
             .await
             .expect("send PttDown");
         tokio::time::sleep(Duration::from_millis(450)).await;
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttUp)
             .await
             .expect("send PttUp");
@@ -280,14 +282,15 @@ async fn runtime_session_screen_lock_forces_release_and_rearms_cleanly() {
     let (tx_ready, mut rx_ready) = mpsc::channel(4);
     let (tx_locked, mut rx_locked) = mpsc::channel(4);
 
+    let tx_driver = tx_cmd.clone();
     let driver = tokio::spawn(async move {
         rx_ready.recv().await.expect("StartupReady signal");
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttDown)
             .await
             .expect("send PttDown before lock");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        tx_cmd
+        tx_driver
             .send(SessionCommand::ScreenLock)
             .await
             .expect("send ScreenLock");
@@ -297,12 +300,12 @@ async fn runtime_session_screen_lock_forces_release_and_rearms_cleanly() {
             .expect("ScreenLock channel open");
 
         // Subsequent PTT press/release must complete cleanly after screen lock re-arm.
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttDown)
             .await
             .expect("send PttDown after lock");
         tokio::time::sleep(Duration::from_millis(450)).await;
-        tx_cmd
+        tx_driver
             .send(SessionCommand::PttUp)
             .await
             .expect("send PttUp after lock");

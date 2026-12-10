@@ -478,27 +478,89 @@ def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
         yield call.group(1), body_start, body_end if body_end is not None else args_end
 
 
+CPAL_FORBIDDEN_SYMBOLS = ("default_host", "host_from_id", "available_hosts", "WasapiHost")
+CPAL_FORBIDDEN_SYMBOL_RE = "|".join(CPAL_FORBIDDEN_SYMBOLS)
+CPAL_FORBIDDEN_FUNC_RE = r"(?:default_host|host_from_id|available_hosts)"
+
+
+def _collect_cpal_aliases(code: str) -> set[str]:
+    aliases: set[str] = {"cpal"}
+    while True:
+        alias_pattern = "|".join(re.escape(alias) for alias in sorted(aliases))
+        new_aliases: set[str] = set()
+        direct_alias_re = re.compile(
+            rf"\b(?:use\s+(?:::\s*)?|extern\s+crate\s+)(?:{alias_pattern})"
+            r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        self_alias_re = re.compile(
+            rf"\buse\s+(?:::\s*)?(?:{alias_pattern})(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*"
+            r"\s*::\s*\{[^;]*\bself\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        grouped_alias_re = re.compile(
+            rf"\buse\s+(?:::\s*)?\{{[^;]*\b(?:{alias_pattern})"
+            r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        for pattern in (direct_alias_re, self_alias_re, grouped_alias_re):
+            for match in pattern.finditer(code):
+                alias = match.group(1)
+                if alias != "_":
+                    new_aliases.add(alias)
+        if new_aliases <= aliases:
+            return aliases
+        aliases |= new_aliases
+
+
 def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
     allowed_rel = "crates/sonlo-audio/src/platform/mod.rs"
-    cpal_default_host_re = re.compile(r"\bcpal\s*::\s*default_host\b")
-    cpal_import_default_host_re = re.compile(r"\buse\s+(?:::\s*)?cpal\s*::[^;]*\bdefault_host\b")
-    bare_default_host_re = re.compile(r"\bdefault_host\s*\(")
-    trailing_path_sep_re = re.compile(r"::\s*$")
+    wasapi_host_re = re.compile(r"\bWasapiHost\s*::")
+    trailing_sep_re = re.compile(r"(?:::|\.)\s*$")
+    rename_func_re = re.compile(rf"\b{CPAL_FORBIDDEN_FUNC_RE}\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 
-    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+    for rs_file in sorted(root.glob("crates/**/*.rs")):
         rel = rs_file.relative_to(root).as_posix()
         if rel == allowed_rel:
             continue
-        prod_code = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
-        hits: list[int] = [match.start() for match in cpal_default_host_re.finditer(prod_code)]
-        if cpal_import_default_host_re.search(prod_code):
-            for match in bare_default_host_re.finditer(prod_code):
-                if not trailing_path_sep_re.search(prod_code, 0, match.start()):
-                    hits.append(match.start())
-        for pos in sorted(hits):
-            line = prod_code.count("\n", 0, pos) + 1
+        code = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+        cpal_aliases = _collect_cpal_aliases(code)
+        alias_pattern = "|".join(re.escape(alias) for alias in sorted(cpal_aliases))
+
+        cpal_path_re = re.compile(
+            rf"\b(?:{alias_pattern})\s*::(?:\s*[A-Za-z0-9_]+\s*::)*\s*(?:{CPAL_FORBIDDEN_SYMBOL_RE})\b"
+        )
+        cpal_import_re = re.compile(
+            rf"\buse\s+(?:::\s*)?(?:{alias_pattern})\s*::[^;]*\b(?:{CPAL_FORBIDDEN_SYMBOL_RE})\b"
+        )
+        cpal_glob_import_re = re.compile(rf"\buse\s+(?:::\s*)?(?:{alias_pattern})\s*::[^;]*\*")
+
+        hit_lines: set[int] = set()
+        for match in cpal_path_re.finditer(code):
+            hit_lines.add(code.count("\n", 0, match.start()) + 1)
+        for match in wasapi_host_re.finditer(code):
+            hit_lines.add(code.count("\n", 0, match.start()) + 1)
+
+        has_forbidden_import = False
+        bare_fn_names: set[str] = set()
+        for match in cpal_import_re.finditer(code):
+            hit_lines.add(code.count("\n", 0, match.start()) + 1)
+            has_forbidden_import = True
+            stmt_end = code.find(";", match.start())
+            stmt = code[match.start() : len(code) if stmt_end == -1 else stmt_end]
+            for rename in rename_func_re.finditer(stmt):
+                if rename.group(1) != "_":
+                    bare_fn_names.add(rename.group(1))
+
+        if has_forbidden_import or cpal_glob_import_re.search(code):
+            bare_fn_names.update(("default_host", "host_from_id", "available_hosts"))
+        if bare_fn_names:
+            bare_fn_re = re.compile(rf"\b(?:{'|'.join(re.escape(name) for name in sorted(bare_fn_names))})\s*\(")
+            for match in bare_fn_re.finditer(code):
+                if not trailing_sep_re.search(code, 0, match.start()):
+                    hit_lines.add(code.count("\n", 0, match.start()) + 1)
+
+        for line in sorted(hit_lines):
             errors.append(
-                f"{rel}:{line}: direct `cpal::default_host()` call is forbidden outside "
+                f"{rel}:{line}: direct cpal host construction (`default_host` / `host_from_id` / "
+                "`available_hosts` / `WasapiHost`) is forbidden outside "
                 "`crates/sonlo-audio/src/platform/mod.rs`; use `crate::platform::with_cpal_host` "
                 "so Windows WASAPI host queries stay pinned to the persistent STA worker."
             )
@@ -520,6 +582,9 @@ def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
 
 
 SUBPROCESS_TEXT_FUNCS = frozenset({"run", "Popen", "check_output", "check_call"})
+SUBPROCESS_FORBIDDEN_FUNCS = frozenset({"getoutput", "getstatusoutput"})
+BINARY_OPEN_MODULES = frozenset({"wave", "gzip", "tarfile", "zipfile", "bz2", "lzma"})
+PATH_CLASS_NAMES = frozenset({"Path", "PosixPath", "WindowsPath"})
 UTF8_ENCODING_NAMES = frozenset({"utf-8", "utf8", "utf-8-sig"})
 
 
@@ -537,6 +602,30 @@ def _is_falsy_constant(expr: ast.expr) -> bool:
     return isinstance(expr, ast.Constant) and (expr.value is False or expr.value is None)
 
 
+def _check_open_call_encoding(
+    node: ast.Call,
+    kwargs: dict[str, ast.expr],
+    *,
+    rel: str,
+    label: str,
+    mode_pos: int,
+    encoding_pos: int,
+    errors: list[str],
+) -> None:
+    mode_expr = kwargs.get("mode")
+    if mode_expr is None and len(node.args) > mode_pos:
+        mode_expr = node.args[mode_pos]
+    if isinstance(mode_expr, ast.Constant) and isinstance(mode_expr.value, str) and "b" in mode_expr.value:
+        return
+    encoding_expr = kwargs.get("encoding")
+    if encoding_expr is None and len(node.args) > encoding_pos:
+        encoding_expr = node.args[encoding_pos]
+    if not _has_utf8_encoding(encoding_expr):
+        errors.append(
+            f'{rel}:{node.lineno}: text-mode `{label}` must specify `encoding="utf-8"` for Windows CP1252 portability.'
+        )
+
+
 def check_windows_portability(root: Path, errors: list[str]) -> None:
     for subdir in ("scripts", "tests"):
         base = root / subdir
@@ -548,18 +637,42 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
 
             subprocess_modules: set[str] = set()
             imported_subprocess_fns: dict[str, str] = {}
+            imported_forbidden_subprocess_fns: dict[str, str] = {}
+            io_modules: set[str] = set()
+            imported_io_open: set[str] = set()
+            binary_open_modules: set[str] = set(BINARY_OPEN_MODULES)
+            path_classes: set[str] = set()
+
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
+                        bound = alias.asname or alias.name
                         if alias.name == "subprocess":
-                            subprocess_modules.add(alias.asname or alias.name)
-                elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
-                    for alias in node.names:
-                        if alias.name == "*":
-                            for fn_name in SUBPROCESS_TEXT_FUNCS:
-                                imported_subprocess_fns[fn_name] = fn_name
-                        elif alias.name in SUBPROCESS_TEXT_FUNCS:
-                            imported_subprocess_fns[alias.asname or alias.name] = alias.name
+                            subprocess_modules.add(bound)
+                        elif alias.name == "io":
+                            io_modules.add(bound)
+                        elif alias.name in BINARY_OPEN_MODULES:
+                            binary_open_modules.add(bound)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "subprocess":
+                        for alias in node.names:
+                            if alias.name == "*":
+                                for fn_name in SUBPROCESS_TEXT_FUNCS:
+                                    imported_subprocess_fns[fn_name] = fn_name
+                                for fn_name in SUBPROCESS_FORBIDDEN_FUNCS:
+                                    imported_forbidden_subprocess_fns[fn_name] = fn_name
+                            elif alias.name in SUBPROCESS_TEXT_FUNCS:
+                                imported_subprocess_fns[alias.asname or alias.name] = alias.name
+                            elif alias.name in SUBPROCESS_FORBIDDEN_FUNCS:
+                                imported_forbidden_subprocess_fns[alias.asname or alias.name] = alias.name
+                    elif node.module == "io":
+                        for alias in node.names:
+                            if alias.name == "open":
+                                imported_io_open.add(alias.asname or alias.name)
+                    elif node.module == "pathlib":
+                        for alias in node.names:
+                            if alias.name in PATH_CLASS_NAMES:
+                                path_classes.add(alias.asname or alias.name)
 
             calls = sorted(
                 (node for node in ast.walk(tree) if isinstance(node, ast.Call)),
@@ -567,6 +680,24 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
             )
             for node in calls:
                 kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+
+                forbidden_subprocess_call: str | None = None
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in subprocess_modules
+                    and node.func.attr in SUBPROCESS_FORBIDDEN_FUNCS
+                ):
+                    forbidden_subprocess_call = f"{node.func.value.id}.{node.func.attr}"
+                elif isinstance(node.func, ast.Name) and node.func.id in imported_forbidden_subprocess_fns:
+                    forbidden_subprocess_call = node.func.id
+
+                if forbidden_subprocess_call is not None:
+                    errors.append(
+                        f"{rel}:{node.lineno}: `{forbidden_subprocess_call}(...)` always uses the OS locale encoding; "
+                        'use `subprocess.run(..., text=True, encoding="utf-8")` instead for Windows CP1252 portability.'
+                    )
+                    continue
 
                 call_name: str | None = None
                 if (
@@ -590,23 +721,50 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                         )
                     continue
 
-                if isinstance(node.func, ast.Name) and node.func.id == "open":
-                    mode_expr = kwargs.get("mode")
-                    if mode_expr is None and len(node.args) >= 2:
-                        mode_expr = node.args[1]
-                    if (
-                        isinstance(mode_expr, ast.Constant)
-                        and isinstance(mode_expr.value, str)
-                        and "b" in mode_expr.value
-                    ):
+                if isinstance(node.func, ast.Name) and (node.func.id == "open" or node.func.id in imported_io_open):
+                    _check_open_call_encoding(
+                        node,
+                        kwargs,
+                        rel=rel,
+                        label=f"{node.func.id}(...)",
+                        mode_pos=1,
+                        encoding_pos=3,
+                        errors=errors,
+                    )
+                    continue
+
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+                    if isinstance(node.func.value, ast.Name) and node.func.value.id in io_modules:
+                        _check_open_call_encoding(
+                            node,
+                            kwargs,
+                            rel=rel,
+                            label=f"{node.func.value.id}.open(...)",
+                            mode_pos=1,
+                            encoding_pos=3,
+                            errors=errors,
+                        )
+                    elif isinstance(node.func.value, ast.Name) and node.func.value.id in binary_open_modules:
                         continue
-                    encoding_expr = kwargs.get("encoding")
-                    if encoding_expr is None and len(node.args) >= 4:
-                        encoding_expr = node.args[3]
-                    if not _has_utf8_encoding(encoding_expr):
-                        errors.append(
-                            f"{rel}:{node.lineno}: text-mode `open(...)` must specify "
-                            '`encoding="utf-8"` for Windows CP1252 portability.'
+                    elif isinstance(node.func.value, ast.Name) and node.func.value.id in path_classes:
+                        _check_open_call_encoding(
+                            node,
+                            kwargs,
+                            rel=rel,
+                            label=f"{node.func.value.id}.open(...)",
+                            mode_pos=1,
+                            encoding_pos=3,
+                            errors=errors,
+                        )
+                    else:
+                        _check_open_call_encoding(
+                            node,
+                            kwargs,
+                            rel=rel,
+                            label=".open(...)",
+                            mode_pos=0,
+                            encoding_pos=2,
+                            errors=errors,
                         )
                     continue
 

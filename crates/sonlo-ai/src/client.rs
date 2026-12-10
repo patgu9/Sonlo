@@ -319,8 +319,9 @@ pub fn resolve_provider_endpoint_url(
     explicit_endpoint: Option<&str>,
     env_file: Option<&Path>,
 ) -> Result<String, AiError> {
-    let _ = (provider, explicit_endpoint, env_file);
-    Err(AiError::InvalidEndpoint("stub".into()))
+    resolve_provider_endpoint_url_with_lookup(provider, explicit_endpoint, env_file, |name| {
+        std::env::var(name).ok()
+    })
 }
 
 /// Deterministic variant of [`resolve_provider_endpoint_url`] accepting a custom environment
@@ -334,8 +335,31 @@ pub fn resolve_provider_endpoint_url_with_lookup<F>(
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let _ = (provider, explicit_endpoint, env_file, env_lookup);
-    Err(AiError::InvalidEndpoint("stub".into()))
+    let configured = explicit_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            crate::credentials::resolve_setting_with_lookup(
+                "SONLO_AI_ENDPOINT_URL",
+                env_file,
+                env_lookup,
+            )
+        });
+
+    let url = match configured {
+        Some(url) => url,
+        None if provider == AiProviderKind::GeminiLive => DEFAULT_LIVE_WS_URL.to_string(),
+        None => {
+            return Err(AiError::InvalidEndpoint(format!(
+                "refusing to default provider '{}' to Google Gemini endpoint; pass an explicit endpoint URL or set SONLO_AI_ENDPOINT_URL",
+                provider.as_str()
+            )));
+        }
+    };
+
+    validate_endpoint_url(&url)?;
+    Ok(url)
 }
 
 fn validate_endpoint_url(raw: &str) -> Result<Url, AiError> {
@@ -362,7 +386,7 @@ fn validate_endpoint_url(raw: &str) -> Result<Url, AiError> {
             };
             if !is_loopback {
                 return Err(AiError::InvalidEndpoint(
-                    "cleartext ws:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost)"
+                    "refusing cleartext ws:// for non-loopback host (only 127.0.0.1, ::1, and localhost are allowed)"
                         .into(),
                 ));
             }

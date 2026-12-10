@@ -1,4 +1,5 @@
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -324,5 +325,297 @@ fn ffi_app_event_debug_formatting_redacts_transcript_text() {
     assert!(
         rendered.contains("<redacted"),
         "FfiAppEvent Debug should explicitly indicate redaction: {rendered}"
+    );
+}
+
+async fn spawn_rejecting_ws_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind rejecting loopback server");
+    let addr = listener.local_addr().expect("rejecting local_addr");
+    let url = format!("ws://{addr}/ws");
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    url
+}
+
+fn mock_ffi_config(url: String) -> FfiSessionConfig {
+    FfiSessionConfig {
+        provider: "custom".into(),
+        model: Some("mock-live-model".into()),
+        endpoint_url: Some(url),
+        target_lang: "en".into(),
+        source_lang: Some("zh-CN".into()),
+        input_device: None,
+        aec_mode: "auto".into(),
+        monitor_speakers: false,
+        mock_local: true,
+    }
+}
+
+struct RestartOnErrorStopSink {
+    engine: Weak<NativeAppEngine>,
+    restart_cfg: FfiSessionConfig,
+    restart_sink: Arc<RecordingSink>,
+    recording: Arc<RecordingSink>,
+    restarted: AtomicBool,
+    restart_result: Mutex<Option<Result<(), FfiError>>>,
+    snapshot_on_stop: Mutex<Option<sonlo_ffi::FfiStateSnapshot>>,
+}
+
+impl NativeEventSink for RestartOnErrorStopSink {
+    fn on_event(&self, event: FfiAppEvent) {
+        let is_stopped = matches!(event, FfiAppEvent::SessionStopped { .. });
+        if is_stopped && !self.restarted.swap(true, Ordering::AcqRel) {
+            if let Some(engine) = self.engine.upgrade() {
+                let snap = engine.state_snapshot();
+                *self.snapshot_on_stop.lock().expect("snapshot_on_stop lock") = Some(snap);
+                let res = engine.start_session(
+                    self.restart_cfg.clone(),
+                    Zeroizing::new("mock-local-key".into()),
+                    Arc::clone(&self.restart_sink) as Arc<dyn NativeEventSink>,
+                );
+                *self.restart_result.lock().expect("restart_result lock") = Some(res);
+            }
+        }
+        self.recording.on_event(event);
+    }
+}
+
+struct ReentrantStopSink {
+    engine: Weak<NativeAppEngine>,
+    recording: Arc<RecordingSink>,
+    triggered: AtomicBool,
+    stop_result: Mutex<Option<Result<(), FfiError>>>,
+}
+
+impl NativeEventSink for ReentrantStopSink {
+    fn on_event(&self, event: FfiAppEvent) {
+        let should_stop = matches!(
+            event,
+            FfiAppEvent::SessionReady { .. } | FfiAppEvent::StateChanged { .. }
+        );
+        if should_stop && !self.triggered.swap(true, Ordering::AcqRel) {
+            if let Some(engine) = self.engine.upgrade() {
+                let res = engine.stop_session();
+                *self.stop_result.lock().expect("stop_result lock") = Some(res);
+            }
+        }
+        self.recording.on_event(event);
+    }
+}
+
+/// [TC-FFI-004] [FFI Boundary] [Lifecycle Restart]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
+    let good_url = spawn_mock_ws_server().await;
+    let bad_url = spawn_rejecting_ws_server().await;
+    let engine = Arc::new(NativeAppEngine::new().expect("create NativeAppEngine"));
+
+    // 1. Start -> SessionReady -> Stop -> Start -> SessionReady -> Stop
+    for _ in 0..2 {
+        let sink = Arc::new(RecordingSink::new());
+        engine
+            .start_session(
+                mock_ffi_config(good_url.clone()),
+                Zeroizing::new("mock-local-key".into()),
+                Arc::clone(&sink) as Arc<dyn NativeEventSink>,
+            )
+            .expect("start_session succeeds");
+        assert!(
+            sink.wait_for(Duration::from_secs(5), |evs| {
+                evs.iter()
+                    .any(|e| matches!(e, FfiAppEvent::SessionReady { .. }))
+            }),
+            "timed out waiting for SessionReady"
+        );
+        assert!(engine.state_snapshot().is_running);
+
+        engine.stop_session().expect("stop_session succeeds");
+        let stopped = engine.state_snapshot();
+        assert!(!stopped.is_running);
+        assert_eq!(stopped.state, TransportState::Disconnected);
+    }
+
+    // 2. Natural error exit clears Running slot and snapshot BEFORE emitting Error/SessionStopped,
+    // allowing immediate restart from the SessionStopped callback without stale overwrite or self-join.
+    let err_recording = Arc::new(RecordingSink::new());
+    let restart_sink = Arc::new(RecordingSink::new());
+    let err_sink = Arc::new(RestartOnErrorStopSink {
+        engine: Arc::downgrade(&engine),
+        restart_cfg: mock_ffi_config(good_url),
+        restart_sink: Arc::clone(&restart_sink),
+        recording: Arc::clone(&err_recording),
+        restarted: AtomicBool::new(false),
+        restart_result: Mutex::new(None),
+        snapshot_on_stop: Mutex::new(None),
+    });
+
+    engine
+        .start_session(
+            mock_ffi_config(bad_url),
+            Zeroizing::new("mock-local-key".into()),
+            Arc::clone(&err_sink) as Arc<dyn NativeEventSink>,
+        )
+        .expect("start_session with failing endpoint succeeds to spawn");
+
+    assert!(
+        err_recording.wait_for(Duration::from_secs(5), |evs| {
+            evs.iter().any(|e| matches!(e, FfiAppEvent::Error { .. }))
+                && evs
+                    .iter()
+                    .any(|e| matches!(e, FfiAppEvent::SessionStopped { .. }))
+        }),
+        "timed out waiting for natural error exit events"
+    );
+
+    let snap_on_stop = err_sink
+        .snapshot_on_stop
+        .lock()
+        .expect("snapshot_on_stop lock")
+        .clone()
+        .expect("expected snapshot captured in SessionStopped callback");
+    assert!(
+        !snap_on_stop.is_running,
+        "snapshot must already report is_running == false when SessionStopped fires: {snap_on_stop:?}"
+    );
+    assert_eq!(snap_on_stop.state, TransportState::Disconnected);
+
+    let restart_res = err_sink
+        .restart_result
+        .lock()
+        .expect("restart_result lock")
+        .clone()
+        .expect("expected restart result from SessionStopped callback");
+    assert_eq!(
+        restart_res,
+        Ok(()),
+        "restarting inside SessionStopped after natural error exit must succeed: {restart_res:?}"
+    );
+
+    assert!(
+        restart_sink.wait_for(Duration::from_secs(5), |evs| {
+            evs.iter()
+                .any(|e| matches!(e, FfiAppEvent::SessionReady { .. }))
+        }),
+        "timed out waiting for restarted session to become ready"
+    );
+    assert!(engine.state_snapshot().is_running);
+
+    engine
+        .stop_session()
+        .expect("stop restarted session succeeds");
+    let final_snap = engine.state_snapshot();
+    assert!(!final_snap.is_running);
+    assert_eq!(final_snap.state, TransportState::Disconnected);
+}
+
+/// [TC-FFI-005] [FFI Boundary] [Reentrant Callback Safety]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
+    let url = spawn_mock_ws_server().await;
+    let engine = Arc::new(NativeAppEngine::new().expect("create NativeAppEngine"));
+    let recording = Arc::new(RecordingSink::new());
+    let sink = Arc::new(ReentrantStopSink {
+        engine: Arc::downgrade(&engine),
+        recording: Arc::clone(&recording),
+        triggered: AtomicBool::new(false),
+        stop_result: Mutex::new(None),
+    });
+
+    engine
+        .start_session(
+            mock_ffi_config(url.clone()),
+            Zeroizing::new("mock-local-key".into()),
+            Arc::clone(&sink) as Arc<dyn NativeEventSink>,
+        )
+        .expect("start_session succeeds");
+
+    assert!(
+        recording.wait_for(Duration::from_secs(5), |evs| {
+            evs.iter()
+                .any(|e| matches!(e, FfiAppEvent::SessionStopped { .. }))
+        }),
+        "timed out waiting for SessionStopped after re-entrant stop_session"
+    );
+
+    let reentrant_res = sink
+        .stop_result
+        .lock()
+        .expect("stop_result lock")
+        .clone()
+        .expect("re-entrant stop_session should have completed without panicking");
+    assert_eq!(
+        reentrant_res,
+        Ok(()),
+        "re-entrant stop_session must succeed without panic or lock poisoning: {reentrant_res:?}"
+    );
+
+    let snap = engine.state_snapshot();
+    assert!(!snap.is_running);
+    assert_eq!(snap.state, TransportState::Disconnected);
+
+    // Engine must remain usable after a re-entrant stop.
+    let second_sink = Arc::new(RecordingSink::new());
+    engine
+        .start_session(
+            mock_ffi_config(url),
+            Zeroizing::new("mock-local-key".into()),
+            Arc::clone(&second_sink) as Arc<dyn NativeEventSink>,
+        )
+        .expect("engine remains startable after re-entrant stop");
+    assert!(
+        second_sink.wait_for(Duration::from_secs(5), |evs| {
+            evs.iter()
+                .any(|e| matches!(e, FfiAppEvent::SessionReady { .. }))
+        }),
+        "timed out waiting for second SessionReady"
+    );
+    engine
+        .stop_session()
+        .expect("external stop_session succeeds after re-entrant stop");
+}
+
+/// [TC-FFI-006] [FFI Boundary] [Privacy Redaction]
+#[test]
+fn ffi_session_config_debug_redacts_endpoint_url_secret() {
+    let cfg = FfiSessionConfig {
+        provider: "custom".into(),
+        model: Some("live-model".into()),
+        endpoint_url: Some("wss://proxy.example.invalid/ws?api_key=super-secret-token-9876".into()),
+        target_lang: "en".into(),
+        source_lang: Some("zh-CN".into()),
+        input_device: None,
+        aec_mode: "auto".into(),
+        monitor_speakers: false,
+        mock_local: false,
+    };
+    let rendered = format!("{cfg:?}");
+    assert!(
+        !rendered.contains("super-secret-token-9876"),
+        "FfiSessionConfig Debug leaked endpoint_url secret: {rendered}"
+    );
+    assert!(
+        !rendered.contains("proxy.example.invalid"),
+        "FfiSessionConfig Debug leaked endpoint_url host: {rendered}"
+    );
+    assert!(
+        rendered.contains("<redacted>"),
+        "FfiSessionConfig Debug should explicitly show <redacted>: {rendered}"
+    );
+
+    let cfg_none = FfiSessionConfig {
+        endpoint_url: None,
+        ..cfg
+    };
+    let rendered_none = format!("{cfg_none:?}");
+    assert!(
+        rendered_none.contains("endpoint_url: None"),
+        "FfiSessionConfig Debug should show None when endpoint_url is absent: {rendered_none}"
     );
 }

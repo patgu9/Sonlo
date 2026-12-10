@@ -17,11 +17,13 @@ Replaces unstructured prose rules with deterministic CI checks:
   8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
   10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
+  11. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -516,6 +518,130 @@ def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
         )
 
 
+SUBPROCESS_TEXT_FUNCS = frozenset({"run", "Popen", "check_output", "check_call"})
+UTF8_ENCODING_NAMES = frozenset({"utf-8", "utf8", "utf-8-sig"})
+
+
+def _has_utf8_encoding(expr: ast.expr | None) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, ast.Constant):
+        if not isinstance(expr.value, str):
+            return False
+        return expr.value.strip().lower().replace("_", "-") in UTF8_ENCODING_NAMES
+    return True
+
+
+def _is_falsy_constant(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Constant) and (expr.value is False or expr.value is None)
+
+
+def check_windows_portability(root: Path, errors: list[str]) -> None:
+    for subdir in ("scripts", "tests"):
+        base = root / subdir
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            rel = py_file.relative_to(root).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+
+            subprocess_modules: set[str] = set()
+            imported_subprocess_fns: dict[str, str] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "subprocess":
+                            subprocess_modules.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                    for alias in node.names:
+                        if alias.name == "*":
+                            for fn_name in SUBPROCESS_TEXT_FUNCS:
+                                imported_subprocess_fns[fn_name] = fn_name
+                        elif alias.name in SUBPROCESS_TEXT_FUNCS:
+                            imported_subprocess_fns[alias.asname or alias.name] = alias.name
+
+            calls = sorted(
+                (node for node in ast.walk(tree) if isinstance(node, ast.Call)),
+                key=lambda node: (node.lineno, node.col_offset),
+            )
+            for node in calls:
+                kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+
+                # 1. subprocess.{run,Popen,check_output,check_call} in text mode
+                call_name: str | None = None
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in subprocess_modules
+                    and node.func.attr in SUBPROCESS_TEXT_FUNCS
+                ):
+                    call_name = f"{node.func.value.id}.{node.func.attr}"
+                elif isinstance(node.func, ast.Name) and node.func.id in imported_subprocess_fns:
+                    call_name = node.func.id
+
+                if call_name is not None:
+                    text_mode = any(
+                        key in kwargs and not _is_falsy_constant(kwargs[key]) for key in ("text", "universal_newlines")
+                    )
+                    if text_mode and not _has_utf8_encoding(kwargs.get("encoding")):
+                        errors.append(
+                            f"{rel}:{node.lineno}: `{call_name}(..., text=True)` must specify "
+                            '`encoding="utf-8"` so Windows CP1252 locales never raise `UnicodeDecodeError`.'
+                        )
+                    continue
+
+                # 2. Builtin open(...) in text mode
+                if isinstance(node.func, ast.Name) and node.func.id == "open":
+                    mode_expr = kwargs.get("mode")
+                    if mode_expr is None and len(node.args) >= 2:
+                        mode_expr = node.args[1]
+                    if (
+                        isinstance(mode_expr, ast.Constant)
+                        and isinstance(mode_expr.value, str)
+                        and "b" in mode_expr.value
+                    ):
+                        continue
+                    encoding_expr = kwargs.get("encoding")
+                    if encoding_expr is None and len(node.args) >= 4:
+                        encoding_expr = node.args[3]
+                    if not _has_utf8_encoding(encoding_expr):
+                        errors.append(
+                            f"{rel}:{node.lineno}: text-mode `open(...)` must specify "
+                            '`encoding="utf-8"` for Windows CP1252 portability.'
+                        )
+                    continue
+
+                # 3. Path.read_text(...) / Path.write_text(...)
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "write_text"):
+                    attr = node.func.attr
+                    encoding_expr = kwargs.get("encoding")
+                    if encoding_expr is None:
+                        if attr == "read_text" and len(node.args) >= 1:
+                            encoding_expr = node.args[0]
+                        elif attr == "write_text" and len(node.args) >= 2:
+                            encoding_expr = node.args[1]
+                    if not _has_utf8_encoding(encoding_expr):
+                        errors.append(
+                            f"{rel}:{node.lineno}: `.{attr}(...)` must specify "
+                            '`encoding="utf-8"` for Windows CP1252 portability.'
+                        )
+
+    rustfmt_toml = root / "rustfmt.toml"
+    if rustfmt_toml.is_file() and re.search(
+        r'(?m)^\s*newline_style\s*=\s*"Unix"\s*(?:#.*)?$', rustfmt_toml.read_text(encoding="utf-8")
+    ):
+        gitattributes = root / ".gitattributes"
+        has_lf_rule = False
+        if gitattributes.is_file():
+            attr_text = gitattributes.read_text(encoding="utf-8")
+            has_lf_rule = bool(re.search(r"(?m)^\s*(?:\*|\*\.rs)\s+.*\beol=lf\b", attr_text))
+        if not has_lf_rule:
+            errors.append(
+                'rustfmt.toml: `newline_style = "Unix"` requires `.gitattributes` to enforce `eol=lf` '
+                "(e.g. `* text=auto eol=lf`) so Windows `core.autocrlf=true` checkouts do not break `cargo fmt --check`."
+            )
+
+
 def check_rt_audio_callbacks(root: Path, errors: list[str]) -> None:
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root)
@@ -673,6 +799,7 @@ def main() -> int:
         "suppressions": check_prod_lint_suppressions,
         "rt_callbacks": check_rt_audio_callbacks,
         "cpal_host": check_cpal_host_isolation,
+        "portability": check_windows_portability,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

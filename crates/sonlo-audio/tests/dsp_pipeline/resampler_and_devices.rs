@@ -1,7 +1,8 @@
 use std::f32::consts::PI;
 
 use sonlo_audio::devices::{
-    extract_channel_zero, qualify_input_devices, AudioDeviceInfo, DeviceQualificationError,
+    enumerate_cpal_input_devices, extract_channel_zero, inspect_default_output_device,
+    qualify_input_devices, AudioDeviceInfo, DeviceQualificationError,
 };
 use sonlo_audio::manifest::load_device_manifest;
 use sonlo_audio::resampler::StreamingMonoResampler;
@@ -101,4 +102,31 @@ fn device_manifest_excludes_self_mirror_and_aggregate_loopback_and_picks_ch0() {
     let inverted_stereo = vec![0.5_f32, -0.5, 0.4, -0.4, 0.3, -0.3];
     let mono = extract_channel_zero(&inverted_stereo, 2);
     assert_eq!(mono, vec![0.5_f32, 0.4, 0.3]);
+}
+
+/// [TC-AUD-047] Device enumeration stays safe after an earlier enumerating thread exits and across concurrent callers.
+#[test]
+fn device_enumeration_across_exited_and_concurrent_threads_stays_safe() {
+    let first = std::thread::spawn(|| {
+        let _inputs = enumerate_cpal_input_devices();
+        let _output = inspect_default_output_device();
+    });
+    first
+        .join()
+        .expect("initial device enumeration thread should not panic");
+
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let _inputs = enumerate_cpal_input_devices();
+                let _output = inspect_default_output_device();
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle
+            .join()
+            .expect("concurrent device enumeration thread should not panic");
+    }
 }

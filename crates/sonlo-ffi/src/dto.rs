@@ -73,7 +73,7 @@ pub struct FfiPreflightReport {
 /// Session launch configuration passed from native shells.
 ///
 /// API keys are passed separately as `Zeroizing<String>` to prevent accidental serialization or logging.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiSessionConfig {
     pub provider: String,
     pub model: Option<String>,
@@ -84,6 +84,23 @@ pub struct FfiSessionConfig {
     pub aec_mode: String,
     pub monitor_speakers: bool,
     pub mock_local: bool,
+}
+
+impl fmt::Debug for FfiSessionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
+        f.debug_struct("FfiSessionConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("endpoint_url", &redacted_endpoint)
+            .field("target_lang", &self.target_lang)
+            .field("source_lang", &self.source_lang)
+            .field("input_device", &self.input_device)
+            .field("aec_mode", &self.aec_mode)
+            .field("monitor_speakers", &self.monitor_speakers)
+            .field("mock_local", &self.mock_local)
+            .finish()
+    }
 }
 
 /// Observable runtime snapshot polled by native UI shells.

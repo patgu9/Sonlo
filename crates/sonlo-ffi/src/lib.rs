@@ -8,7 +8,7 @@
 pub mod dto;
 
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -35,21 +35,86 @@ pub use dto::{
 };
 
 /// Callback sink implemented by native UI hosts to receive session lifecycle events.
+///
+/// # Threading and Re-entrancy Contract
+///
+/// [`NativeEventSink::on_event`] executes synchronously on the dedicated `sonlo-ffi` session OS
+/// thread. Native UI hosts should dispatch UI updates asynchronously onto the main/UI thread and
+/// must avoid synchronously blocking on the main thread while another caller on the main thread
+/// may be waiting inside [`NativeAppEngine::stop_session`]. Re-entrant calls into
+/// [`NativeAppEngine::stop_session`] from inside `on_event` are non-blocking and safe (they signal
+/// stop without self-joining). On natural session exit or startup error, the engine clears the
+/// active session slot and updates [`NativeAppEngine::state_snapshot`] to `is_running == false`
+/// before delivering the final [`FfiAppEvent::Error`] / [`FfiAppEvent::SessionStopped`] events.
 pub trait NativeEventSink: Send + Sync {
     /// Invoked whenever the active session emits a state, transcript, or lifecycle event.
     fn on_event(&self, event: FfiAppEvent);
 }
 
-struct ActiveSessionHandle {
-    tx_cmd: mpsc::Sender<SessionCommand>,
-    join: Option<JoinHandle<()>>,
+enum SessionSlot {
+    Idle,
+    Running {
+        session_id: u64,
+        tx_cmd: mpsc::Sender<SessionCommand>,
+        thread_id: ThreadId,
+        join: Option<JoinHandle<()>>,
+    },
+    Stopping {
+        session_id: u64,
+        self_stopping: bool,
+    },
+}
+
+struct EngineSlotState {
+    next_session_id: u64,
+    slot: SessionSlot,
+}
+
+struct TrackedSnapshot {
+    session_id: u64,
+    snapshot: FfiStateSnapshot,
+}
+
+struct StoppingSlotGuard<'a> {
+    active: &'a Mutex<EngineSlotState>,
+    snapshot: &'a Mutex<TrackedSnapshot>,
+    session_id: u64,
+}
+
+impl Drop for StoppingSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            if matches!(
+                guard.slot,
+                SessionSlot::Stopping {
+                    session_id,
+                    self_stopping: false,
+                } if session_id == self.session_id
+            ) {
+                guard.slot = SessionSlot::Idle;
+            }
+        }
+        let _ = update_stopped_snapshot(self.snapshot, self.session_id, None);
+    }
+}
+
+struct SessionThreadExitGuard {
+    active: Arc<Mutex<EngineSlotState>>,
+    snapshot: Arc<Mutex<TrackedSnapshot>>,
+    session_id: u64,
+}
+
+impl Drop for SessionThreadExitGuard {
+    fn drop(&mut self) {
+        let _ = finalize_session_exit(&self.active, &self.snapshot, self.session_id, None);
+    }
 }
 
 /// Thread-safe application engine wrapping `sonlo-runtime` on a dedicated session OS thread.
 pub struct NativeAppEngine {
     manifest: DeviceManifest,
-    active: Mutex<Option<ActiveSessionHandle>>,
-    snapshot: Arc<Mutex<FfiStateSnapshot>>,
+    active: Arc<Mutex<EngineSlotState>>,
+    snapshot: Arc<Mutex<TrackedSnapshot>>,
 }
 
 impl NativeAppEngine {
@@ -58,13 +123,19 @@ impl NativeAppEngine {
         let manifest = load_device_manifest().map_err(|e| FfiError::Audio(e.to_string()))?;
         Ok(Self {
             manifest,
-            active: Mutex::new(None),
-            snapshot: Arc::new(Mutex::new(FfiStateSnapshot {
-                state: TransportState::Disconnected,
-                state_label: TransportState::Disconnected.canonical_label().to_string(),
-                target_lang: String::new(),
-                is_running: false,
-                turns_completed: 0,
+            active: Arc::new(Mutex::new(EngineSlotState {
+                next_session_id: 1,
+                slot: SessionSlot::Idle,
+            })),
+            snapshot: Arc::new(Mutex::new(TrackedSnapshot {
+                session_id: 0,
+                snapshot: FfiStateSnapshot {
+                    state: TransportState::Disconnected,
+                    state_label: TransportState::Disconnected.canonical_label().to_string(),
+                    target_lang: String::new(),
+                    is_running: false,
+                    turns_completed: 0,
+                },
             })),
         })
     }
@@ -232,78 +303,147 @@ impl NativeAppEngine {
             auto_exit_after_turns: None,
         };
 
-        let mut active_guard = self
-            .active
-            .lock()
-            .map_err(|_| FfiError::Runtime("engine session lock poisoned".into()))?;
-        if let Some(existing) = active_guard.as_mut() {
-            if !existing.tx_cmd.is_closed() {
-                return Err(FfiError::AlreadyRunning);
-            }
-            if let Some(handle) = existing.join.take() {
-                let _ = handle.join();
-            }
-            *active_guard = None;
-        }
+        loop {
+            let mut active_guard = self
+                .active
+                .lock()
+                .map_err(|_| FfiError::Runtime("engine session lock poisoned".into()))?;
+            match &active_guard.slot {
+                SessionSlot::Idle => {
+                    let session_id = active_guard.next_session_id;
+                    active_guard.next_session_id = active_guard.next_session_id.wrapping_add(1);
+                    let (tx_cmd, rx_cmd) = mpsc::channel::<SessionCommand>(128);
+                    let active_ref = Arc::clone(&self.active);
+                    let snapshot_ref = Arc::clone(&self.snapshot);
 
-        let (tx_cmd, rx_cmd) = mpsc::channel::<SessionCommand>(128);
-        if let Ok(mut snap) = self.snapshot.lock() {
-            snap.state = TransportState::Connecting;
-            snap.state_label = TransportState::Connecting.canonical_label().to_string();
-            snap.target_lang = normalized_lang;
-            snap.is_running = true;
-            snap.turns_completed = 0;
-        }
+                    let join = std::thread::Builder::new()
+                        .name("sonlo-ffi-session".into())
+                        .spawn(move || {
+                            // Synchronize with `start_session` publishing `SessionSlot::Running`
+                            // and initializing `TrackedSnapshot` for `session_id`.
+                            drop(active_ref.lock());
+                            let _exit_guard = SessionThreadExitGuard {
+                                active: Arc::clone(&active_ref),
+                                snapshot: Arc::clone(&snapshot_ref),
+                                session_id,
+                            };
 
-        let snapshot_ref = Arc::clone(&self.snapshot);
-        let join = std::thread::Builder::new()
-            .name("sonlo-ffi-session".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        let turns = update_stopped_snapshot(&snapshot_ref, None);
-                        sink.on_event(FfiAppEvent::Error {
-                            message: format!("failed to initialize session runtime: {err}"),
-                        });
-                        sink.on_event(FfiAppEvent::SessionStopped {
-                            turns_completed: turns,
-                        });
-                        return;
+                            let rt = match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(rt) => rt,
+                                Err(err) => {
+                                    let turns = finalize_session_exit(
+                                        &active_ref,
+                                        &snapshot_ref,
+                                        session_id,
+                                        None,
+                                    );
+                                    sink.on_event(FfiAppEvent::Error {
+                                        message: format!(
+                                            "failed to initialize session runtime: {err}"
+                                        ),
+                                    });
+                                    sink.on_event(FfiAppEvent::SessionStopped {
+                                        turns_completed: turns,
+                                    });
+                                    return;
+                                }
+                            };
+
+                            let result = rt.block_on(run_session(session_cfg, rx_cmd, |ev| {
+                                forward_runtime_event(ev, &snapshot_ref, session_id, sink.as_ref());
+                            }));
+                            drop(rt);
+
+                            match result {
+                                Ok(report) => {
+                                    let turns = finalize_session_exit(
+                                        &active_ref,
+                                        &snapshot_ref,
+                                        session_id,
+                                        Some(report.turns_completed),
+                                    );
+                                    sink.on_event(FfiAppEvent::SessionStopped {
+                                        turns_completed: turns,
+                                    });
+                                }
+                                Err(err) => {
+                                    let turns = finalize_session_exit(
+                                        &active_ref,
+                                        &snapshot_ref,
+                                        session_id,
+                                        None,
+                                    );
+                                    sink.on_event(FfiAppEvent::Error {
+                                        message: err.to_string(),
+                                    });
+                                    sink.on_event(FfiAppEvent::SessionStopped {
+                                        turns_completed: turns,
+                                    });
+                                }
+                            }
+                        })
+                        .map_err(|e| {
+                            FfiError::Runtime(format!("failed to spawn session thread: {e}"))
+                        })?;
+
+                    if let Ok(mut tracked) = self.snapshot.lock() {
+                        tracked.session_id = session_id;
+                        tracked.snapshot = FfiStateSnapshot {
+                            state: TransportState::Connecting,
+                            state_label: TransportState::Connecting.canonical_label().to_string(),
+                            target_lang: normalized_lang,
+                            is_running: true,
+                            turns_completed: 0,
+                        };
                     }
-                };
 
-                let result = rt.block_on(run_session(session_cfg, rx_cmd, |ev| {
-                    forward_runtime_event(ev, &snapshot_ref, sink.as_ref());
-                }));
-
-                match result {
-                    Ok(report) => {
-                        let _ =
-                            update_stopped_snapshot(&snapshot_ref, Some(report.turns_completed));
-                    }
-                    Err(err) => {
-                        let turns = update_stopped_snapshot(&snapshot_ref, None);
-                        sink.on_event(FfiAppEvent::Error {
-                            message: err.to_string(),
-                        });
-                        sink.on_event(FfiAppEvent::SessionStopped {
-                            turns_completed: turns,
-                        });
+                    let thread_id = join.thread().id();
+                    active_guard.slot = SessionSlot::Running {
+                        session_id,
+                        tx_cmd,
+                        thread_id,
+                        join: Some(join),
+                    };
+                    drop(active_guard);
+                    return Ok(());
+                }
+                SessionSlot::Stopping { .. } => return Err(FfiError::AlreadyRunning),
+                SessionSlot::Running { tx_cmd, .. } if !tx_cmd.is_closed() => {
+                    return Err(FfiError::AlreadyRunning);
+                }
+                SessionSlot::Running { .. } => {
+                    let prev = std::mem::replace(&mut active_guard.slot, SessionSlot::Idle);
+                    if let SessionSlot::Running {
+                        session_id,
+                        thread_id,
+                        mut join,
+                        ..
+                    } = prev
+                    {
+                        if thread_id == std::thread::current().id() {
+                            drop(join);
+                        } else {
+                            active_guard.slot = SessionSlot::Stopping {
+                                session_id,
+                                self_stopping: false,
+                            };
+                            drop(active_guard);
+                            let _guard = StoppingSlotGuard {
+                                active: &self.active,
+                                snapshot: &self.snapshot,
+                                session_id,
+                            };
+                            if let Some(handle) = join.take() {
+                                let _ = handle.join();
+                            }
+                        }
                     }
                 }
-            })
-            .map_err(|e| FfiError::Runtime(format!("failed to spawn session thread: {e}")))?;
-
-        *active_guard = Some(ActiveSessionHandle {
-            tx_cmd,
-            join: Some(join),
-        });
-        drop(active_guard);
-        Ok(())
+            }
+        }
     }
 
     fn send_command(&self, cmd: SessionCommand) -> Result<(), FfiError> {
@@ -311,10 +451,10 @@ impl NativeAppEngine {
             .active
             .lock()
             .map_err(|_| FfiError::Runtime("engine session lock poisoned".into()))?;
-        let Some(handle) = active_guard.as_ref() else {
+        let SessionSlot::Running { tx_cmd, .. } = &active_guard.slot else {
             return Err(FfiError::NotRunning);
         };
-        match handle.tx_cmd.try_send(cmd) {
+        match tx_cmd.try_send(cmd) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(FfiError::NotRunning),
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -347,22 +487,51 @@ impl NativeAppEngine {
     }
 
     /// Gracefully stops the active session and joins its dedicated OS thread.
+    ///
+    /// When called re-entrantly from inside a [`NativeEventSink`] callback on the session thread,
+    /// signals stop without self-joining so the session thread exits cleanly.
     pub fn stop_session(&self) -> Result<(), FfiError> {
         let mut active_guard = self
             .active
             .lock()
             .map_err(|_| FfiError::Runtime("engine session lock poisoned".into()))?;
-        let Some(mut handle) = active_guard.take() else {
+        if !matches!(active_guard.slot, SessionSlot::Running { .. }) {
             return Err(FfiError::NotRunning);
+        }
+        let prev = std::mem::replace(&mut active_guard.slot, SessionSlot::Idle);
+        let SessionSlot::Running {
+            session_id,
+            tx_cmd,
+            thread_id,
+            mut join,
+        } = prev
+        else {
+            return Err(FfiError::NotRunning);
+        };
+
+        let is_self = thread_id == std::thread::current().id();
+        active_guard.slot = SessionSlot::Stopping {
+            session_id,
+            self_stopping: is_self,
         };
         drop(active_guard);
 
-        let _ = handle.tx_cmd.try_send(SessionCommand::Stop);
-        drop(handle.tx_cmd);
-        if let Some(join) = handle.join.take() {
-            let _ = join.join();
+        let _ = tx_cmd.try_send(SessionCommand::Stop);
+        drop(tx_cmd);
+
+        if is_self {
+            drop(join);
+            return Ok(());
         }
-        let _ = update_stopped_snapshot(&self.snapshot, None);
+
+        let _guard = StoppingSlotGuard {
+            active: &self.active,
+            snapshot: &self.snapshot,
+            session_id,
+        };
+        if let Some(handle) = join.take() {
+            let _ = handle.join();
+        }
         Ok(())
     }
 
@@ -376,59 +545,129 @@ impl NativeAppEngine {
                 is_running: false,
                 turns_completed: 0,
             },
-            |guard| guard.clone(),
+            |guard| guard.snapshot.clone(),
         )
     }
 }
 
 impl Drop for NativeAppEngine {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
-            if let Some(mut handle) = guard.take() {
-                let _ = handle.tx_cmd.try_send(SessionCommand::Stop);
-                drop(handle.tx_cmd);
-                if let Some(join) = handle.join.take() {
-                    let _ = join.join();
+        let extracted = if let Ok(mut guard) = self.active.lock() {
+            if matches!(guard.slot, SessionSlot::Running { .. }) {
+                let prev = std::mem::replace(&mut guard.slot, SessionSlot::Idle);
+                if let SessionSlot::Running {
+                    session_id,
+                    tx_cmd,
+                    thread_id,
+                    join,
+                } = prev
+                {
+                    let is_self = thread_id == std::thread::current().id();
+                    guard.slot = SessionSlot::Stopping {
+                        session_id,
+                        self_stopping: is_self,
+                    };
+                    Some((session_id, tx_cmd, is_self, join))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((session_id, tx_cmd, is_self, mut join)) = extracted {
+            let _ = tx_cmd.try_send(SessionCommand::Stop);
+            drop(tx_cmd);
+            if is_self {
+                drop(join);
+            } else {
+                let _guard = StoppingSlotGuard {
+                    active: &self.active,
+                    snapshot: &self.snapshot,
+                    session_id,
+                };
+                if let Some(handle) = join.take() {
+                    let _ = handle.join();
                 }
             }
         }
     }
 }
 
-fn update_stopped_snapshot(
-    snapshot: &Mutex<FfiStateSnapshot>,
+fn finalize_session_exit(
+    active: &Mutex<EngineSlotState>,
+    snapshot: &Mutex<TrackedSnapshot>,
+    session_id: u64,
     turns_completed: Option<usize>,
 ) -> usize {
-    if let Ok(mut snap) = snapshot.lock() {
-        snap.state = TransportState::Disconnected;
-        snap.state_label = TransportState::Disconnected.canonical_label().to_string();
-        snap.is_running = false;
-        if let Some(turns) = turns_completed {
-            snap.turns_completed = turns;
+    if let Ok(mut guard) = active.lock() {
+        let should_clear = matches!(
+            guard.slot,
+            SessionSlot::Running { session_id: id, .. }
+                | SessionSlot::Stopping {
+                    session_id: id,
+                    self_stopping: true,
+                }
+                if id == session_id
+        );
+        if should_clear {
+            guard.slot = SessionSlot::Idle;
         }
-        snap.turns_completed
-    } else {
-        turns_completed.unwrap_or(0)
     }
+    update_stopped_snapshot(snapshot, session_id, turns_completed)
+}
+
+fn update_stopped_snapshot(
+    snapshot: &Mutex<TrackedSnapshot>,
+    session_id: u64,
+    turns_completed: Option<usize>,
+) -> usize {
+    if let Ok(mut tracked) = snapshot.lock() {
+        if tracked.session_id == session_id {
+            tracked.snapshot.state = TransportState::Disconnected;
+            tracked.snapshot.state_label =
+                TransportState::Disconnected.canonical_label().to_string();
+            tracked.snapshot.is_running = false;
+            if let Some(turns) = turns_completed {
+                tracked.snapshot.turns_completed = turns;
+            }
+            return tracked.snapshot.turns_completed;
+        }
+    }
+    turns_completed.unwrap_or(0)
 }
 
 fn emit_state_changed(
-    snapshot: &Mutex<FfiStateSnapshot>,
+    snapshot: &Mutex<TrackedSnapshot>,
+    session_id: u64,
     sink: &dyn NativeEventSink,
     state: TransportState,
     target_lang_override: Option<&str>,
     turns_override: Option<usize>,
 ) {
-    let (target_lang, state_label) = if let Ok(mut snap) = snapshot.lock() {
-        snap.state = state;
-        snap.state_label = state.canonical_label().to_string();
-        if let Some(lang) = target_lang_override {
-            snap.target_lang = lang.to_string();
+    let (target_lang, state_label) = if let Ok(mut tracked) = snapshot.lock() {
+        if tracked.session_id == session_id {
+            tracked.snapshot.state = state;
+            tracked.snapshot.state_label = state.canonical_label().to_string();
+            if let Some(lang) = target_lang_override {
+                tracked.snapshot.target_lang = lang.to_string();
+            }
+            if let Some(turns) = turns_override {
+                tracked.snapshot.turns_completed = turns;
+            }
+            (
+                tracked.snapshot.target_lang.clone(),
+                tracked.snapshot.state_label.clone(),
+            )
+        } else {
+            (
+                target_lang_override.unwrap_or_default().to_string(),
+                state.canonical_label().to_string(),
+            )
         }
-        if let Some(turns) = turns_override {
-            snap.turns_completed = turns;
-        }
-        (snap.target_lang.clone(), snap.state_label.clone())
     } else {
         (
             target_lang_override.unwrap_or_default().to_string(),
@@ -444,16 +683,19 @@ fn emit_state_changed(
 
 fn forward_runtime_event(
     event: SessionEvent,
-    snapshot: &Mutex<FfiStateSnapshot>,
+    snapshot: &Mutex<TrackedSnapshot>,
+    session_id: u64,
     sink: &dyn NativeEventSink,
 ) {
     match event {
         SessionEvent::StartupReady(info) => {
-            if let Ok(mut snap) = snapshot.lock() {
-                snap.state = info.initial_state;
-                snap.state_label = info.initial_state.canonical_label().to_string();
-                snap.target_lang.clone_from(&info.target_lang);
-                snap.is_running = true;
+            if let Ok(mut tracked) = snapshot.lock() {
+                if tracked.session_id == session_id {
+                    tracked.snapshot.state = info.initial_state;
+                    tracked.snapshot.state_label = info.initial_state.canonical_label().to_string();
+                    tracked.snapshot.target_lang.clone_from(&info.target_lang);
+                    tracked.snapshot.is_running = true;
+                }
             }
             sink.on_event(FfiAppEvent::SessionReady {
                 target_lang: info.target_lang.clone(),
@@ -462,6 +704,7 @@ fn forward_runtime_event(
             });
             emit_state_changed(
                 snapshot,
+                session_id,
                 sink,
                 info.initial_state,
                 Some(&info.target_lang),
@@ -471,7 +714,7 @@ fn forward_runtime_event(
         SessionEvent::StateChanged {
             state, target_lang, ..
         } => {
-            emit_state_changed(snapshot, sink, state, Some(&target_lang), None);
+            emit_state_changed(snapshot, session_id, sink, state, Some(&target_lang), None);
         }
         SessionEvent::LanguageSwitching { target_lang, .. } => {
             sink.on_event(FfiAppEvent::LanguageChanged {
@@ -484,7 +727,7 @@ fn forward_runtime_event(
                 target_lang: target_lang.clone(),
                 ready: true,
             });
-            emit_state_changed(snapshot, sink, state, Some(&target_lang), None);
+            emit_state_changed(snapshot, session_id, sink, state, Some(&target_lang), None);
         }
         SessionEvent::LanguageSwitchRejected { reason, .. }
         | SessionEvent::PttStartRejected { reason } => {
@@ -508,44 +751,46 @@ fn forward_runtime_event(
         SessionEvent::TurnDraining { state, .. }
         | SessionEvent::SilentDiscard { state }
         | SessionEvent::PassthroughReleased { state } => {
-            emit_state_changed(snapshot, sink, state, None, None);
+            emit_state_changed(snapshot, session_id, sink, state, None, None);
         }
         SessionEvent::TurnCompleted {
             turn_gen,
             turns_completed,
             state,
         } => {
-            emit_state_changed(snapshot, sink, state, None, Some(turns_completed));
+            emit_state_changed(
+                snapshot,
+                session_id,
+                sink,
+                state,
+                None,
+                Some(turns_completed),
+            );
             sink.on_event(FfiAppEvent::TurnCompleted {
                 turn_gen,
                 turns_completed,
             });
         }
         SessionEvent::ConnectionDegraded { state, reason, .. } => {
-            emit_state_changed(snapshot, sink, state, None, None);
+            emit_state_changed(snapshot, session_id, sink, state, None, None);
             sink.on_event(FfiAppEvent::ConnectionStatus {
                 degraded: true,
                 message: reason,
             });
         }
         SessionEvent::ConnectionRecovered { state } => {
-            emit_state_changed(snapshot, sink, state, None, None);
+            emit_state_changed(snapshot, session_id, sink, state, None, None);
             sink.on_event(FfiAppEvent::ConnectionStatus {
                 degraded: false,
                 message: "reconnected".to_string(),
             });
         }
         SessionEvent::ScreenLockForcedRelease { state } => {
-            emit_state_changed(snapshot, sink, state, None, None);
+            emit_state_changed(snapshot, session_id, sink, state, None, None);
             sink.on_event(FfiAppEvent::ScreenLockReleased { state });
         }
-        SessionEvent::SessionStopped {
-            turns_completed, ..
-        } => {
-            let _ = update_stopped_snapshot(snapshot, Some(turns_completed));
-            sink.on_event(FfiAppEvent::SessionStopped { turns_completed });
-        }
-        SessionEvent::InputModeChanged { .. }
+        SessionEvent::SessionStopped { .. }
+        | SessionEvent::InputModeChanged { .. }
         | SessionEvent::FirstAudioLatency { .. }
         | SessionEvent::QueuedTurnUnblocked { .. }
         | SessionEvent::BackgroundTurnCompleted { .. }

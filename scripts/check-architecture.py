@@ -164,6 +164,7 @@ def check_cargo_metadata(root: Path, errors: list[str]) -> None:
         cwd=root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if proc.returncode != 0:
         errors.append(f"Cargo.lock: `cargo metadata --locked` failed (manifest/lockfile drift): {proc.stderr.strip()}")

@@ -78,4 +78,6 @@ jobs:
         run: cargo test --workspace --no-default-features --locked
 
       - name: Run architecture gate
+        env:
+          PYTHONUTF8: "1"
         run: python scripts/check-architecture.py

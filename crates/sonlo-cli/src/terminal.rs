@@ -56,6 +56,10 @@ impl RawTermGuard {
             }
         }
     }
+
+    pub fn restore(self) {
+        drop(self);
+    }
 }
 
 #[cfg(unix)]
@@ -79,6 +83,8 @@ impl RawTermGuard {
     pub fn enable_if_tty() -> Self {
         Self
     }
+
+    pub fn restore(self) {}
 }
 
 /// Registers POSIX signal handlers (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGALRM`, `SIGTERM`, `SIGINT`)

@@ -350,7 +350,9 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     .await?;
 
     stop_reader.store(true, Ordering::Release);
-    drop(raw_guard);
+    if let Some(guard) = raw_guard {
+        guard.restore();
+    }
 
     Ok(report.to_ptt_e2e_json())
 }

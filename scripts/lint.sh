@@ -47,7 +47,7 @@ case "$(uname -s)" in
   *)
     INSTALLED_TARGETS=""
     if command -v rustup >/dev/null 2>&1; then
-      INSTALLED_TARGETS="$(rustup target list --installed 2>/dev/null || true)"
+      INSTALLED_TARGETS="$(rustup target list --installed)"
     fi
     if grep -q '^x86_64-pc-windows-msvc$' <<< "${INSTALLED_TARGETS}"; then
       WIN_CC=""

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,7 @@ use crate::terminal::{
     signal_controls_hint, spawn_signal_forwarder, spawn_tty_keyboard_reader, RawTermGuard,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PttCliOptions {
     pub provider: AiProviderKind,
     pub model: Option<String>,
@@ -41,6 +42,30 @@ pub struct PttCliOptions {
     pub hold_timeout_ms: u64,
     pub input_wav: Vec<PathBuf>,
     pub auto_exit_after_turns: Option<usize>,
+}
+
+impl fmt::Debug for PttCliOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
+        f.debug_struct("PttCliOptions")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("endpoint_url", &redacted_endpoint)
+            .field("target_lang", &self.target_lang)
+            .field("source_lang", &self.source_lang)
+            .field("input_device", &self.input_device)
+            .field("aec_config", &self.aec_config)
+            .field("dump_audio_dir", &self.dump_audio_dir)
+            .field("api_key_file", &self.api_key_file)
+            .field("env_file", &self.env_file)
+            .field("mock_local", &self.mock_local)
+            .field("monitor_speakers", &self.monitor_speakers)
+            .field("mode", &self.mode)
+            .field("hold_timeout_ms", &self.hold_timeout_ms)
+            .field("input_wav", &self.input_wav)
+            .field("auto_exit_after_turns", &self.auto_exit_after_turns)
+            .finish()
+    }
 }
 
 fn hud_log(msg: &str) {

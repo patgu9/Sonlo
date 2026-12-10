@@ -18,6 +18,7 @@ Replaces unstructured prose rules with deterministic CI checks:
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
   10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
   11. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
+  12. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
 """
 
 from __future__ import annotations
@@ -792,6 +793,138 @@ def check_test_hygiene(root: Path, errors: list[str]) -> None:
             )
 
 
+DERIVE_ATTR = re.compile(r"\s*(derive|cfg_attr)\s*\(")
+OUTER_ATTR_START = re.compile(r"#\s*\[")
+STRUCT_DECL = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+STRUCT_FIELD_DECL = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)")
+SENSITIVE_FIELD_NAME = re.compile(
+    r"(?:^|_)(?:endpoint_url|api_key|resumption_handle|secret|password|auth_token|access_token|bearer_token)$"
+)
+PRESENCE_FLAG_TYPES = frozenset({"bool", "Option<bool>", "std::option::Option<bool>", "core::option::Option<bool>"})
+
+
+def _attr_derives_debug(code: str, start: int, end: int) -> bool:
+    attr = DERIVE_ATTR.match(code, start, end)
+    if attr is None:
+        return False
+    close = closing_delimiter_index(code, attr.end() - 1)
+    if close is None or close >= end:
+        return False
+
+    items = comma_separated_items(code, attr.end(), close)
+    if attr.group(1) == "cfg_attr":
+        condition_start, condition_end = next(items)
+        if code[condition_start:condition_end].strip() == "test":
+            return False
+        return any(_attr_derives_debug(code, item_start, item_end) for item_start, item_end in items)
+
+    for item_start, item_end in items:
+        trait = re.sub(r"\s+", "", code[item_start:item_end])
+        if trait == "Debug" or trait.endswith("::Debug"):
+            return True
+    return False
+
+
+def _skip_ws_and_outer_attrs(code: str, pos: int, limit: int | None = None) -> int | None:
+    end_limit = len(code) if limit is None else limit
+    while pos < end_limit:
+        while pos < end_limit and code[pos].isspace():
+            pos += 1
+        if pos >= end_limit:
+            return pos
+        attr = OUTER_ATTR_START.match(code, pos, end_limit)
+        if attr is None:
+            return pos
+        close = closing_delimiter_index(code, attr.end() - 1)
+        if close is None or close >= end_limit:
+            return None
+        pos = close + 1
+    return pos
+
+
+def _struct_body_bounds(code: str, after_name: int) -> tuple[int, int] | None:
+    n = len(code)
+    pos = after_name
+    while pos < n and code[pos].isspace():
+        pos += 1
+    if pos < n and code[pos] == "<":
+        gen_end = closing_generic_index(code, pos)
+        if gen_end is None:
+            return None
+        pos = gen_end + 1
+        while pos < n and code[pos].isspace():
+            pos += 1
+    if re.match(r"where\b", code[pos:]):
+        pos += len("where")
+        while pos < n:
+            ch = code[pos]
+            if ch == "{":
+                break
+            if ch in ";}":
+                return None
+            if ch in "([":
+                end = closing_delimiter_index(code, pos)
+                if end is None:
+                    return None
+                pos = end + 1
+            elif ch == "<":
+                end = closing_generic_index(code, pos)
+                if end is None:
+                    return None
+                pos = end + 1
+            else:
+                pos += 1
+    if pos >= n or code[pos] != "{":
+        return None
+    body_end = closing_delimiter_index(code, pos)
+    if body_end is None:
+        return None
+    return pos, body_end
+
+
+def check_secret_debug_redaction(root: Path, errors: list[str]) -> None:
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        prod_code = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
+        for attr in OUTER_ATTR_START.finditer(prod_code):
+            attr_end = closing_delimiter_index(prod_code, attr.end() - 1)
+            if attr_end is None or not _attr_derives_debug(prod_code, attr.end(), attr_end):
+                continue
+            struct_pos = _skip_ws_and_outer_attrs(prod_code, attr_end + 1)
+            if struct_pos is None:
+                continue
+            struct_match = STRUCT_DECL.match(prod_code, struct_pos)
+            if struct_match is None:
+                continue
+            bounds = _struct_body_bounds(prod_code, struct_match.end())
+            if bounds is None:
+                continue
+            struct_name = struct_match.group(1)
+            body_start, body_end = bounds
+            line = prod_code.count("\n", 0, attr.start()) + 1
+            for field_start, field_end in comma_separated_items(prod_code, body_start + 1, body_end):
+                cursor = _skip_ws_and_outer_attrs(prod_code, field_start, field_end)
+                if cursor is None or cursor >= field_end:
+                    continue
+                field_text = prod_code[cursor:field_end].strip()
+                if not field_text:
+                    continue
+                field_match = STRUCT_FIELD_DECL.match(field_text)
+                if field_match is None:
+                    continue
+                field_name = field_match.group(1)
+                if not SENSITIVE_FIELD_NAME.search(field_name):
+                    continue
+                field_type = re.sub(r"\s+", "", field_match.group(2))
+                if field_type in PRESENCE_FLAG_TYPES:
+                    continue
+                errors.append(
+                    f"{rel}:{line}: struct `{struct_name}` holds sensitive field `{field_name}` and must not "
+                    "`#[derive(Debug)]`; implement a manual `fmt::Debug` that redacts it "
+                    "(e.g. `<redacted>` or `<configured>`), matching `SessionConfig` and `FfiSessionConfig`."
+                )
+
+
 def main() -> int:
     checks = {
         "metadata": check_cargo_metadata,
@@ -800,6 +933,7 @@ def main() -> int:
         "rt_callbacks": check_rt_audio_callbacks,
         "cpal_host": check_cpal_host_isolation,
         "portability": check_windows_portability,
+        "secrets": check_secret_debug_redaction,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

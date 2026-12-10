@@ -1,7 +1,7 @@
 //! Windows WASAPI/CPAL audio device enumeration and virtual microphone seam.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use sonlo_core::types::{DeviceManifest, SonloError};
@@ -10,38 +10,96 @@ use crate::devices::{classify_output_route, AudioDeviceInfo, OutputDeviceInfo};
 use crate::platform::VirtualMicWriterBackend;
 use crate::virtual_mic::{LoopbackVerificationReport, VirtualMicDriverInspection};
 
-pub(crate) fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
-    let name = cpal::default_host().default_output_device()?.name().ok()?;
-    Some(OutputDeviceInfo {
-        uid: name.clone(),
-        route_kind: classify_output_route(&name, None, None, None),
-        name,
-        transport_type: None,
-        data_source: None,
-        jack_connected: None,
+type StaJob = Box<dyn FnOnce() + Send + 'static>;
+
+static STA_TX: OnceLock<Mutex<mpsc::Sender<StaJob>>> = OnceLock::new();
+
+fn sta_sender() -> &'static Mutex<mpsc::Sender<StaJob>> {
+    STA_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<StaJob>();
+        if let Err(err) = std::thread::Builder::new()
+            .name("sonlo-wasapi-sta".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })
+        {
+            tracing::warn!(error = %err, "failed to spawn WASAPI STA worker");
+        }
+        Mutex::new(tx)
     })
 }
 
-pub(crate) fn enumerate_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
-    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+/// Runs a `cpal` WASAPI call on the process-wide persistent STA worker thread.
+///
+/// `cpal 0.15.3` caches its COM `IMMDeviceEnumerator` in a process-global `OnceLock`
+/// initialized on whichever thread calls into WASAPI first, and tears down that thread's
+/// STA apartment via `CoUninitialize()` on thread exit. Pinning WASAPI device queries to a
+/// single never-exiting worker keeps the COM apartment valid for the process lifetime.
+pub(crate) fn run_on_wasapi_sta<F, T>(job: F) -> Result<T, SonloError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let boxed: StaJob = Box::new(move || {
+        let _ = reply_tx.send(job());
+    });
 
-    let Ok(devs) = host.input_devices() else {
-        return Vec::new();
-    };
+    {
+        let sender = sta_sender()
+            .lock()
+            .map_err(|_| SonloError::Audio("WASAPI STA worker mutex poisoned".into()))?;
+        sender
+            .send(boxed)
+            .map_err(|_| SonloError::Audio("WASAPI STA worker unavailable".into()))?;
+    }
 
-    devs.filter_map(|d| {
-        let name = d.name().ok()?;
-        let is_default_input = default_name.as_deref() == Some(name.as_str());
-        Some(AudioDeviceInfo {
+    reply_rx
+        .recv()
+        .map_err(|_| SonloError::Audio("WASAPI STA worker failed to return job result".into()))
+}
+
+pub(crate) fn inspect_default_output_device() -> Option<OutputDeviceInfo> {
+    run_on_wasapi_sta(|| {
+        let name = cpal::default_host().default_output_device()?.name().ok()?;
+        Some(OutputDeviceInfo {
             uid: name.clone(),
+            route_kind: classify_output_route(&name, None, None, None),
             name,
-            is_default_input,
-            is_aggregate: false,
-            sub_device_uids: Vec::new(),
+            transport_type: None,
+            data_source: None,
+            jack_connected: None,
         })
     })
-    .collect()
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn enumerate_input_devices() -> Vec<AudioDeviceInfo> {
+    run_on_wasapi_sta(|| {
+        let host = cpal::default_host();
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
+
+        let Ok(devs) = host.input_devices() else {
+            return Vec::new();
+        };
+
+        devs.filter_map(|d| {
+            let name = d.name().ok()?;
+            let is_default_input = default_name.as_deref() == Some(name.as_str());
+            Some(AudioDeviceInfo {
+                uid: name.clone(),
+                name,
+                is_default_input,
+                is_aggregate: false,
+                sub_device_uids: Vec::new(),
+            })
+        })
+        .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub(crate) fn inspect_virtual_mic(manifest: &DeviceManifest) -> VirtualMicDriverInspection {

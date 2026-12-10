@@ -422,24 +422,35 @@ fn start_voice_processing(
     Err(SonloError::Audio("VoiceProcessingIO requires macOS".into()))
 }
 
-fn start_cpal(selected: &AudioDeviceInfo) -> Result<(StartedCapture, HeapCons<f32>), SonloError> {
+fn find_cpal_input_device(selected_name: &str) -> Result<cpal::Device, SonloError> {
     let host = cpal::default_host();
     let mut devices = host
         .input_devices()
         .map_err(|e| SonloError::Audio(format!("cannot enumerate CPAL inputs: {e}")))?
-        .filter(|device| device.name().is_ok_and(|name| name == selected.name));
+        .filter(|device| device.name().is_ok_and(|name| name == selected_name));
     let device = devices.next().ok_or_else(|| {
         SonloError::Audio(format!(
-            "qualified input {:?} is unavailable in CPAL",
-            selected.name
+            "qualified input {selected_name:?} is unavailable in CPAL"
         ))
     })?;
     if devices.next().is_some() {
         return Err(SonloError::Audio(format!(
-            "CPAL input name {:?} is ambiguous",
-            selected.name
+            "CPAL input name {selected_name:?} is ambiguous"
         )));
     }
+    Ok(device)
+}
+
+fn start_cpal(selected: &AudioDeviceInfo) -> Result<(StartedCapture, HeapCons<f32>), SonloError> {
+    #[cfg(target_os = "windows")]
+    let device = {
+        let selected_name = selected.name.clone();
+        crate::platform::windows::run_on_wasapi_sta(move || {
+            find_cpal_input_device(&selected_name)
+        })??
+    };
+    #[cfg(not(target_os = "windows"))]
+    let device = find_cpal_input_device(&selected.name)?;
     // CPAL 0.15 does not expose macOS device IDs. Check the live HAL identity before opening
     // the name match, including inputs excluded during qualification.
     #[cfg(target_os = "macos")]

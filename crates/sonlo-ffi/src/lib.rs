@@ -318,6 +318,7 @@ impl NativeAppEngine {
 
                     let join = std::thread::Builder::new()
                         .name("sonlo-ffi-session".into())
+                        .stack_size(4 * 1024 * 1024)
                         .spawn(move || {
                             // Synchronize with `start_session` publishing `SessionSlot::Running`
                             // and initializing `TrackedSnapshot` for `session_id`.
@@ -352,9 +353,15 @@ impl NativeAppEngine {
                                 }
                             };
 
-                            let result = rt.block_on(run_session(session_cfg, rx_cmd, |ev| {
-                                forward_runtime_event(ev, &snapshot_ref, session_id, sink.as_ref());
-                            }));
+                            let result =
+                                rt.block_on(Box::pin(run_session(session_cfg, rx_cmd, |ev| {
+                                    forward_runtime_event(
+                                        ev,
+                                        &snapshot_ref,
+                                        session_id,
+                                        sink.as_ref(),
+                                    );
+                                })));
                             drop(rt);
 
                             match result {

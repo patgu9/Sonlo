@@ -20,7 +20,6 @@ sonlo-core = { path = "crates/sonlo-core" }
 sonlo-audio = { path = "crates/sonlo-audio" }
 sonlo-ai = { path = "crates/sonlo-ai" }
 sonlo-runtime = { path = "crates/sonlo-runtime" }
-sonlo-ffi = { path = "crates/sonlo-ffi" }
 
 anyhow = "1"
 base64 = "0.22"

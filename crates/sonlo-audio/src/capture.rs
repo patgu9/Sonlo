@@ -14,7 +14,7 @@ use crate::devices::{
     enumerate_cpal_input_devices, inspect_default_output_device, qualify_input_devices,
     AudioDeviceInfo, OutputRouteKind, QualifiedDevices,
 };
-use crate::platform::{current_aec_capability, PlatformAecCapability};
+use crate::platform::{current_aec_capability, with_cpal_host, PlatformAecCapability};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -423,33 +423,27 @@ fn start_voice_processing(
 }
 
 fn find_cpal_input_device(selected_name: &str) -> Result<cpal::Device, SonloError> {
-    let host = cpal::default_host();
-    let mut devices = host
-        .input_devices()
-        .map_err(|e| SonloError::Audio(format!("cannot enumerate CPAL inputs: {e}")))?
-        .filter(|device| device.name().is_ok_and(|name| name == selected_name));
-    let device = devices.next().ok_or_else(|| {
-        SonloError::Audio(format!(
-            "qualified input {selected_name:?} is unavailable in CPAL"
-        ))
-    })?;
-    if devices.next().is_some() {
-        return Err(SonloError::Audio(format!(
-            "CPAL input name {selected_name:?} is ambiguous"
-        )));
-    }
-    Ok(device)
+    let selected_name = selected_name.to_owned();
+    with_cpal_host(move |host| {
+        let mut devices = host
+            .input_devices()
+            .map_err(|e| SonloError::Audio(format!("cannot enumerate CPAL inputs: {e}")))?
+            .filter(|device| device.name().is_ok_and(|name| name == selected_name));
+        let device = devices.next().ok_or_else(|| {
+            SonloError::Audio(format!(
+                "qualified input {selected_name:?} is unavailable in CPAL"
+            ))
+        })?;
+        if devices.next().is_some() {
+            return Err(SonloError::Audio(format!(
+                "CPAL input name {selected_name:?} is ambiguous"
+            )));
+        }
+        Ok(device)
+    })?
 }
 
 fn start_cpal(selected: &AudioDeviceInfo) -> Result<(StartedCapture, HeapCons<f32>), SonloError> {
-    #[cfg(target_os = "windows")]
-    let device = {
-        let selected_name = selected.name.clone();
-        crate::platform::windows::run_on_wasapi_sta(move || {
-            find_cpal_input_device(&selected_name)
-        })??
-    };
-    #[cfg(not(target_os = "windows"))]
     let device = find_cpal_input_device(&selected.name)?;
     // CPAL 0.15 does not expose macOS device IDs. Check the live HAL identity before opening
     // the name match, including inputs excluded during qualification.

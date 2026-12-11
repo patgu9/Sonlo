@@ -16,11 +16,15 @@ Replaces unstructured prose rules with deterministic CI checks:
   7. Production lint suppressions are limited to expiring legacy entries.
   8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
+  10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
+  11. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
+  12. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -474,6 +478,377 @@ def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
         yield call.group(1), body_start, body_end if body_end is not None else args_end
 
 
+CPAL_FORBIDDEN_SYMBOLS = ("default_host", "host_from_id", "available_hosts", "WasapiHost")
+CPAL_FORBIDDEN_SYMBOL_RE = "|".join(CPAL_FORBIDDEN_SYMBOLS)
+CPAL_FORBIDDEN_FUNC_RE = r"(?:default_host|host_from_id|available_hosts)"
+
+
+def _collect_use_tree_bindings(tree: str, parent_seg: str) -> set[str]:
+    tree = tree.strip()
+    if not tree or tree == "*":
+        return set()
+    if tree.startswith("{"):
+        close = closing_delimiter_index(tree, 0)
+        if close is not None:
+            bindings: set[str] = set()
+            for item_start, item_end in comma_separated_items(tree, 1, close):
+                bindings |= _collect_use_tree_bindings(tree[item_start:item_end], parent_seg)
+            return bindings
+    brace_idx = tree.find("{")
+    if brace_idx != -1:
+        close = closing_delimiter_index(tree, brace_idx)
+        if close is not None:
+            prefix = tree[:brace_idx].strip()
+            segs = [seg.strip() for seg in prefix.split("::") if seg.strip()]
+            next_parent = segs[-1] if segs else parent_seg
+            return _collect_use_tree_bindings(tree[brace_idx : close + 1], next_parent)
+    as_match = re.search(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", tree)
+    if as_match:
+        alias = as_match.group(1)
+        return {alias} if alias != "_" else set()
+    segs = [seg.strip() for seg in tree.split("::") if seg.strip()]
+    if not segs:
+        return set()
+    last = segs[-1]
+    seg = (segs[-2] if len(segs) >= 2 else parent_seg) if last == "self" else last
+    if seg not in ("_", "self", "*") and seg not in CPAL_FORBIDDEN_SYMBOLS and seg[0].islower():
+        return {seg}
+    return set()
+
+
+def _collect_cpal_aliases(code: str) -> set[str]:
+    aliases: set[str] = {"cpal"}
+    while True:
+        alias_pattern = "|".join(re.escape(alias) for alias in sorted(aliases))
+        new_aliases: set[str] = set()
+        direct_alias_re = re.compile(
+            rf"\b(?:use\s+(?:::\s*)?|extern\s+crate\s+)(?:{alias_pattern})"
+            r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        self_alias_re = re.compile(
+            rf"\buse\s+(?:::\s*)?(?:{alias_pattern})(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*"
+            r"\s*::\s*\{[^;]*\bself\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        grouped_alias_re = re.compile(
+            rf"\buse\s+(?:::\s*)?\{{[^;]*\b(?:{alias_pattern})"
+            r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        for pattern in (direct_alias_re, self_alias_re, grouped_alias_re):
+            for match in pattern.finditer(code):
+                alias = match.group(1)
+                if alias != "_":
+                    new_aliases.add(alias)
+        use_path_re = re.compile(rf"\buse\s+(?:::\s*)?({alias_pattern})\s*::")
+        for match in use_path_re.finditer(code):
+            stmt_end = code.find(";", match.end())
+            tree = code[match.end() : len(code) if stmt_end == -1 else stmt_end]
+            new_aliases |= _collect_use_tree_bindings(tree, match.group(1))
+        root_group_re = re.compile(r"\buse\s+(?:::\s*)?\{")
+        root_item_re = re.compile(rf"^({alias_pattern})\s*::")
+        for match in root_group_re.finditer(code):
+            close = closing_delimiter_index(code, match.end() - 1)
+            if close is None:
+                continue
+            for item_start, item_end in comma_separated_items(code, match.end(), close):
+                item = code[item_start:item_end].strip()
+                item_match = root_item_re.match(item)
+                if item_match:
+                    new_aliases |= _collect_use_tree_bindings(item[item_match.end() :], item_match.group(1))
+        if new_aliases <= aliases:
+            return aliases
+        aliases |= new_aliases
+
+
+def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
+    allowed_rel = "crates/sonlo-audio/src/platform/mod.rs"
+    wasapi_host_re = re.compile(r"\bWasapiHost\s*::")
+    trailing_sep_re = re.compile(r"(?:::|\.)\s*$")
+    rename_func_re = re.compile(rf"\b{CPAL_FORBIDDEN_FUNC_RE}\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+
+    for rs_file in sorted(root.glob("crates/**/*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        if rel == allowed_rel:
+            continue
+        code = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+        cpal_aliases = _collect_cpal_aliases(code)
+        alias_pattern = "|".join(re.escape(alias) for alias in sorted(cpal_aliases))
+
+        cpal_path_re = re.compile(
+            rf"\b(?:{alias_pattern})\s*::(?:\s*[A-Za-z0-9_]+\s*::)*\s*(?:{CPAL_FORBIDDEN_SYMBOL_RE})\b"
+        )
+        cpal_import_re = re.compile(
+            rf"\buse\s+(?:::\s*)?(?:{alias_pattern})\s*::[^;]*\b(?:{CPAL_FORBIDDEN_SYMBOL_RE})\b"
+        )
+        cpal_glob_import_re = re.compile(rf"\buse\s+(?:::\s*)?(?:{alias_pattern})\s*::[^;]*\*")
+
+        hit_lines: set[int] = set()
+        for match in cpal_path_re.finditer(code):
+            hit_lines.add(code.count("\n", 0, match.start()) + 1)
+        for match in wasapi_host_re.finditer(code):
+            hit_lines.add(code.count("\n", 0, match.start()) + 1)
+
+        has_forbidden_import = False
+        bare_fn_names: set[str] = set()
+        for match in cpal_import_re.finditer(code):
+            hit_lines.add(code.count("\n", 0, match.start()) + 1)
+            has_forbidden_import = True
+            stmt_end = code.find(";", match.start())
+            stmt = code[match.start() : len(code) if stmt_end == -1 else stmt_end]
+            for rename in rename_func_re.finditer(stmt):
+                if rename.group(1) != "_":
+                    bare_fn_names.add(rename.group(1))
+
+        if has_forbidden_import or cpal_glob_import_re.search(code):
+            bare_fn_names.update(("default_host", "host_from_id", "available_hosts"))
+        if bare_fn_names:
+            bare_fn_re = re.compile(rf"\b(?:{'|'.join(re.escape(name) for name in sorted(bare_fn_names))})\s*\(")
+            for match in bare_fn_re.finditer(code):
+                if not trailing_sep_re.search(code, 0, match.start()):
+                    hit_lines.add(code.count("\n", 0, match.start()) + 1)
+
+        for line in sorted(hit_lines):
+            errors.append(
+                f"{rel}:{line}: direct cpal host construction (`default_host` / `host_from_id` / "
+                "`available_hosts` / `WasapiHost`) is forbidden outside "
+                "`crates/sonlo-audio/src/platform/mod.rs`; use `crate::platform::with_cpal_host` "
+                "so Windows WASAPI host queries stay pinned to the persistent STA worker."
+            )
+
+    platform_mod = root / allowed_rel
+    platform_code = (
+        strip_comments_and_strings(split_prod_and_test_code(platform_mod.read_text(encoding="utf-8"))[0])
+        if platform_mod.is_file()
+        else ""
+    )
+    if not (
+        re.search(r"\bwindows\s*::\s*run_on_wasapi_sta\b", platform_code)
+        and re.search(r"\bfn\s+with_cpal_host\b", platform_code)
+    ):
+        errors.append(
+            "crates/sonlo-audio/src/platform/mod.rs: platform seam must define `fn with_cpal_host` "
+            "and route Windows host queries through `windows::run_on_wasapi_sta`."
+        )
+
+
+SUBPROCESS_TEXT_FUNCS = frozenset({"run", "Popen", "check_output", "check_call"})
+SUBPROCESS_FORBIDDEN_FUNCS = frozenset({"getoutput", "getstatusoutput"})
+NON_TEXT_OPEN_MODULES = frozenset(
+    {"wave", "gzip", "tarfile", "zipfile", "bz2", "lzma", "os", "webbrowser", "sqlite3", "shelve", "dbm"}
+)
+PATH_CLASS_NAMES = frozenset({"Path", "PosixPath", "WindowsPath"})
+UTF8_ENCODING_NAMES = frozenset({"utf-8", "utf8", "utf-8-sig"})
+
+
+def _has_utf8_encoding(expr: ast.expr | None) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, ast.Constant):
+        if not isinstance(expr.value, str):
+            return False
+        return expr.value.strip().lower().replace("_", "-") in UTF8_ENCODING_NAMES
+    return True
+
+
+def _is_falsy_constant(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Constant) and (expr.value is False or expr.value is None)
+
+
+def _check_open_call_encoding(
+    node: ast.Call,
+    kwargs: dict[str, ast.expr],
+    *,
+    rel: str,
+    label: str,
+    mode_pos: int,
+    encoding_pos: int,
+    errors: list[str],
+) -> None:
+    mode_expr = kwargs.get("mode")
+    if mode_expr is None and len(node.args) > mode_pos:
+        mode_expr = node.args[mode_pos]
+    if isinstance(mode_expr, ast.Constant) and isinstance(mode_expr.value, str) and "b" in mode_expr.value:
+        return
+    encoding_expr = kwargs.get("encoding")
+    if encoding_expr is None and len(node.args) > encoding_pos:
+        encoding_expr = node.args[encoding_pos]
+    if not _has_utf8_encoding(encoding_expr):
+        errors.append(
+            f'{rel}:{node.lineno}: text-mode `{label}` must specify `encoding="utf-8"` for Windows CP1252 portability.'
+        )
+
+
+def check_windows_portability(root: Path, errors: list[str]) -> None:
+    for subdir in ("scripts", "tests"):
+        base = root / subdir
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            rel = py_file.relative_to(root).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+
+            subprocess_modules: set[str] = set()
+            imported_subprocess_fns: dict[str, str] = {}
+            imported_forbidden_subprocess_fns: dict[str, str] = {}
+            io_modules: set[str] = set()
+            imported_io_open: set[str] = set()
+            non_text_open_modules: set[str] = set(NON_TEXT_OPEN_MODULES)
+            path_classes: set[str] = set()
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name
+                        if alias.name == "subprocess":
+                            subprocess_modules.add(bound)
+                        elif alias.name == "io":
+                            io_modules.add(bound)
+                        elif alias.name in NON_TEXT_OPEN_MODULES:
+                            non_text_open_modules.add(bound)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "subprocess":
+                        for alias in node.names:
+                            if alias.name == "*":
+                                for fn_name in SUBPROCESS_TEXT_FUNCS:
+                                    imported_subprocess_fns[fn_name] = fn_name
+                                for fn_name in SUBPROCESS_FORBIDDEN_FUNCS:
+                                    imported_forbidden_subprocess_fns[fn_name] = fn_name
+                            elif alias.name in SUBPROCESS_TEXT_FUNCS:
+                                imported_subprocess_fns[alias.asname or alias.name] = alias.name
+                            elif alias.name in SUBPROCESS_FORBIDDEN_FUNCS:
+                                imported_forbidden_subprocess_fns[alias.asname or alias.name] = alias.name
+                    elif node.module == "io":
+                        for alias in node.names:
+                            if alias.name == "open":
+                                imported_io_open.add(alias.asname or alias.name)
+                    elif node.module == "pathlib":
+                        for alias in node.names:
+                            if alias.name in PATH_CLASS_NAMES:
+                                path_classes.add(alias.asname or alias.name)
+
+            calls = sorted(
+                (node for node in ast.walk(tree) if isinstance(node, ast.Call)),
+                key=lambda node: (node.lineno, node.col_offset),
+            )
+            for node in calls:
+                kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+
+                forbidden_subprocess_call: str | None = None
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in subprocess_modules
+                    and node.func.attr in SUBPROCESS_FORBIDDEN_FUNCS
+                ):
+                    forbidden_subprocess_call = f"{node.func.value.id}.{node.func.attr}"
+                elif isinstance(node.func, ast.Name) and node.func.id in imported_forbidden_subprocess_fns:
+                    forbidden_subprocess_call = node.func.id
+
+                if forbidden_subprocess_call is not None:
+                    errors.append(
+                        f"{rel}:{node.lineno}: `{forbidden_subprocess_call}(...)` always uses the OS locale encoding; "
+                        'use `subprocess.run(..., text=True, encoding="utf-8")` instead for Windows CP1252 portability.'
+                    )
+                    continue
+
+                call_name: str | None = None
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in subprocess_modules
+                    and node.func.attr in SUBPROCESS_TEXT_FUNCS
+                ):
+                    call_name = f"{node.func.value.id}.{node.func.attr}"
+                elif isinstance(node.func, ast.Name) and node.func.id in imported_subprocess_fns:
+                    call_name = node.func.id
+
+                if call_name is not None:
+                    text_mode = any(
+                        key in kwargs and not _is_falsy_constant(kwargs[key]) for key in ("text", "universal_newlines")
+                    )
+                    if text_mode and not _has_utf8_encoding(kwargs.get("encoding")):
+                        errors.append(
+                            f"{rel}:{node.lineno}: `{call_name}(..., text=True)` must specify "
+                            '`encoding="utf-8"` so Windows CP1252 locales never raise `UnicodeDecodeError`.'
+                        )
+                    continue
+
+                if isinstance(node.func, ast.Name) and (node.func.id == "open" or node.func.id in imported_io_open):
+                    _check_open_call_encoding(
+                        node,
+                        kwargs,
+                        rel=rel,
+                        label=f"{node.func.id}(...)",
+                        mode_pos=1,
+                        encoding_pos=3,
+                        errors=errors,
+                    )
+                    continue
+
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+                    if isinstance(node.func.value, ast.Name) and node.func.value.id in io_modules:
+                        _check_open_call_encoding(
+                            node,
+                            kwargs,
+                            rel=rel,
+                            label=f"{node.func.value.id}.open(...)",
+                            mode_pos=1,
+                            encoding_pos=3,
+                            errors=errors,
+                        )
+                    elif isinstance(node.func.value, ast.Name) and node.func.value.id in non_text_open_modules:
+                        continue
+                    elif isinstance(node.func.value, ast.Name) and node.func.value.id in path_classes:
+                        _check_open_call_encoding(
+                            node,
+                            kwargs,
+                            rel=rel,
+                            label=f"{node.func.value.id}.open(...)",
+                            mode_pos=1,
+                            encoding_pos=3,
+                            errors=errors,
+                        )
+                    else:
+                        _check_open_call_encoding(
+                            node,
+                            kwargs,
+                            rel=rel,
+                            label=".open(...)",
+                            mode_pos=0,
+                            encoding_pos=2,
+                            errors=errors,
+                        )
+                    continue
+
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "write_text"):
+                    attr = node.func.attr
+                    encoding_expr = kwargs.get("encoding")
+                    if encoding_expr is None:
+                        if attr == "read_text" and len(node.args) >= 1:
+                            encoding_expr = node.args[0]
+                        elif attr == "write_text" and len(node.args) >= 2:
+                            encoding_expr = node.args[1]
+                    if not _has_utf8_encoding(encoding_expr):
+                        errors.append(
+                            f"{rel}:{node.lineno}: `.{attr}(...)` must specify "
+                            '`encoding="utf-8"` for Windows CP1252 portability.'
+                        )
+
+    rustfmt_toml = root / "rustfmt.toml"
+    if rustfmt_toml.is_file() and re.search(
+        r'(?m)^\s*newline_style\s*=\s*"Unix"\s*(?:#.*)?$', rustfmt_toml.read_text(encoding="utf-8")
+    ):
+        gitattributes = root / ".gitattributes"
+        has_lf_rule = False
+        if gitattributes.is_file():
+            attr_text = gitattributes.read_text(encoding="utf-8")
+            has_lf_rule = bool(re.search(r"(?m)^\s*(?:\*|\*\.rs)\s+.*\beol=lf\b", attr_text))
+        if not has_lf_rule:
+            errors.append(
+                'rustfmt.toml: `newline_style = "Unix"` requires `.gitattributes` to enforce `eol=lf` '
+                "(e.g. `* text=auto eol=lf`) so Windows `core.autocrlf=true` checkouts do not break `cargo fmt --check`."
+            )
+
+
 def check_rt_audio_callbacks(root: Path, errors: list[str]) -> None:
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root)
@@ -624,12 +999,147 @@ def check_test_hygiene(root: Path, errors: list[str]) -> None:
             )
 
 
+DERIVE_ATTR = re.compile(r"\s*(derive|cfg_attr)\s*\(")
+OUTER_ATTR_START = re.compile(r"#\s*\[")
+STRUCT_DECL = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+STRUCT_FIELD_DECL = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)")
+SENSITIVE_FIELD_NAME = re.compile(
+    r"(?:^|_)(?:endpoint_url|api_key|resumption_handle|secret|password|auth_token|access_token|bearer_token)$"
+)
+PRESENCE_FLAG_TYPES = frozenset({"bool", "Option<bool>", "std::option::Option<bool>", "core::option::Option<bool>"})
+
+
+def _attr_derives_debug(code: str, start: int, end: int) -> bool:
+    attr = DERIVE_ATTR.match(code, start, end)
+    if attr is None:
+        return False
+    close = closing_delimiter_index(code, attr.end() - 1)
+    if close is None or close >= end:
+        return False
+
+    items = comma_separated_items(code, attr.end(), close)
+    if attr.group(1) == "cfg_attr":
+        condition_start, condition_end = next(items)
+        if code[condition_start:condition_end].strip() == "test":
+            return False
+        return any(_attr_derives_debug(code, item_start, item_end) for item_start, item_end in items)
+
+    for item_start, item_end in items:
+        trait = re.sub(r"\s+", "", code[item_start:item_end])
+        if trait == "Debug" or trait.endswith("::Debug"):
+            return True
+    return False
+
+
+def _skip_ws_and_outer_attrs(code: str, pos: int, limit: int | None = None) -> int | None:
+    end_limit = len(code) if limit is None else limit
+    while pos < end_limit:
+        while pos < end_limit and code[pos].isspace():
+            pos += 1
+        if pos >= end_limit:
+            return pos
+        attr = OUTER_ATTR_START.match(code, pos, end_limit)
+        if attr is None:
+            return pos
+        close = closing_delimiter_index(code, attr.end() - 1)
+        if close is None or close >= end_limit:
+            return None
+        pos = close + 1
+    return pos
+
+
+def _struct_body_bounds(code: str, after_name: int) -> tuple[int, int] | None:
+    n = len(code)
+    pos = after_name
+    while pos < n and code[pos].isspace():
+        pos += 1
+    if pos < n and code[pos] == "<":
+        gen_end = closing_generic_index(code, pos)
+        if gen_end is None:
+            return None
+        pos = gen_end + 1
+        while pos < n and code[pos].isspace():
+            pos += 1
+    if re.match(r"where\b", code[pos:]):
+        pos += len("where")
+        while pos < n:
+            ch = code[pos]
+            if ch == "{":
+                break
+            if ch in ";}":
+                return None
+            if ch in "([":
+                end = closing_delimiter_index(code, pos)
+                if end is None:
+                    return None
+                pos = end + 1
+            elif ch == "<":
+                end = closing_generic_index(code, pos)
+                if end is None:
+                    return None
+                pos = end + 1
+            else:
+                pos += 1
+    if pos >= n or code[pos] != "{":
+        return None
+    body_end = closing_delimiter_index(code, pos)
+    if body_end is None:
+        return None
+    return pos, body_end
+
+
+def check_secret_debug_redaction(root: Path, errors: list[str]) -> None:
+    for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        prod_code = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
+        for attr in OUTER_ATTR_START.finditer(prod_code):
+            attr_end = closing_delimiter_index(prod_code, attr.end() - 1)
+            if attr_end is None or not _attr_derives_debug(prod_code, attr.end(), attr_end):
+                continue
+            struct_pos = _skip_ws_and_outer_attrs(prod_code, attr_end + 1)
+            if struct_pos is None:
+                continue
+            struct_match = STRUCT_DECL.match(prod_code, struct_pos)
+            if struct_match is None:
+                continue
+            bounds = _struct_body_bounds(prod_code, struct_match.end())
+            if bounds is None:
+                continue
+            struct_name = struct_match.group(1)
+            body_start, body_end = bounds
+            line = prod_code.count("\n", 0, attr.start()) + 1
+            for field_start, field_end in comma_separated_items(prod_code, body_start + 1, body_end):
+                cursor = _skip_ws_and_outer_attrs(prod_code, field_start, field_end)
+                if cursor is None or cursor >= field_end:
+                    continue
+                field_text = prod_code[cursor:field_end].strip()
+                if not field_text:
+                    continue
+                field_match = STRUCT_FIELD_DECL.match(field_text)
+                if field_match is None:
+                    continue
+                field_name = field_match.group(1)
+                if not SENSITIVE_FIELD_NAME.search(field_name):
+                    continue
+                field_type = re.sub(r"\s+", "", field_match.group(2))
+                if field_type in PRESENCE_FLAG_TYPES:
+                    continue
+                errors.append(
+                    f"{rel}:{line}: struct `{struct_name}` holds sensitive field `{field_name}` and must not "
+                    "`#[derive(Debug)]`; implement a manual `fmt::Debug` that redacts it "
+                    "(e.g. `<redacted>` or `<configured>`), matching `SessionConfig` and `FfiSessionConfig`."
+                )
+
+
 def main() -> int:
     checks = {
         "metadata": check_cargo_metadata,
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,
         "rt_callbacks": check_rt_audio_callbacks,
+        "cpal_host": check_cpal_host_isolation,
+        "portability": check_windows_portability,
+        "secrets": check_secret_debug_redaction,
         "test_hygiene": check_test_hygiene,
     }
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

@@ -57,9 +57,7 @@ pub fn play_mono_to_default_speakers(
     if samples.is_empty() {
         return Ok(("none".into(), sample_rate, 0));
     }
-    let host = cpal::default_host();
-    let dev = host
-        .default_output_device()
+    let dev = platform::with_cpal_host(|host| host.default_output_device())?
         .ok_or_else(|| SonloError::Audio("no default output speaker device available".into()))?;
     let dev_name = dev.name().unwrap_or_else(|_| "unknown".into());
     let cfg = dev
@@ -225,10 +223,18 @@ impl StreamingVirtualMicPipeline {
             &turn_draining,
             &output_underruns,
         )? {
-            let host = cpal::default_host();
-            let mic_dev = host.input_devices().ok().and_then(|mut it| {
-                it.find(|d| d.name().ok().as_deref() == Some(manifest.visible_device_name.as_str()))
-            });
+            let visible_device_name = manifest.visible_device_name.clone();
+            let (mic_dev, monitor_spk) = platform::with_cpal_host(move |host| {
+                let mic_dev = host.input_devices().ok().and_then(|mut it| {
+                    it.find(|d| d.name().ok().as_deref() == Some(visible_device_name.as_str()))
+                });
+                let monitor_spk = if mic_dev.is_some() && monitor_speakers {
+                    host.default_output_device()
+                } else {
+                    None
+                };
+                (mic_dev, monitor_spk)
+            })?;
 
             let mut monitor_stream: Option<cpal::Stream> = None;
             let mut monitor_pump_thread: Option<std::thread::JoinHandle<()>> = None;
@@ -247,54 +253,50 @@ impl StreamingVirtualMicPipeline {
                 let mic_channels = (mcfg.channels() as usize).max(1);
                 let mic_rate = validate_sample_rate(mcfg.sample_rate().0, "virtual mic input")?;
 
-                if monitor_speakers {
-                    if let Some(spk) = host.default_output_device() {
-                        let spk_cfg = spk.default_output_config().map_err(|e| {
-                            SonloError::Audio(format!("default_output_config failed: {e}"))
-                        })?;
-                        let spk_channels = (spk_cfg.channels() as usize).max(1);
-                        let spk_rate = validate_sample_rate(
-                            spk_cfg.sample_rate().0,
-                            "speaker monitor output",
-                        )?;
+                if let Some(spk) = monitor_spk {
+                    let spk_cfg = spk.default_output_config().map_err(|e| {
+                        SonloError::Audio(format!("default_output_config failed: {e}"))
+                    })?;
+                    let spk_channels = (spk_cfg.channels() as usize).max(1);
+                    let spk_rate =
+                        validate_sample_rate(spk_cfg.sample_rate().0, "speaker monitor output")?;
 
-                        let stage1 = HeapRb::<f32>::new((mic_rate as usize) * 8);
-                        let (s1_prod, s1_cons) = stage1.split();
-                        let stage2 = HeapRb::<f32>::new((spk_rate as usize) * 24);
-                        let (s2_prod, mut s2_cons) = stage2.split();
+                    let stage1 = HeapRb::<f32>::new((mic_rate as usize) * 8);
+                    let (s1_prod, s1_cons) = stage1.split();
+                    let stage2 = HeapRb::<f32>::new((spk_rate as usize) * 24);
+                    let (s2_prod, mut s2_cons) = stage2.split();
 
-                        let mflush_spk = Arc::clone(&flush_epoch);
-                        let mut seen_mflush_spk = mflush_spk.load(Ordering::Acquire);
-                        let stream = spk
-                            .build_output_stream(
-                                &spk_cfg.into(),
-                                move |buf: &mut [f32], _| {
-                                    let cur_epoch = mflush_spk.load(Ordering::Acquire);
-                                    if cur_epoch != seen_mflush_spk {
-                                        seen_mflush_spk = cur_epoch;
-                                        while s2_cons.try_pop().is_some() {}
+                    let mflush_spk = Arc::clone(&flush_epoch);
+                    let mut seen_mflush_spk = mflush_spk.load(Ordering::Acquire);
+                    let stream = spk
+                        .build_output_stream(
+                            &spk_cfg.into(),
+                            move |buf: &mut [f32], _| {
+                                let cur_epoch = mflush_spk.load(Ordering::Acquire);
+                                if cur_epoch != seen_mflush_spk {
+                                    seen_mflush_spk = cur_epoch;
+                                    while s2_cons.try_pop().is_some() {}
+                                }
+                                for frame in buf.chunks_mut(spk_channels) {
+                                    let s = s2_cons.try_pop().unwrap_or(0.0);
+                                    for ch in frame.iter_mut() {
+                                        *ch = s;
                                     }
-                                    for frame in buf.chunks_mut(spk_channels) {
-                                        let s = s2_cons.try_pop().unwrap_or(0.0);
-                                        for ch in frame.iter_mut() {
-                                            *ch = s;
-                                        }
-                                    }
-                                },
-                                |err| tracing::warn!(error = %err, "live speaker monitor error"),
-                                None,
-                            )
-                            .map_err(|e| {
-                                SonloError::Audio(format!("speaker monitor build failed: {e}"))
-                            })?;
-                        stream.play().map_err(|e| {
-                            SonloError::Audio(format!("speaker monitor play failed: {e}"))
+                                }
+                            },
+                            |err| tracing::warn!(error = %err, "live speaker monitor error"),
+                            None,
+                        )
+                        .map_err(|e| {
+                            SonloError::Audio(format!("speaker monitor build failed: {e}"))
                         })?;
+                    stream.play().map_err(|e| {
+                        SonloError::Audio(format!("speaker monitor play failed: {e}"))
+                    })?;
 
-                        mic_to_pump_prod = Some(s1_prod);
-                        monitor_stream = Some(stream);
-                        pending_pump_args = Some((mic_rate, spk_rate, s1_cons, s2_prod));
-                    }
+                    mic_to_pump_prod = Some(s1_prod);
+                    monitor_stream = Some(stream);
+                    pending_pump_args = Some((mic_rate, spk_rate, s1_cons, s2_prod));
                 }
 
                 let cap_count = Arc::clone(&loopback_captured_samples);
@@ -444,8 +446,7 @@ impl StreamingVirtualMicPipeline {
 
         // Fallback when virtual mic driver is unavailable: direct speakers if monitor_speakers=true.
         if monitor_speakers {
-            let host = cpal::default_host();
-            if let Some(spk) = host.default_output_device() {
+            if let Some(spk) = platform::with_cpal_host(|host| host.default_output_device())? {
                 let spk_cfg = spk
                     .default_output_config()
                     .map_err(|e| SonloError::Audio(format!("default_output_config failed: {e}")))?;

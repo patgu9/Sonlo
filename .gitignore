@@ -19,6 +19,7 @@
 # Local Documentation
 # =============================================================================
 .agents/
+skills-lock.json
 
 # =============================================================================
 # Secrets, Signing Material & Local Overrides (never commit plaintext secrets)

@@ -140,39 +140,67 @@ struct PullerState {
     draining: bool,
     fade: FadeState,
     recovery_gap: Option<usize>,
+    recovery_budget_used: usize,
+    fast_resume_cooldown: usize,
 }
 
 pub(crate) struct CallbackUnderrunPuller {
     jitter_gate: JitterPlaybackGate,
     fade_samples: usize,
     packet_frames: usize,
+    fast_resume_cooldown_samples: usize,
     state: PullerState,
 }
 
 impl CallbackUnderrunPuller {
     pub(crate) fn new(sample_rate: u32) -> Self {
         let packet_frames = (((u64::from(sample_rate) * 20) / 1000) as usize).max(1);
+        let fast_resume_cooldown_samples =
+            (((u64::from(sample_rate) * 400) / 1000) as usize).max(1);
         Self::with_config(
             JitterPlaybackGate::for_sample_rate(sample_rate),
             fade_samples_for_rate(sample_rate),
             packet_frames,
+            fast_resume_cooldown_samples,
+        )
+    }
+
+    pub(crate) fn monitor_prime_samples(sample_rate: u32) -> usize {
+        (((u64::from(sample_rate) * 40) / 1000) as usize).max(256)
+    }
+
+    pub(crate) fn for_monitor(sample_rate: u32) -> Self {
+        let rebuffer_samples = (((u64::from(sample_rate) * 30) / 1000) as usize).max(128);
+        let packet_frames = (((u64::from(sample_rate) * 20) / 1000) as usize).max(1);
+        let fast_resume_cooldown_samples =
+            (((u64::from(sample_rate) * 400) / 1000) as usize).max(1);
+        Self::with_config(
+            JitterPlaybackGate::with_thresholds(
+                Self::monitor_prime_samples(sample_rate),
+                rebuffer_samples,
+            ),
+            fade_samples_for_rate(sample_rate),
+            packet_frames,
+            fast_resume_cooldown_samples,
         )
     }
 
     #[cfg(test)]
     pub(crate) fn with_gate(jitter_gate: JitterPlaybackGate, fade_samples: usize) -> Self {
-        Self::with_config(jitter_gate, fade_samples, usize::MAX)
+        Self::with_config(jitter_gate, fade_samples, usize::MAX, 0)
     }
 
     fn with_config(
         jitter_gate: JitterPlaybackGate,
         fade_samples: usize,
         packet_frames: usize,
+        fast_resume_cooldown_samples: usize,
     ) -> Self {
         Self {
             jitter_gate,
             fade_samples: fade_samples.max(1),
             packet_frames,
+            fast_resume_cooldown_samples,
             state: PullerState::default(),
         }
     }
@@ -180,6 +208,12 @@ impl CallbackUnderrunPuller {
     pub(crate) fn reset(&mut self) {
         self.jitter_gate.reset();
         self.state = PullerState::default();
+    }
+
+    fn clear_recovery_budget(&mut self) {
+        self.state.recovery_gap = None;
+        self.state.recovery_budget_used = 0;
+        self.state.fast_resume_cooldown = 0;
     }
 
     #[cfg(test)]
@@ -231,7 +265,12 @@ impl CallbackUnderrunPuller {
         };
 
         let (playing, boundary_underrun) = if can_fast_resume {
+            let used = self.state.recovery_gap.unwrap_or(0);
             self.jitter_gate.resume_primed();
+            if self.fast_resume_cooldown_samples > 0 {
+                self.state.recovery_budget_used = used;
+                self.state.fast_resume_cooldown = self.fast_resume_cooldown_samples;
+            }
             (true, false)
         } else {
             self.jitter_gate.should_play(available_samples, draining)
@@ -243,6 +282,10 @@ impl CallbackUnderrunPuller {
         if playing {
             self.state.recovery_gap = None;
             if !was_primed {
+                if !can_fast_resume {
+                    self.state.recovery_budget_used = 0;
+                    self.state.fast_resume_cooldown = 0;
+                }
                 if had_played || self.state.fade.remaining > 0 {
                     self.state.fade = FadeState {
                         origin: self.state.last_sample,
@@ -255,7 +298,9 @@ impl CallbackUnderrunPuller {
         } else {
             if boundary_underrun {
                 underruns.fetch_add(1, Ordering::Relaxed);
-                self.state.recovery_gap = Some(0);
+                self.state.recovery_gap = Some(self.state.recovery_budget_used);
+            } else if draining && available_samples == 0 {
+                self.clear_recovery_budget();
             }
             if was_primed {
                 self.start_fade_out();
@@ -271,6 +316,12 @@ impl CallbackUnderrunPuller {
     ) -> f32 {
         if self.state.playing {
             if let Some(v) = cons.try_pop() {
+                if self.state.fast_resume_cooldown > 0 {
+                    self.state.fast_resume_cooldown -= 1;
+                    if self.state.fast_resume_cooldown == 0 {
+                        self.state.recovery_budget_used = 0;
+                    }
+                }
                 let out = if self.state.fade.remaining > 0 {
                     self.state.fade.remaining -= 1;
                     let done = self.fade_samples - self.state.fade.remaining;
@@ -285,10 +336,11 @@ impl CallbackUnderrunPuller {
             self.state.playing = false;
             if self.state.draining {
                 self.jitter_gate.on_drain_complete();
+                self.clear_recovery_budget();
             } else {
                 underruns.fetch_add(1, Ordering::Relaxed);
                 self.jitter_gate.on_underrun();
-                self.state.recovery_gap = Some(0);
+                self.state.recovery_gap = Some(self.state.recovery_budget_used);
             }
             self.start_fade_out();
         }

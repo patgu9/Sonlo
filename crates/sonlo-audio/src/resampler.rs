@@ -28,7 +28,7 @@ impl StreamingMonoResampler {
     /// When `src_rate == dst_rate`, operates as a zero-overhead passthrough.
     /// Zero rates or extreme ratios outside `[1/32, 32]` degrade safely to a no-op without OOM.
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
-        let chunk_size_in = ((src_rate as usize) / 50).clamp(160, 2048); // ~20 ms blocks
+        let chunk_size_in = ((src_rate as usize) / 100).clamp(160, 2048);
         let mut invalid_rates = if src_rate == 0 || dst_rate == 0 {
             true
         } else {
@@ -223,5 +223,23 @@ mod tests {
         let _ = rs.push(&[0.25_f32; 600]);
         rs.reset();
         assert!(rs.flush().is_empty());
+    }
+
+    /// [TC-AUD-062] [Anti-Aliasing Resampler: 250ms Gemini Packet Cadence]
+    #[test]
+    fn resampler_24k_to_48k_250ms_packets_emit_uniform_blocks_without_odd_even_remainder() {
+        let mut rs = StreamingMonoResampler::new(24_000, 48_000);
+        let pkt = vec![0.25_f32; 6_000];
+        let lens: Vec<usize> = (0..4).map(|_| rs.push(&pkt).len()).collect();
+        assert!(
+            lens[0] >= 11_900,
+            "packet 0 (250ms @ 24kHz) must emit >= 11,900 samples @ 48kHz, got {lens:?}"
+        );
+        for (idx, &len) in lens.iter().enumerate().skip(1) {
+            assert_eq!(
+                len, 12_000,
+                "packet {idx} must emit exactly 12,000 samples without odd/even remainder alternation (all={lens:?})"
+            );
+        }
     }
 }

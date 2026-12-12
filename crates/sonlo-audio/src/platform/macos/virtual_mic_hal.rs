@@ -31,10 +31,7 @@ use ringbuf::HeapRb;
 use sonlo_core::types::{DeviceManifest, SonloError};
 
 use crate::platform::{with_cpal_host, VirtualMicWriterBackend};
-use crate::playback::{
-    fade_samples_for_rate, resample_linear_mono, validate_sample_rate, CallbackUnderrunPuller,
-    JitterPlaybackGate,
-};
+use crate::playback::{resample_linear_mono, validate_sample_rate, CallbackUnderrunPuller};
 use crate::resampler::StreamingMonoResampler;
 use crate::virtual_mic::{LoopbackVerificationReport, VirtualMicDriverInspection};
 
@@ -748,10 +745,8 @@ struct StreamWriterCtx {
     flush_epoch: Arc<AtomicU64>,
     seen_flush_epoch: u64,
     draining: Arc<AtomicBool>,
-    jitter_gate: JitterPlaybackGate,
+    puller: CallbackUnderrunPuller,
     underruns: Arc<AtomicUsize>,
-    fade_samples: usize,
-    last_sample: f32,
 }
 
 unsafe extern "C" fn stream_writer_io_proc(
@@ -788,8 +783,7 @@ unsafe extern "C" fn stream_writer_io_proc(
     if cur_epoch != ctx.seen_flush_epoch {
         ctx.seen_flush_epoch = cur_epoch;
         while ctx.cons.try_pop().is_some() {}
-        ctx.jitter_gate.reset();
-        ctx.last_sample = 0.0;
+        ctx.puller.reset();
     }
 
     if buffers.is_empty() {
@@ -809,26 +803,17 @@ unsafe extern "C" fn stream_writer_io_proc(
         }
         let ch = (b.mNumberChannels as usize).max(1);
         let total_frames = b_floats.div_ceil(ch);
-        let mut puller = CallbackUnderrunPuller::begin(
+        ctx.puller.begin(
             ctx.cons.occupied_len(),
             draining,
             total_frames,
-            ctx.fade_samples,
-            ctx.last_sample,
-            &mut ctx.jitter_gate,
             &ctx.underruns,
         );
         // SAFETY: `b.mData` is verified non-null and `f32`-aligned, and CoreAudio grants
         // writable access to `b_floats` `f32` samples for this IOProc.
         let slice = unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
-        for (frame_idx, frame) in slice.chunks_mut(ch).enumerate() {
-            let s = puller.next_sample(
-                total_frames - frame_idx,
-                &mut ctx.cons,
-                &mut ctx.last_sample,
-                &mut ctx.jitter_gate,
-                &ctx.underruns,
-            );
+        for frame in slice.chunks_mut(ch) {
+            let s = ctx.puller.next_sample(&mut ctx.cons, &ctx.underruns);
             for slot in frame.iter_mut() {
                 *slot = s;
             }
@@ -850,24 +835,15 @@ unsafe extern "C" fn stream_writer_io_proc(
             return 0;
         }
 
-        let mut puller = CallbackUnderrunPuller::begin(
+        ctx.puller.begin(
             ctx.cons.occupied_len(),
             draining,
             max_frames,
-            ctx.fade_samples,
-            ctx.last_sample,
-            &mut ctx.jitter_gate,
             &ctx.underruns,
         );
 
         for frame_idx in 0..max_frames {
-            let s = puller.next_sample(
-                max_frames - frame_idx,
-                &mut ctx.cons,
-                &mut ctx.last_sample,
-                &mut ctx.jitter_gate,
-                &ctx.underruns,
-            );
+            let s = ctx.puller.next_sample(&mut ctx.cons, &ctx.underruns);
             for b in buffers.iter_mut() {
                 let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
                 if b.mData.is_null()
@@ -917,10 +893,8 @@ impl LiveHalWriter {
             flush_epoch,
             seen_flush_epoch,
             draining,
-            jitter_gate: JitterPlaybackGate::for_sample_rate(sample_rate),
+            puller: CallbackUnderrunPuller::new(sample_rate),
             underruns,
-            fade_samples: fade_samples_for_rate(sample_rate),
-            last_sample: 0.0,
         }));
         let mut io_proc_id: AudioDeviceIOProcID = None;
         // SAFETY: `ctx_ptr` is a valid heap allocation kept alive until `LiveHalWriter::drop`.
@@ -1002,7 +976,7 @@ impl Drop for LiveHalWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playback::pcm16_to_f32;
+    use crate::playback::{fade_samples_for_rate, pcm16_to_f32};
 
     const SRC_RATE: u32 = 24_000;
     const DST_RATE: u32 = 48_000;
@@ -1030,10 +1004,8 @@ mod tests {
             flush_epoch,
             seen_flush_epoch,
             draining,
-            jitter_gate: JitterPlaybackGate::for_sample_rate(DST_RATE),
+            puller: CallbackUnderrunPuller::new(DST_RATE),
             underruns,
-            fade_samples: fade_samples_for_rate(DST_RATE),
-            last_sample: 0.0,
         }
     }
 
@@ -1241,14 +1213,14 @@ mod tests {
         );
     }
 
-    /// [TC-AUD-055] [HAL IOProc Paced Playback Both Layouts]
+    /// [TC-AUD-055] [HAL `IOProc` Paced Playback Both Layouts]
     #[test]
     fn stream_writer_io_proc_eliminates_paced_stutter_across_both_buffer_layouts() {
         run_paced_io_proc(false);
         run_paced_io_proc(true);
     }
 
-    /// [TC-AUD-056] [HAL IOProc Flush Epoch Cutoff]
+    /// [TC-AUD-056] [HAL `IOProc` Flush Epoch Cutoff]
     #[test]
     fn stream_writer_io_proc_flush_epoch_cutoff_clears_state_without_replay() {
         let rb = HeapRb::<f32>::new(16_384);

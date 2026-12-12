@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
-use super::{fade_samples_for_rate, pcm16_to_f32, CallbackUnderrunPuller, JitterPlaybackGate};
+use super::{fade_samples_for_rate, pcm16_to_f32, CallbackUnderrunPuller};
 use crate::resampler::StreamingMonoResampler;
 
 const SRC_RATE: u32 = 24_000;
@@ -15,27 +15,22 @@ const NEAR_ZERO_EPS: f32 = 1e-4;
 const ACTIVE_EPS: f32 = 1e-3;
 
 struct PullerHarness {
-    gate: JitterPlaybackGate,
-    fade_samples: usize,
-    last_sample: f32,
+    puller: CallbackUnderrunPuller,
 }
 
 impl PullerHarness {
     fn new(sample_rate: u32) -> Self {
         Self {
-            gate: JitterPlaybackGate::for_sample_rate(sample_rate),
-            fade_samples: fade_samples_for_rate(sample_rate),
-            last_sample: 0.0,
+            puller: CallbackUnderrunPuller::new(sample_rate),
         }
     }
 
     fn reset(&mut self) {
-        self.gate.reset();
-        self.last_sample = 0.0;
+        self.puller.reset();
     }
 
     fn is_primed(&self) -> bool {
-        self.gate.is_primed()
+        self.puller.is_primed()
     }
 
     fn render_callback(
@@ -46,23 +41,10 @@ impl PullerHarness {
         underruns: &AtomicUsize,
         out: &mut Vec<f32>,
     ) {
-        let mut puller = CallbackUnderrunPuller::begin(
-            cons.occupied_len(),
-            draining,
-            total_frames,
-            self.fade_samples,
-            self.last_sample,
-            &mut self.gate,
-            underruns,
-        );
-        for frame_idx in 0..total_frames {
-            let s = puller.next_sample(
-                total_frames - frame_idx,
-                cons,
-                &mut self.last_sample,
-                &mut self.gate,
-                underruns,
-            );
+        self.puller
+            .begin(cons.occupied_len(), draining, total_frames, underruns);
+        for _ in 0..total_frames {
+            let s = self.puller.next_sample(cons, underruns);
             out.push(s);
         }
     }
@@ -126,8 +108,8 @@ fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> Scenario
             let pcm = generate_pcm24k_sine(src_cursor, count);
             src_cursor += count;
             let f32_in = pcm16_to_f32(&pcm);
-            let resampled = resampler.push(&f32_in);
-            for s in resampled {
+            let upsampled = resampler.push(&f32_in);
+            for s in upsampled {
                 pushed_energy += f64::from(s) * f64::from(s);
                 pushed_samples += 1;
                 assert!(prod.try_push(s).is_ok(), "ring buffer overflow in test");

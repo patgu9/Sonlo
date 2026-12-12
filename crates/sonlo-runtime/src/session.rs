@@ -94,6 +94,7 @@ pub enum SessionInputSource {
 pub struct SessionConfig {
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
+    pub terms_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub endpoint_url: String,
@@ -838,6 +839,7 @@ where
         endpoint_url: config.endpoint_url.clone(),
         source_language: config.source_lang.clone(),
         system_prompt: config.system_prompt.clone(),
+        terms_prompt: None,
         ..AiClientConfig::for_pipeline(
             config.pipeline,
             lang,

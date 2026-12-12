@@ -27,6 +27,7 @@ use crate::terminal::{
 pub struct PttCliOptions {
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
+    pub terms_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model: String,
     pub endpoint_url: Option<String>,
@@ -353,6 +354,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     let session_cfg = SessionConfig {
         pipeline: opts.pipeline,
         system_prompt: opts.system_prompt,
+        terms_prompt: None,
         provider: opts.provider,
         model_id: opts.model,
         endpoint_url,
@@ -397,6 +399,7 @@ mod tests {
         let opts = PttCliOptions {
             pipeline: TranslationPipeline::LiveTranslate,
             system_prompt: None,
+            terms_prompt: None,
             provider: AiProviderKind::CustomLiveWs,
             model: "live-model".into(),
             endpoint_url: Some(

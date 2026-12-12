@@ -291,6 +291,7 @@ impl NativeAppEngine {
         let session_cfg = SessionConfig {
             pipeline,
             system_prompt: config.system_prompt,
+            terms_prompt: None,
             provider,
             model_id: config
                 .model

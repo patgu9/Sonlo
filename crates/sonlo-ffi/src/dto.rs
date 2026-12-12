@@ -79,6 +79,8 @@ pub struct FfiSessionConfig {
     pub pipeline: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub terms_prompt: Option<String>,
     pub provider: String,
     pub model: Option<String>,
     pub endpoint_url: Option<String>,

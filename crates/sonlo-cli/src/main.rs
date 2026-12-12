@@ -34,12 +34,15 @@ struct TranslationArgs {
     /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
     #[arg(long, value_name = "TEXT")]
     system_prompt: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    terms_prompt: Option<String>,
 }
 
 struct TranslationOptions {
     pipeline: TranslationPipeline,
     model_id: String,
     system_prompt: Option<String>,
+    terms_prompt: Option<String>,
 }
 
 impl TranslationArgs {
@@ -63,6 +66,7 @@ impl TranslationArgs {
             pipeline,
             model_id,
             system_prompt,
+            terms_prompt: self.terms_prompt,
         })
     }
 }
@@ -370,6 +374,7 @@ async fn main() -> Result<()> {
             ptt::run_ptt_simulation(ptt::PttCliOptions {
                 pipeline: translation.pipeline,
                 system_prompt: translation.system_prompt,
+                terms_prompt: translation.terms_prompt,
                 provider: provider_kind,
                 model: translation.model_id,
                 endpoint_url,

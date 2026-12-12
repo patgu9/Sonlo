@@ -69,6 +69,33 @@ impl TranslationPipeline {
     }
 }
 
+pub const DEFAULT_LIVE_PROMPT_TEMPLATE: &str = "";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LivePromptParams<'a> {
+    pub target_language_code: &'a str,
+    pub source_language_code: Option<&'a str>,
+    pub terms_prompt: Option<&'a str>,
+}
+
+impl fmt::Debug for LivePromptParams<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LivePromptParams").finish_non_exhaustive()
+    }
+}
+
+pub fn render_live_prompt_template(_template: &str, _params: &LivePromptParams<'_>) -> String {
+    String::new()
+}
+
+pub fn build_live_prompt_system_instruction_with_terms(
+    _target_language_code: &str,
+    _source_language_code: Option<&str>,
+    _terms_prompt: Option<&str>,
+) -> String {
+    String::new()
+}
+
 /// Instruct the general Live model to interpret speech, including assistant-directed requests.
 pub fn build_live_prompt_system_instruction(
     target_language_code: &str,
@@ -106,6 +133,7 @@ pub struct SetupMessageRequest<'a> {
     pub resumption_handle: Option<&'a str>,
     pub source_opts: SourceLanguageSetupOptions<'a>,
     pub custom_system_instruction: Option<&'a str>,
+    pub terms_prompt: Option<&'a str>,
 }
 
 impl fmt::Debug for SetupMessageRequest<'_> {
@@ -254,6 +282,7 @@ pub fn build_setup_message_with_options(
         resumption_handle,
         source_opts,
         custom_system_instruction: None,
+        terms_prompt: None,
     })
 }
 
@@ -672,6 +701,7 @@ mod tests {
             resumption_handle: Some("private-handle"),
             source_opts: SourceLanguageSetupOptions::full(Some(" cmn ")),
             custom_system_instruction: Some("  "),
+            terms_prompt: None,
         }
     }
 

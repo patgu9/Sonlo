@@ -138,6 +138,7 @@ fn mock_session_config(
         provider: AiProviderKind::CustomLiveWs,
         pipeline: TranslationPipeline::LiveTranslate,
         system_prompt: None,
+        terms_prompt: None,
         model_id: "mock-live-model".into(),
         endpoint_url,
         api_key: Zeroizing::new("mock-local-key".into()),

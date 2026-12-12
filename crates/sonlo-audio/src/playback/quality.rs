@@ -486,8 +486,27 @@ fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
 
 /// [TC-AUD-053] [Playback Quality: Recovery Budget & Rebuffer Boundary]
 #[test]
-fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
+fn playback_shortages_resume_within_budget_and_rebuffer_after_expiry() {
     let fade_budget = fade_samples_for_rate(DST_RATE);
+
+    for empty_callbacks in [1, 2] {
+        let mut h = PullerHarness::new(DST_RATE, 8_192);
+        h.push_dc(13 * CALLBACK_FRAMES, 0.7);
+        h.render_n(13, false, CALLBACK_FRAMES);
+        assert_eq!(h.underruns(), 0);
+        h.render_n(empty_callbacks, false, CALLBACK_FRAMES);
+        h.push_dc(CALLBACK_FRAMES, -0.7);
+        let resumed = h.render(false, CALLBACK_FRAMES);
+        if empty_callbacks == 1 {
+            assert_eq!(resumed[CALLBACK_FRAMES - 1], -0.7);
+            assert_eq!(h.buffered(), 0);
+        } else {
+            assert!(resumed.iter().all(|&s| s == 0.0));
+            assert_eq!(h.buffered(), CALLBACK_FRAMES);
+        }
+        assert_eq!(h.underruns(), 1);
+        assert!(max_step(&h.output) < 0.05);
+    }
 
     {
         let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget + 56, 0.7);

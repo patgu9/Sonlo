@@ -154,7 +154,7 @@ async fn spawn_mock_ws_server() -> String {
 
 fn assert_send_sync<T: Send + Sync>() {}
 
-/// [TC-FFI-001] [FFI Boundary] [Preflight & Devices]
+/// [TC-FFI-001]
 #[test]
 fn ffi_engine_evaluate_preflight_reports_missing_system_and_model_checks() {
     assert_send_sync::<NativeAppEngine>();
@@ -192,7 +192,7 @@ fn ffi_engine_evaluate_preflight_reports_missing_system_and_model_checks() {
     );
 }
 
-/// [TC-FFI-002] [FFI Boundary] [Session Lifecycle]
+/// [TC-FFI-002]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events() {
     let url = spawn_mock_ws_server().await;
@@ -310,7 +310,7 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         .any(|e| matches!(e, FfiAppEvent::TranscriptUpdate { .. })));
 }
 
-/// [TC-FFI-003] [FFI Boundary] [Privacy Redaction]
+/// [TC-FFI-003]
 #[test]
 fn ffi_app_event_debug_formatting_redacts_transcript_text() {
     let ev = FfiAppEvent::TranscriptUpdate {
@@ -564,14 +564,13 @@ impl NativeEventSink for ReentrantStopSink {
     }
 }
 
-/// [TC-FFI-004] [FFI Boundary] [Lifecycle Restart]
+/// [TC-FFI-004]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
     let good_url = spawn_mock_ws_server().await;
     let bad_url = spawn_rejecting_ws_server().await;
     let engine = Arc::new(NativeAppEngine::new().expect("create NativeAppEngine"));
 
-    // 1. Start -> SessionReady -> Stop -> Start -> SessionReady -> Stop
     for _ in 0..2 {
         let sink = Arc::new(RecordingSink::new());
         engine
@@ -596,8 +595,6 @@ async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
         assert_eq!(stopped.state, TransportState::Disconnected);
     }
 
-    // 2. Natural error exit clears Running slot and snapshot BEFORE emitting Error/SessionStopped,
-    // allowing immediate restart from the SessionStopped callback without stale overwrite or self-join.
     let err_recording = Arc::new(RecordingSink::new());
     let restart_sink = Arc::new(RecordingSink::new());
     let err_sink = Arc::new(RestartOnErrorStopSink {
@@ -669,7 +666,7 @@ async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
     assert_eq!(final_snap.state, TransportState::Disconnected);
 }
 
-/// [TC-FFI-005] [FFI Boundary] [Reentrant Callback Safety]
+/// [TC-FFI-005]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
     let url = spawn_mock_ws_server().await;
@@ -714,7 +711,6 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
     assert!(!snap.is_running);
     assert_eq!(snap.state, TransportState::Disconnected);
 
-    // Engine must remain usable after a re-entrant stop.
     let second_sink = Arc::new(RecordingSink::new());
     engine
         .start_session(
@@ -735,7 +731,7 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
         .expect("external stop_session succeeds after re-entrant stop");
 }
 
-/// [TC-FFI-006] [FFI Boundary] [Privacy Redaction]
+/// [TC-FFI-006]
 #[test]
 fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {

@@ -1,4 +1,4 @@
-//! In-memory real-time transcript stream with `clear_gen` watermark barrier & delta sequencing (TR14 / TR25).
+//! In-memory transcript with sequenced updates and per-turn cutoffs for cleared audio.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -48,8 +48,8 @@ impl std::fmt::Debug for TranscriptEntryKind {
     }
 }
 
-/// Merges an incoming transcription `text` fragment into `dst` while enforcing `finished`
-/// idempotency and preventing duplicate concatenation of cumulative final summaries (P0-B / F4-AC1).
+/// Merges a fragment without duplicating text from a cumulative final summary.
+/// Once a channel finishes, further fragments for that channel have no effect.
 ///
 /// Returns `true` if `dst` or `*channel_finished` changed.
 pub fn merge_transcription_fragment(
@@ -71,7 +71,7 @@ pub fn merge_transcription_fragment(
             let dst_trimmed = dst.trim();
             let text_trimmed = text.trim();
             if text_trimmed.is_empty() {
-                // Empty/whitespace-only final marker: keep accumulated text.
+                // A whitespace-only final marker ends the channel without replacing its text.
             } else if text_trimmed == dst_trimmed {
                 if dst != text_trimmed {
                     dst.clear();
@@ -102,7 +102,7 @@ pub fn merge_transcription_fragment(
 
 fn append_fragment_with_spacing(dst: &mut String, text: &str) {
     if !dst.is_empty() && !dst.ends_with(' ') && !text.starts_with(' ') {
-        // Keep CJK compact; add space only between ASCII alphanumeric words
+        // Avoid inserting spaces between Chinese, Japanese, or Korean characters.
         let needs_space = dst
             .chars()
             .last()
@@ -163,15 +163,15 @@ pub struct TranscriptSnapshot {
     pub entries: Vec<TranscriptEntry>,
 }
 
-/// Owns the in-memory transcript entries and enforces TR14 & TR25 invariants.
+/// Stores transcript entries and emits sequenced changes for consumers.
 #[derive(Debug, Default)]
 pub struct TranscriptStore {
     next_seq: u64,
     next_entry_id: u64,
     clear_gen: u64,
-    /// Per-`(conn_gen, turn_gen)` TR25 anti-resurrection watermarks.
+    /// Audio cutoffs for each cleared `(conn_gen, turn_gen)` pair.
     /// - `Some(wm)`: only fragments with reliable `audio_offset_ms >= wm` may create a post-clear entry.
-    /// - `None`: fail-closed — no fragments from this cleared turn may resurrect an entry.
+    /// - `None`: discard every later fragment for this turn.
     cleared_turn_watermarks: HashMap<(u64, u64), Option<u64>>,
     passthrough_marked_turns: HashSet<u64>,
     entries: Vec<TranscriptEntry>,
@@ -198,8 +198,8 @@ impl TranscriptStore {
         }
     }
 
-    /// Clears all entries, advances `clear_gen`, records per-turn anti-resurrection watermarks,
-    /// and marks any currently active `(conn_gen, turn_gen)` entries as cleared (TR25).
+    /// Clears all entries and advances `clear_gen`. Records the active turn’s audio cutoff
+    /// even if its first fragment has yet to arrive.
     pub fn clear(
         &mut self,
         active_turn: Option<(u64, u64)>,
@@ -209,9 +209,8 @@ impl TranscriptStore {
         self.clear_with_turns(&active_slice, &[], current_turn_input_watermark_ms)
     }
 
-    /// Clears all entries while registering both the primary active turn(s) (using
-    /// `current_turn_input_watermark_ms`) and any background/draining or already-finalized turns
-    /// (which always receive fail-closed `None` watermarks so late packets cannot resurrect them).
+    /// Clears entries and applies `current_turn_input_watermark_ms` to active turns.
+    /// Closed turns, including draining and finalized turns, reject all late fragments.
     pub fn clear_with_turns(
         &mut self,
         active_turns: &[(u64, u64)],
@@ -252,7 +251,7 @@ impl TranscriptStore {
         map.entry(key)
             .and_modify(|existing| {
                 *existing = match (*existing, new_wm) {
-                    // Fail-closed: once cleared with no watermark (or finalized), never relax it.
+                    // A later clear cannot restore eligibility for a blocked turn.
                     (None, _) | (_, None) => None,
                     (Some(old), Some(new)) => Some(old.max(new)),
                 };
@@ -260,8 +259,8 @@ impl TranscriptStore {
             .or_insert(new_wm);
     }
 
-    /// Upserts a source or target transcription fragment with TR25 anti-resurrection protection
-    /// and P0-B `language_code` / `finished` metadata handling.
+    /// Inserts or updates source or target text, language, and completion status.
+    /// For a cleared turn, the audio offset must be known and meet the recorded cutoff.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_translation_fragment(
         &mut self,
@@ -281,14 +280,11 @@ impl TranscriptStore {
         let key = (conn_gen, turn_gen);
         if let Some(&turn_watermark) = self.cleared_turn_watermarks.get(&key) {
             match (audio_offset_ms, turn_watermark) {
-                // Reliable offset AT/AFTER this turn's watermark -> allow new entry under current clear_gen.
                 (Some(offset), Some(watermark)) if offset >= watermark => {}
-                // Offset before watermark, missing offset, or fail-closed None watermark -> drop (TR25).
                 _ => return None,
             }
         }
 
-        // Find an active (non-finalized) entry belonging to (conn_gen, turn_gen, current clear_gen)
         if let Some(entry) = self.entries.iter_mut().rev().find(|e| {
             e.conn_gen == conn_gen
                 && e.turn_gen == turn_gen
@@ -332,7 +328,6 @@ impl TranscriptStore {
             return Some(self.emit(TranscriptDeltaOp::Updated(updated)));
         }
 
-        // Do not open a duplicate entry if this turn already finalized under the current clear_gen.
         if self.entries.iter().rev().any(|e| {
             e.conn_gen == conn_gen
                 && e.turn_gen == turn_gen
@@ -343,7 +338,7 @@ impl TranscriptStore {
             return None;
         }
 
-        // Never create a blank ghost row from an empty-text finish/language-only marker.
+        // A final marker or language update can arrive before the first text fragment.
         if text.is_empty() {
             return None;
         }
@@ -385,7 +380,7 @@ impl TranscriptStore {
     }
 
     /// Appends a single `PassthroughUntranslated` marker upon the first non-zero passthrough
-    /// output sample of a turn (F4-AC1 / TR14). Never duplicates within the same turn.
+    /// output sample of a turn. Later samples in the same turn do not add another marker.
     pub fn mark_passthrough_first_nonzero_sample(
         &mut self,
         turn_gen: u64,
@@ -437,7 +432,7 @@ pub struct SequenceGapError {
     pub got: u64,
 }
 
-/// Consumer-side sequence gap detector that triggers atomic snapshot resync (TR25).
+/// Tracks transcript changes and reports sequence gaps that require a fresh snapshot.
 #[derive(Debug, Default)]
 pub struct TranscriptConsumerTracker {
     last_seq: u64,
@@ -500,7 +495,7 @@ impl TranscriptConsumerTracker {
 mod tests {
     use super::*;
 
-    /// [TC-CORE-027] [TR14] [TR25]
+    /// [TC-CORE-027]
     #[test]
     fn transcript_store_formats_cjk_compactly_and_spaces_ascii_words() {
         let mut store = TranscriptStore::new();
@@ -540,13 +535,12 @@ mod tests {
         assert!(store.finalize_turn(1).is_none());
     }
 
-    /// [TC-P0B-001] [P0-B] [F4-AC1]
+    /// [TC-P0B-001]
     #[test]
     fn merge_transcription_fragment_prevents_duplicate_final_summaries_and_handles_empty_finish() {
         let mut buf = String::new();
         let mut fin = false;
 
-        // Incremental deltas followed by identical cumulative final summary (F4-E14)
         assert!(merge_transcription_fragment(
             &mut buf, &mut fin, "Hello ", false
         ));
@@ -561,7 +555,6 @@ mod tests {
         ));
         assert_eq!(buf, "Hello world.");
         assert!(fin);
-        // Repeated final packet is a no-op
         assert!(!merge_transcription_fragment(
             &mut buf,
             &mut fin,
@@ -570,7 +563,6 @@ mod tests {
         ));
         assert_eq!(buf, "Hello world.");
 
-        // Cumulative summary that appends trailing punctuation replaces cleanly without doubling
         let mut zh = String::new();
         let mut zh_fin = false;
         assert!(merge_transcription_fragment(
@@ -594,7 +586,6 @@ mod tests {
         assert_eq!(zh, "你好世界。");
         assert!(zh_fin);
 
-        // Final packet carrying a genuine new trailing delta appends normally
         let mut tail = String::new();
         let mut tail_fin = false;
         assert!(merge_transcription_fragment(
@@ -612,7 +603,6 @@ mod tests {
         assert_eq!(tail, "Good morning.");
         assert!(tail_fin);
 
-        // Empty-text finish marker finalizes without altering accumulated text
         let mut empty_fin_buf = String::from("Done");
         let mut empty_fin = false;
         assert!(merge_transcription_fragment(
@@ -625,7 +615,7 @@ mod tests {
         assert!(empty_fin);
     }
 
-    /// [TC-CORE-032] [TR26]
+    /// [TC-CORE-032]
     #[test]
     fn transcript_entry_and_kind_debug_redact_user_text() {
         let kind = TranscriptEntryKind::Translation {

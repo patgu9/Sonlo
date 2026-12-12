@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
 
-/// The 7 canonical transport states defined in product-design.md v4 & tech-design.md v3.
+/// Transport states for translation and microphone passthrough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransportState {
     /// 未连接
@@ -22,7 +22,7 @@ pub enum TransportState {
 }
 
 impl TransportState {
-    /// Canonical Chinese display label required by F4-AC2.
+    /// Returns the canonical Chinese display label for this state.
     pub fn canonical_label(self) -> &'static str {
         match self {
             Self::Disconnected => "未连接",
@@ -35,12 +35,12 @@ impl TransportState {
         }
     }
 
-    /// True ONLY when the live translation connection is actively held open (F2-AC5, F2-E13, TR1).
+    /// Returns true when the UI should show the billing notice for a live connection.
     pub fn is_billing_notice_active(self) -> bool {
         matches!(self, Self::Ready | Self::Translating | Self::Tail)
     }
 
-    /// True ONLY in states permitted to emit non-zero audio to the virtual mic (F3-AC3).
+    /// Returns true when the virtual microphone may emit nonzero audio.
     pub fn allows_audio_output(self) -> bool {
         matches!(self, Self::Translating | Self::Tail | Self::PassthroughLive)
     }
@@ -80,14 +80,14 @@ pub enum ForceReleaseReason {
     StopSession,
 }
 
-/// Reason a turn entered the bounded `PendingTurn` waiting substate (TR21).
+/// Reason a turn entered the bounded `PendingTurn` waiting substate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaitReason {
     LanguageSwitch,
     BargeInIsolation,
 }
 
-/// Internal per-turn waiting barrier preventing audio leakage to stale language sessions (TR21).
+/// Internal per-turn waiting barrier preventing audio leakage to stale language sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTurn {
     pub press_id: u64,
@@ -99,7 +99,7 @@ pub struct PendingTurn {
     pub reason: WaitReason,
 }
 
-/// Command acknowledgement contract aligned with `sonlo-ffi` (TR13).
+/// Command acknowledgement contract aligned with `sonlo-ffi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandAck {
     Applied,
@@ -112,7 +112,7 @@ impl CommandAck {
     }
 }
 
-/// System & device preflight issues (5 items, F1-AC3 / TR18).
+/// Issues reported by the five system and device checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SystemPreflightIssue {
     MicPermissionMissing,
@@ -123,14 +123,14 @@ pub enum SystemPreflightIssue {
     HotkeyUnbound,
 }
 
-/// Model session configuration issues (2 items, F2-AC1 / F2-AC2 / TR18).
+/// Issues reported by the two model configuration checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelConfigIssue {
     ApiKeyMissing,
     TargetLanguageMissingOrUnsupported(Option<String>),
 }
 
-/// Separated 5+2 readiness report returned before starting a translation session.
+/// Session readiness with separate system and model configuration results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessReport {
     pub system_missing: Vec<SystemPreflightIssue>,
@@ -184,7 +184,7 @@ where
     Ok(false)
 }
 
-/// Build-time device identity manifest produced by `drivers/macos-blackhole` (TR11 / TR27).
+/// Build-time device identity manifest produced by `drivers/macos-blackhole`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceManifest {
     pub schema_version: u32,
@@ -208,14 +208,14 @@ pub struct DeviceManifest {
     pub binary_sha256: String,
 }
 
-/// Per-modality token breakdown from Sonlo AI `LiveUsageMetadata` (TR1 / P0-3).
+/// Per-modality token breakdown from Sonlo AI `LiveUsageMetadata`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModalityTokenCount {
     pub modality: String,
     pub token_count: u64,
 }
 
-/// Per-connection audio & token accounting for Phase 0 `P0-3` verification (TR1).
+/// Audio and token usage for a single connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUsageMetrics {
     pub conn_gen: u64,
@@ -228,8 +228,7 @@ pub struct SessionUsageMetrics {
     pub prompt_text_tokens: u64,
     pub response_text_tokens: u64,
     pub total_tokens: u64,
-    /// Cumulative sum across all received `LiveUsageMetadata` reports (for incremental delta models
-    /// emitting per-second 25+25 audio token deltas).
+    /// Sum of all `LiveUsageMetadata` reports for models that send per-second deltas.
     pub incremental_prompt_audio_tokens: u64,
     pub incremental_response_audio_tokens: u64,
     pub incremental_prompt_text_tokens: u64,
@@ -280,7 +279,6 @@ impl SessionUsageMetrics {
             }
         }
 
-        // Always accumulate exact incremental deltas.
         self.incremental_prompt_audio_tokens += prompt_audio;
         self.incremental_prompt_text_tokens += prompt_text;
         self.incremental_response_audio_tokens += resp_audio;
@@ -348,7 +346,7 @@ pub enum SonloError {
 mod tests {
     use super::*;
 
-    /// [TC-CORE-028] [F4-AC2] [F3-AC3]
+    /// [TC-CORE-028]
     #[test]
     fn transport_state_labels_billing_audio_gates_and_output_mode_fallback() {
         let cases = [
@@ -383,7 +381,7 @@ mod tests {
         assert_eq!(OutputGateMode::from_u8(99), OutputGateMode::Silence);
     }
 
-    /// [TC-CORE-029] [TR1] [P0-3]
+    /// [TC-CORE-029]
     #[test]
     fn usage_metrics_deduplicates_cumulative_reports_and_tracks_incremental_deltas() {
         let mut metrics = SessionUsageMetrics::new(1);

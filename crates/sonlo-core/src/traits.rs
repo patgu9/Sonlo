@@ -1,7 +1,7 @@
-//! Core capability traits owned by `sonlo-core` (unidirectional dependency boundary, tech-design.md §3.2).
+//! Audio and translation interfaces owned by the core domain.
 //!
-//! Platform audio (`sonlo-audio`) and model adapters (`sonlo-ai`) implement these traits
-//! and inject themselves into `sonlo-core`, preventing circular dependencies.
+//! Platform audio and model adapters implement these traits so the core can run
+//! without depending on either adapter.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ pub struct AudioDeviceSnapshot {
     pub default_mic_loopback: bool,
 }
 
-/// Endpointing strategy evaluated in Phase 0 `P0-1` (TR2).
+/// How the client signals speech boundaries to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndpointingMode {
     /// `automaticActivityDetection.disabled = true` + explicit `activityStart` / `activityEnd`.
@@ -217,7 +217,7 @@ pub trait RealtimeTranslator: Send + Sync {
 mod tests {
     use super::*;
 
-    /// [TC-CORE-031] [TR26]
+    /// [TC-CORE-031]
     #[test]
     fn translator_event_debug_redacts_transcripts_handles_and_pcm_samples() {
         let in_ev = TranslatorEvent::InputTranscription {

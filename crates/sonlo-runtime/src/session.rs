@@ -747,8 +747,8 @@ where
         std::fs::create_dir_all(dir)?;
     }
 
-    // Prepare audio input source FIRST (before opening output monitor stream) so Bluetooth HFP
-    // profiles settle their output sample rate before StreamingVirtualMicPipeline queries output config.
+    // Opening Bluetooth hands-free input can change the output sample rate.
+    // Let the profile settle before the monitor queries the output configuration.
     let mut scripted_wavs_16k = Vec::<Vec<f32>>::new();
     let mut mic_capture = None;
     let mut mic_cons = None;
@@ -860,7 +860,7 @@ where
     let mut next_conn_gen = sm.active_conn_gen().unwrap_or(1);
     let mut lang_ver = 1u64;
 
-    // Connect initial clean ready session (with automatic 1007 downgrade fallback for source_lang hints).
+    // The client retries without unsupported source-language hints on WebSocket close code 1007.
     let initial_conn_gen = next_conn_gen;
     let (initial_client, source_lang_mode) = AiLiveClient::connect_ready(
         initial_conn_gen,
@@ -1054,7 +1054,7 @@ where
                         }
                     }
                     SessionCommand::ScreenLock => {
-                        // TR19 safety override: synchronously close SafetyGate BEFORE async/buffer teardown!
+                        // Screen lock must mute capture synchronously before any asynchronous teardown.
                         let _ = sm.force_release_ptt(ForceReleaseReason::ScreenLock, session_start.elapsed());
                         if let Some(ref cap) = mic_capture {
                             cap.set_capture_active(false);
@@ -1065,7 +1065,7 @@ where
                         ptt_is_down = false;
                         last_space_key_at = None;
                         if was_keyboard_hold {
-                            // Raw TTY receives no OS key-up event; re-arm after hold-inactivity window.
+                            // Raw terminals lack key-up events, so inactivity must re-arm the key.
                             screen_lock_key_zero_deadline =
                                 Some(Instant::now() + Duration::from_millis(config.hold_timeout_ms));
                         } else {
@@ -1469,7 +1469,7 @@ where
                     }
                 }
 
-                // 2. Proactive zero-cost idle refresh at 105 s (before server's 120 s 1008 close).
+                // Refresh before the server closes idle connections at 120 seconds (code 1008).
                 if !config.mock_local
                     && sm.state() == TransportState::Ready
                     && draining_turns.is_empty()
@@ -1780,7 +1780,7 @@ where
                 cap.set_capture_active(false);
             }
 
-            // TR19/F4-AC3: PassthroughLive release must stop raw mic audio immediately with zero tail.
+            // Raw microphone audio has no translated tail and must stop at release.
             if sm.state() == TransportState::PassthroughLive {
                 let _ = sm.on_ptt_up(session_start.elapsed());
                 output_pipeline.flush_barge_in();
@@ -1957,7 +1957,7 @@ where
 mod tests {
     use super::*;
 
-    /// [TC-RT-L0-001] [P0-A] [Comfort Noise]
+    /// [TC-RT-L0-001]
     #[test]
     fn comfort_flush_chunk_is_deterministic_inaudible_and_exact_20ms_frame() {
         let a = comfort_flush_chunk_20ms(0);

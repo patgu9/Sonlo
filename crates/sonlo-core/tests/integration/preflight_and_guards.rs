@@ -5,7 +5,7 @@ use sonlo_core::types::{ModelConfigIssue, SonloError, SystemPreflightIssue, Tran
 
 use crate::common::{boot_to_ready, ready_model_config, ready_preflight};
 
-/// [TC-CORE-001] [F1-AC3] [F2-AC1] [F2-AC2] [TR18]
+/// [TC-CORE-001]
 #[test]
 fn preflight_separates_five_system_checks_and_two_model_configs() {
     let sm = CoreStateMachine::new();
@@ -30,7 +30,7 @@ fn preflight_separates_five_system_checks_and_two_model_configs() {
     assert_eq!(report.model_missing.len(), 2);
 }
 
-/// [TC-CORE-002] [F1-AC2] [F1-E7] [F1-E8]
+/// [TC-CORE-002]
 #[test]
 fn start_session_blocks_default_mic_loopback_and_lists_all_missing_items() {
     let mut sm = CoreStateMachine::new();
@@ -56,7 +56,7 @@ fn start_session_blocks_default_mic_loopback_and_lists_all_missing_items() {
     }
 }
 
-/// [TC-CORE-003] [F1-E4] [F2-AC3]
+/// [TC-CORE-003]
 #[test]
 fn start_session_normalizes_language_and_enters_connecting() {
     let mut sm = CoreStateMachine::new();
@@ -76,7 +76,7 @@ fn start_session_normalizes_language_and_enters_connecting() {
     );
 }
 
-/// [TC-CORE-004] [F2-AC1] [F2-E1] [F2-E3]
+/// [TC-CORE-004]
 #[test]
 fn start_session_rejects_missing_api_key_or_unset_target_language() {
     let mut sm = CoreStateMachine::new();
@@ -115,7 +115,7 @@ fn start_session_rejects_missing_api_key_or_unset_target_language() {
     assert_eq!(sm.state(), TransportState::Disconnected);
 }
 
-/// [TC-CORE-019] [F2-AC1] [F2-E11] [F3-AC1] [F3-E12] [TR13]
+/// [TC-CORE-019]
 #[test]
 fn api_key_edit_and_hotkey_rebind_enforce_serialization_guards() {
     let mut sm = CoreStateMachine::new();

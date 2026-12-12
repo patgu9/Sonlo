@@ -5,7 +5,7 @@ use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
 use crate::common::{boot_to_ready, ready_preflight};
 
-/// [TC-CORE-020] [F3-AC4] [F3-E5] [TR20]
+/// [TC-CORE-020]
 #[test]
 fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override() {
     let mut sm = CoreStateMachine::new();
@@ -52,7 +52,6 @@ fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override()
         CoreAction::AbortDownlinkTurn { .. } | CoreAction::InvalidateTranslatorTurn { .. }
     )));
 
-    // SetupComplete arriving for pipelined fresh conn2 during Translating MUST NOT self-destruct!
     let setup2_actions = sm.handle_event(
         CoreEvent::SetupComplete {
             conn_gen: conn2,
@@ -66,7 +65,6 @@ fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override()
         .any(|a| matches!(a, CoreAction::CloseConnection { conn_gen } if *conn_gen == conn2)));
     assert_eq!(sm.active_conn_gen(), Some(conn2));
 
-    // Late Turn 1 transcript stays on Turn 1; Turn 2 transcript opens its own entry.
     let _ = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -96,7 +94,6 @@ fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override()
     assert_eq!(snap.entries[0].turn_gen, turn1);
     assert_eq!(snap.entries[1].turn_gen, turn2);
 
-    // Silent release of Turn 2 while Turn 1 is still draining -> stays in Tail!
     let _ = sm.on_ptt_up(Duration::from_millis(1800));
     assert_eq!(sm.state(), TransportState::Tail);
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Translated);
@@ -112,7 +109,6 @@ fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override()
         .iter()
         .any(|a| matches!(a, CoreAction::CloseConnection { conn_gen } if *conn_gen == conn1)));
 
-    // Safety override (TR19): lock screen aborts all draining and active turns synchronously!
     let _ = sm.on_ptt_down(Duration::from_secs(3)).unwrap();
     let p3 = sm.active_press_id().unwrap();
     let _ = sm.handle_event(
@@ -131,13 +127,12 @@ fn non_interrupting_pipelined_turns_preserve_turn1_and_respect_safety_override()
         .any(|a| matches!(a, CoreAction::CloseConnection { conn_gen } if *conn_gen == conn2)));
 }
 
-/// [TC-CORE-021] [TR20]
+/// [TC-CORE-021]
 #[test]
 fn tail_idle_and_absolute_timeouts_and_detached_tail_faults_are_isolated() {
     let mut sm = CoreStateMachine::new();
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
 
-    // 1. Normal TailIdleTimeout cleanly finishes Tail -> Ready
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
     let p1 = sm.active_press_id().unwrap();
     let t1 = sm.active_turn_gen();
@@ -154,7 +149,6 @@ fn tail_idle_and_absolute_timeouts_and_detached_tail_faults_are_isolated() {
     assert_eq!(sm.state(), TransportState::Ready);
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
 
-    // 2. Detached draining tail disconnect / timeout warns locally without disrupting active Turn 2!
     let _ = sm.on_ptt_down(Duration::from_secs(6)).unwrap();
     let p2 = sm.active_press_id().unwrap();
     let t2 = sm.active_turn_gen();
@@ -181,7 +175,6 @@ fn tail_idle_and_absolute_timeouts_and_detached_tail_faults_are_isolated() {
         .iter()
         .any(|a| matches!(a, CoreAction::EmitAlert(e) if e.code == "DETACHED_TAIL_TIMEOUT")));
 
-    // 3. Primary active turn TailAbsoluteTimeout -> forces silence and PassthroughIdle
     let p3 = sm.active_press_id().unwrap();
     let t3 = sm.active_turn_gen();
     let _ = sm.handle_event(

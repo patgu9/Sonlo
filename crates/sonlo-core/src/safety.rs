@@ -1,9 +1,8 @@
-//! Lock-free atomic safety gate closing TR4 & TR19.
+//! Lock-free audio gate shared by the session actor and real-time callbacks.
 //!
 //! Packs `(safety_gen: u32, capture_gen: u29, capture_open: u1, output_mode: u2)` into a single
-//! `AtomicU64` word so synchronous safety closes (`stop_session`, `force_release_ptt`, `on_ptt_up`)
-//! and core `try_open_gate` CAS operations have zero TOCTOU race window and zero mutex locks
-//! inside real-time audio callbacks.
+//! `AtomicU64` so a concurrent release or screen lock can invalidate a pending open
+//! without taking a lock in the audio callback.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -133,17 +132,15 @@ impl SafetyGate {
         })
     }
 
-    /// Synchronously handles normal `on_ptt_up` on the caller thread:
-    /// - Always closes `capture_open = false` and advances `capture_gen`.
-    /// - If `is_passthrough_live == true`, also advances `safety_gen` and closes `output = Silence`.
-    /// - If `is_passthrough_live == false` (i.e. `Translating`), preserves `output_mode` so tail
-    ///   translation audio continues uninterrupted until rendered.
+    /// Closes capture and advances `capture_gen` on the caller thread at key release.
+    /// If the caller reports live passthrough or the gate has switched to passthrough,
+    /// also advances `safety_gen` and silences output. Otherwise, translated audio
+    /// can finish playing after release.
     pub fn sync_on_ptt_up(&self, is_passthrough_live: bool) -> (u64, u64) {
         self.update_word(|p| {
             p.capture_open = false;
             p.capture_gen = (p.capture_gen.wrapping_add(1)) & (CAPTURE_GEN_MASK as u32);
-            // Also inspect live atomic `output_mode` so a race with mid-turn disconnect
-            // (`Translating -> PassthroughLive`) still closes passthrough output atomically.
+            // A disconnect can switch to passthrough after the caller reads the state.
             if is_passthrough_live || p.output_mode == OutputGateMode::Passthrough {
                 p.safety_gen = p.safety_gen.wrapping_add(1);
                 p.output_mode = OutputGateMode::Silence;
@@ -160,9 +157,9 @@ impl SafetyGate {
         });
     }
 
-    /// Atomically attempts to open capture and/or output gates via CAS.
-    /// Rejects stale `expected_safety_gen` or stale `expected_capture_gen`, completely closing the
-    /// TR19 race window where a concurrent lock screen or release occurs after core reads state.
+    /// Atomically opens capture or output only if the safety generation still matches.
+    /// Capture and passthrough also require the original capture generation. This lets
+    /// translated audio finish after a normal release while a forced close blocks it.
     pub fn try_open_gate(
         &self,
         expected_safety_gen: u64,
@@ -208,7 +205,7 @@ mod tests {
 
     use super::*;
 
-    /// [TC-CORE-025] [TR4] [TR19]
+    /// [TC-CORE-025]
     #[test]
     fn safety_gate_blocks_stale_safety_gen_and_capture_gen_and_handles_ptt_up_modes() {
         let gate = SafetyGate::new();
@@ -247,7 +244,7 @@ mod tests {
         assert_eq!(gate.output_mode(), OutputGateMode::Silence);
     }
 
-    /// [TC-CORE-026] [TR19]
+    /// [TC-CORE-026]
     #[test]
     fn safety_gate_concurrent_force_close_never_allows_stale_reopen() {
         let gate = Arc::new(SafetyGate::new());
@@ -274,7 +271,6 @@ mod tests {
         assert_eq!(gate.output_mode(), OutputGateMode::Silence);
         assert!(!gate.is_capture_open());
 
-        // Racing sync_on_ptt_up(false) after Translating -> PassthroughLive must still silence output.
         let (s2, c2) = gate.snapshot_gens();
         gate.try_open_gate(s2, c2, true, OutputGateMode::Passthrough)
             .expect("open passthrough");

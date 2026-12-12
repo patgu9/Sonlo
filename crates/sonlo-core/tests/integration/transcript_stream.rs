@@ -8,7 +8,7 @@ use sonlo_core::types::TransportState;
 
 use crate::common::{boot_to_ready, ready_model_config, ready_preflight};
 
-/// [TC-CORE-022] [F4-AC1] [F4-E6] [F4-E7] [TR25]
+/// [TC-CORE-022]
 #[test]
 fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once() {
     let mut sm = CoreStateMachine::new();
@@ -43,12 +43,10 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
     );
     assert_eq!(sm.transcript_snapshot().entries.len(), 1);
 
-    // Clear mid-turn at input watermark 1000ms
     let clear_delta = sm.clear_transcript(Some(1000)).unwrap();
     let new_clear_gen = clear_delta.clear_gen;
     assert_eq!(sm.transcript_snapshot().entries.len(), 0);
 
-    // Late fragment with offset < watermark (800ms) dropped (even with finished=true)
     let actions = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -64,7 +62,6 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
     assert!(actions.is_empty());
     assert_eq!(sm.transcript_snapshot().entries.len(), 0);
 
-    // Late fragment without offset on cleared_mid_turn dropped
     let actions = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -80,7 +77,6 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
     assert!(actions.is_empty());
     assert_eq!(sm.transcript_snapshot().entries.len(), 0);
 
-    // Fragment with offset >= watermark (1200ms) opens fresh entry under new_clear_gen
     let _ = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -97,7 +93,6 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
     assert_eq!(snap.entries.len(), 1);
     assert_eq!(snap.entries[0].clear_gen, new_clear_gen);
 
-    // Mid-turn disconnect -> PassthroughLive -> first non-zero sample appends marker once
     let _ = sm.handle_event(
         CoreEvent::ConnectionLost {
             conn_gen: conn1,
@@ -125,7 +120,6 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
         TranscriptEntryKind::PassthroughUntranslated
     ));
 
-    // Stop retains in-memory transcript; starting a new session clears it (F4-AC1)
     sm.stop_session(Duration::from_secs(3));
     assert_eq!(sm.transcript_snapshot().entries.len(), 2);
     let _ = sm
@@ -138,7 +132,7 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
     assert_eq!(sm.transcript_snapshot().entries.len(), 0);
 }
 
-/// [TC-CORE-023] [TR25]
+/// [TC-CORE-023]
 #[test]
 fn consumer_detects_sequence_gap_and_self_heals_via_snapshot() {
     let mut store = TranscriptStore::new();
@@ -166,7 +160,7 @@ fn consumer_detects_sequence_gap_and_self_heals_via_snapshot() {
     assert!(consumer.entries()[0].finalized);
 }
 
-/// [TC-P0B-001] [P0-B] [F4-AC1] [F4-E13] [F4-E14]
+/// [TC-P0B-001]
 #[test]
 fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_duplication() {
     let mut sm = CoreStateMachine::new();
@@ -175,7 +169,6 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
     let turn1 = sm.active_turn_gen();
 
-    // Stray empty-text finish marker before any text must NOT create a ghost blank entry
     let ghost = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -191,7 +184,6 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
     assert!(ghost.is_empty());
     assert!(sm.transcript_snapshot().entries.is_empty());
 
-    // 1. Source incremental deltas + empty-text finish marker carrying languageCode
     let _ = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -211,7 +203,7 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
             audio_offset_ms: Some(200),
             is_input: true,
             text: "世界".into(),
-            language_code: None, // Omitted on subsequent delta: must preserve "zh-CN"
+            language_code: None,
             finished: false,
         },
         Duration::from_millis(1200),
@@ -222,7 +214,7 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
             turn_gen: turn1,
             audio_offset_ms: Some(300),
             is_input: true,
-            text: String::new(), // Empty-text final boundary signal
+            text: String::new(),
             language_code: None,
             finished: true,
         },
@@ -231,7 +223,6 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
     assert_eq!(finish_in.len(), 1);
     assert!(!sm.transcript_snapshot().entries[0].finalized);
 
-    // 2. Output incremental deltas continue updating the SAME entry even after input finished!
     let _ = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -256,7 +247,6 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
         },
         Duration::from_millis(1450),
     );
-    // Cumulative final summary packet (F4-E14): must finalize WITHOUT duplicating "Hello world."!
     let finish_out = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -286,7 +276,6 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
         }
     );
 
-    // 3. Repeated late final summary after both channels finalized must emit zero deltas & no duplicate row
     let dup = sm.handle_event(
         CoreEvent::TranscriptionFragment {
             conn_gen: conn1,
@@ -302,7 +291,6 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
     assert!(dup.is_empty());
     assert_eq!(sm.transcript_snapshot().entries.len(), 1);
 
-    // 4. Turn without languageCode degrades gracefully with None (F4-E13)
     let _ = sm.on_ptt_up(Duration::from_millis(1600));
     let _ = sm.on_ptt_down(Duration::from_secs(2)).unwrap();
     let conn2 = sm.active_conn_gen().unwrap();
@@ -334,10 +322,9 @@ fn transcription_metadata_preserves_language_codes_and_prevents_final_summary_du
     );
 }
 
-/// [TC-CORE-035] [TR25] [TR26]
+/// [TC-CORE-035]
 #[test]
 fn transcript_clear_fail_closed_and_core_event_debug_redacts_text() {
-    // 1. CoreEvent::Debug must redact plaintext transcript text (TR26).
     let ev = CoreEvent::TranscriptionFragment {
         conn_gen: 1,
         turn_gen: 1,
@@ -351,7 +338,6 @@ fn transcript_clear_fail_closed_and_core_event_debug_redacts_text() {
     assert!(!dbg.contains("TOP_SECRET_UTTERANCE"));
     assert!(dbg.contains("<redacted len="));
 
-    // 2. Clearing with None watermark fails closed even for fragments carrying audio_offset_ms.
     let mut sm = CoreStateMachine::new();
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();

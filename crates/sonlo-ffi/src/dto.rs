@@ -52,7 +52,7 @@ pub struct FfiDeviceSnapshot {
     pub aec_capability: PlatformAecCapability,
 }
 
-/// Inputs supplied by native shells for separated 5+2 preflight readiness checks.
+/// Native inputs for system, device, and model readiness checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiPreflightInput {
     pub has_api_key: bool,
@@ -62,7 +62,7 @@ pub struct FfiPreflightInput {
     pub hotkey_bound: bool,
 }
 
-/// Separated 5+2 preflight readiness report exposed to native shells.
+/// Reports system and device issues separately from model configuration issues.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiPreflightReport {
     pub is_ready: bool,

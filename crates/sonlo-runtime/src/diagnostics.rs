@@ -126,7 +126,7 @@ mod tests {
         }
     }
 
-    /// [TC-RT-L0-002] [Speaker AEC]
+    /// [TC-RT-L0-002]
     #[test]
     fn speaker_echo_advisory_lifts_headphone_warning_when_vpio_aec_is_active() {
         for route in [
@@ -147,7 +147,7 @@ mod tests {
         }
     }
 
-    /// [TC-RT-L0-003] [Speaker AEC]
+    /// [TC-RT-L0-003]
     #[test]
     fn speaker_echo_advisory_warns_when_speakers_used_without_aec() {
         let mut inactive = CaptureTelemetry {
@@ -168,7 +168,7 @@ mod tests {
         assert!(speaker_echo_advisory(Some(&inactive), true, true).is_none());
     }
 
-    /// [TC-RT-L0-004] [AEC HUD]
+    /// [TC-RT-L0-004]
     #[test]
     fn aec_status_line_formats_vpio_fallback_bypass_and_mock_states() {
         let config = AecConfig {

@@ -281,7 +281,9 @@ pub(crate) enum CaptureBackend {
         _stream: cpal::Stream,
     },
     #[cfg(target_os = "macos")]
-    VoiceProcessingIo(crate::platform::macos::vpio::VoiceProcessingIo),
+    VoiceProcessingIo {
+        _unit: crate::platform::macos::vpio::VoiceProcessingIo,
+    },
 }
 
 pub(crate) struct StartedCapture {
@@ -293,7 +295,7 @@ pub(crate) struct StartedCapture {
 
 /// Owns the selected physical microphone stream and releases it on drop.
 pub struct PhysicalMicCapture {
-    backend: CaptureBackend,
+    _backend: CaptureBackend,
     state: Arc<CaptureState>,
     telemetry: CaptureTelemetry,
 }
@@ -339,12 +341,12 @@ impl PhysicalMicCapture {
         let active_backend = match backend {
             CaptureBackend::Cpal { .. } => CaptureBackendKind::Cpal,
             #[cfg(target_os = "macos")]
-            CaptureBackend::VoiceProcessingIo(_) => CaptureBackendKind::VoiceProcessingIo,
+            CaptureBackend::VoiceProcessingIo { .. } => CaptureBackendKind::VoiceProcessingIo,
         };
         let aec_enabled = active_backend == CaptureBackendKind::VoiceProcessingIo;
         Ok((
             Self {
-                backend,
+                _backend: backend,
                 state,
                 telemetry: CaptureTelemetry {
                     requested_mode: aec.mode,
@@ -370,19 +372,7 @@ impl PhysicalMicCapture {
 
     /// Opens or closes the gate for publishing captured samples.
     pub fn set_capture_active(&self, active: bool) {
-        match &self.backend {
-            CaptureBackend::Cpal { .. } => self.state.active.store(active, Ordering::Release),
-            #[cfg(target_os = "macos")]
-            CaptureBackend::VoiceProcessingIo(unit) => {
-                if !active {
-                    self.state.active.store(false, Ordering::Release);
-                }
-                unit.set_muted(!active);
-                if active {
-                    self.state.active.store(true, Ordering::Release);
-                }
-            }
-        }
+        self.state.active.store(active, Ordering::Release);
     }
 
     pub fn telemetry(&self) -> &CaptureTelemetry {
@@ -655,7 +645,7 @@ mod tests {
         ));
     }
 
-    /// [TC-AUD-058] VPIO capture gate keeps MuteOutput disabled across startup and transitions.
+    /// [TC-AUD-058] VPIO capture gate keeps `MuteOutput` disabled across startup and transitions.
     #[cfg(target_os = "macos")]
     #[test]
     fn vpio_capture_gate_keeps_mute_output_disabled_across_transitions() {
@@ -667,7 +657,7 @@ mod tests {
             .expect("VPIO voice processing configuration should succeed");
         let state = Arc::new(CaptureState::default());
         let capture = PhysicalMicCapture {
-            backend: CaptureBackend::VoiceProcessingIo(unit),
+            _backend: CaptureBackend::VoiceProcessingIo { _unit: unit },
             state,
             telemetry: CaptureTelemetry {
                 requested_mode: aec.mode,
@@ -687,9 +677,14 @@ mod tests {
                 bluetooth_mic_warning: false,
             },
         };
-        let mute_output = |capture: &PhysicalMicCapture| match &capture.backend {
-            CaptureBackend::VoiceProcessingIo(unit) => unit.mute_output_property(),
-            CaptureBackend::Cpal { .. } => unreachable!("expected VoiceProcessingIo backend"),
+        let mute_output = |capture: &PhysicalMicCapture| {
+            let PhysicalMicCapture {
+                _backend: backend, ..
+            } = capture;
+            match backend {
+                CaptureBackend::VoiceProcessingIo { _unit: unit } => unit.mute_output_property(),
+                CaptureBackend::Cpal { .. } => unreachable!("expected VoiceProcessingIo backend"),
+            }
         };
 
         assert!(

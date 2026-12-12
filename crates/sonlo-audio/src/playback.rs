@@ -159,6 +159,14 @@ impl CallbackUnderrunPuller {
         )
     }
 
+    pub(crate) fn monitor_prime_samples(_sample_rate: u32) -> usize {
+        1
+    }
+
+    pub(crate) fn for_monitor(_sample_rate: u32) -> Self {
+        Self::with_config(JitterPlaybackGate::with_thresholds(1, 1), 1, usize::MAX)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_gate(jitter_gate: JitterPlaybackGate, fade_samples: usize) -> Self {
         Self::with_config(jitter_gate, fade_samples, usize::MAX)

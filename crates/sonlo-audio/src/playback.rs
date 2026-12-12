@@ -88,6 +88,15 @@ impl JitterPlaybackGate {
         self.has_played_once = true;
     }
 
+    pub(crate) fn resume_primed(&mut self) {
+        self.primed = true;
+        self.has_played_once = true;
+    }
+
+    pub(crate) fn has_played_once(&self) -> bool {
+        self.has_played_once
+    }
+
     /// Records normal end-of-utterance drain completion (ring emptied while `draining`).
     pub fn on_drain_complete(&mut self) {
         self.primed = false;
@@ -118,88 +127,185 @@ pub(crate) fn fade_samples_for_rate(sample_rate: u32) -> usize {
     (((u64::from(sample_rate) * 3) / 1000) as usize).clamp(16, 256)
 }
 
-pub(crate) struct CallbackUnderrunPuller {
+#[derive(Default)]
+struct FadeState {
+    origin: f32,
+    remaining: usize,
+}
+
+#[derive(Default)]
+struct PullerState {
+    last_sample: f32,
     playing: bool,
     draining: bool,
+    fade: FadeState,
+    recovery_gap: Option<usize>,
+}
+
+pub(crate) struct CallbackUnderrunPuller {
+    jitter_gate: JitterPlaybackGate,
     fade_samples: usize,
-    fade_rem: usize,
-    fade_total: usize,
-    fade_start: f32,
+    packet_frames: usize,
+    state: PullerState,
 }
 
 impl CallbackUnderrunPuller {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let packet_frames = (((u64::from(sample_rate) * 20) / 1000) as usize).max(1);
+        Self::with_config(
+            JitterPlaybackGate::for_sample_rate(sample_rate),
+            fade_samples_for_rate(sample_rate),
+            packet_frames,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_gate(jitter_gate: JitterPlaybackGate, fade_samples: usize) -> Self {
+        Self::with_config(jitter_gate, fade_samples, usize::MAX)
+    }
+
+    fn with_config(
+        jitter_gate: JitterPlaybackGate,
+        fade_samples: usize,
+        packet_frames: usize,
+    ) -> Self {
+        Self {
+            jitter_gate,
+            fade_samples: fade_samples.max(1),
+            packet_frames,
+            state: PullerState::default(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.jitter_gate.reset();
+        self.state = PullerState::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_primed(&self) -> bool {
+        self.jitter_gate.is_primed()
+    }
+
+    fn recovery_budget(&self, total_frames: usize) -> usize {
+        if total_frames > self.packet_frames {
+            total_frames.saturating_mul(2)
+        } else {
+            total_frames.saturating_add(self.fade_samples)
+        }
+    }
+
+    fn start_fade_out(&mut self) {
+        if self.state.last_sample.abs() > 1e-6 {
+            self.state.fade = FadeState {
+                origin: self.state.last_sample,
+                remaining: self.fade_samples,
+            };
+        } else {
+            self.state.fade = FadeState::default();
+        }
+    }
+
     pub(crate) fn begin(
+        &mut self,
         available_samples: usize,
         draining: bool,
         total_frames: usize,
-        fade_samples: usize,
-        last_sample: f32,
-        jitter_gate: &mut JitterPlaybackGate,
         underruns: &AtomicUsize,
-    ) -> Self {
-        let (playing, boundary_underrun) = jitter_gate.should_play(available_samples, draining);
-        let mut fade_rem = 0usize;
-        let mut fade_total = 0usize;
-        let mut fade_start = 0.0_f32;
-        if boundary_underrun {
-            underruns.fetch_add(1, Ordering::Relaxed);
-            if last_sample.abs() > 1e-6 && total_frames > 0 {
-                fade_total = total_frames.min(fade_samples);
-                fade_rem = fade_total;
-                fade_start = last_sample;
-            }
+    ) {
+        if total_frames == 0 {
+            return;
         }
-        Self {
-            playing,
-            draining,
-            fade_samples,
-            fade_rem,
-            fade_total,
-            fade_start,
+
+        let was_primed = self.jitter_gate.is_primed();
+        let had_played = self.jitter_gate.has_played_once();
+        let can_fast_resume = match self.state.recovery_gap {
+            Some(gap) if !draining && gap <= self.recovery_budget(total_frames) => {
+                available_samples >= total_frames
+            }
+            Some(_) => {
+                self.state.recovery_gap = None;
+                false
+            }
+            None => false,
+        };
+
+        let (playing, boundary_underrun) = if can_fast_resume {
+            self.jitter_gate.resume_primed();
+            (true, false)
+        } else {
+            self.jitter_gate.should_play(available_samples, draining)
+        };
+
+        self.state.playing = playing;
+        self.state.draining = draining;
+
+        if playing {
+            self.state.recovery_gap = None;
+            if !was_primed {
+                if had_played || self.state.fade.remaining > 0 {
+                    self.state.fade = FadeState {
+                        origin: self.state.last_sample,
+                        remaining: self.fade_samples,
+                    };
+                } else {
+                    self.state.fade = FadeState::default();
+                }
+            }
+        } else {
+            if boundary_underrun {
+                underruns.fetch_add(1, Ordering::Relaxed);
+                self.state.recovery_gap = Some(0);
+            }
+            if was_primed {
+                self.start_fade_out();
+            }
         }
     }
 
     #[inline]
     pub(crate) fn next_sample(
         &mut self,
-        remaining_frames: usize,
         cons: &mut ringbuf::HeapCons<f32>,
-        last_sample: &mut f32,
-        jitter_gate: &mut JitterPlaybackGate,
         underruns: &AtomicUsize,
     ) -> f32 {
-        if self.playing {
+        if self.state.playing {
             if let Some(v) = cons.try_pop() {
-                *last_sample = v;
-                return v;
+                let out = if self.state.fade.remaining > 0 {
+                    self.state.fade.remaining -= 1;
+                    let done = self.fade_samples - self.state.fade.remaining;
+                    let alpha = done as f32 / self.fade_samples as f32;
+                    self.state.fade.origin + (v - self.state.fade.origin) * alpha
+                } else {
+                    v
+                };
+                self.state.last_sample = out;
+                return out;
             }
-            self.playing = false;
-            if self.draining {
-                jitter_gate.on_drain_complete();
+            self.state.playing = false;
+            if self.state.draining {
+                self.jitter_gate.on_drain_complete();
             } else {
                 underruns.fetch_add(1, Ordering::Relaxed);
-                jitter_gate.on_underrun();
+                self.jitter_gate.on_underrun();
+                self.state.recovery_gap = Some(0);
             }
-            if last_sample.abs() > 1e-6 && remaining_frames > 0 {
-                self.fade_total = remaining_frames.min(self.fade_samples);
-                self.fade_rem = self.fade_total;
-                self.fade_start = *last_sample;
-            } else {
-                *last_sample = 0.0;
-                return 0.0;
-            }
+            self.start_fade_out();
         }
 
-        if self.fade_rem > 0 {
-            self.fade_rem -= 1;
-            let gain = self.fade_rem as f32 / self.fade_total as f32;
-            let v = self.fade_start * gain;
-            *last_sample = v;
-            v
-        } else {
-            *last_sample = 0.0;
-            0.0
+        if let Some(gap) = &mut self.state.recovery_gap {
+            *gap = gap.saturating_add(1);
         }
+
+        let out = if self.state.fade.remaining > 0 {
+            self.state.fade.remaining -= 1;
+            let gain = self.state.fade.remaining as f32 / self.fade_samples as f32;
+            self.state.fade.origin * gain
+        } else {
+            0.0
+        };
+        self.state.last_sample = out;
+        out
     }
 }
 
@@ -229,6 +335,9 @@ pub fn resample_linear_mono(samples: &[f32], src_rate: u32, dst_rate: u32) -> Ve
 pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
     samples.iter().map(|&s| f32::from(s) / 32768.0).collect()
 }
+
+#[cfg(test)]
+mod quality;
 
 #[cfg(test)]
 mod tests {
@@ -267,38 +376,23 @@ mod tests {
             let _ = prod.try_push(1.0);
         }
 
-        let mut gate = JitterPlaybackGate::with_thresholds(64, 64);
+        let mut puller =
+            CallbackUnderrunPuller::with_gate(JitterPlaybackGate::with_thresholds(64, 64), 32);
         let underruns = AtomicUsize::new(0);
-        let mut last_sample = 0.0_f32;
         let total_frames = 256;
-        let fade_samples = 32;
 
-        let mut puller = CallbackUnderrunPuller::begin(
-            cons.occupied_len(),
-            false,
-            total_frames,
-            fade_samples,
-            last_sample,
-            &mut gate,
-            &underruns,
-        );
-        assert!(gate.is_primed());
+        puller.begin(cons.occupied_len(), false, total_frames, &underruns);
+        assert!(puller.is_primed());
 
         let mut out = Vec::with_capacity(total_frames);
-        for frame_idx in 0..total_frames {
-            let s = puller.next_sample(
-                total_frames - frame_idx,
-                &mut cons,
-                &mut last_sample,
-                &mut gate,
-                &underruns,
-            );
+        for _ in 0..total_frames {
+            let s = puller.next_sample(&mut cons, &underruns);
             out.push(s);
         }
 
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
         assert!(
-            !gate.is_primed(),
+            !puller.is_primed(),
             "mid-callback underrun must unprime JitterPlaybackGate"
         );
         assert!(out[..100].iter().all(|&v| (v - 1.0).abs() < 1e-6));

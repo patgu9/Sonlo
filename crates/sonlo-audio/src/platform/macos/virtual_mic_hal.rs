@@ -31,10 +31,7 @@ use ringbuf::HeapRb;
 use sonlo_core::types::{DeviceManifest, SonloError};
 
 use crate::platform::{with_cpal_host, VirtualMicWriterBackend};
-use crate::playback::{
-    fade_samples_for_rate, resample_linear_mono, validate_sample_rate, CallbackUnderrunPuller,
-    JitterPlaybackGate,
-};
+use crate::playback::{resample_linear_mono, validate_sample_rate, CallbackUnderrunPuller};
 use crate::resampler::StreamingMonoResampler;
 use crate::virtual_mic::{LoopbackVerificationReport, VirtualMicDriverInspection};
 
@@ -748,10 +745,8 @@ struct StreamWriterCtx {
     flush_epoch: Arc<AtomicU64>,
     seen_flush_epoch: u64,
     draining: Arc<AtomicBool>,
-    jitter_gate: JitterPlaybackGate,
+    puller: CallbackUnderrunPuller,
     underruns: Arc<AtomicUsize>,
-    fade_samples: usize,
-    last_sample: f32,
 }
 
 unsafe extern "C" fn stream_writer_io_proc(
@@ -788,8 +783,7 @@ unsafe extern "C" fn stream_writer_io_proc(
     if cur_epoch != ctx.seen_flush_epoch {
         ctx.seen_flush_epoch = cur_epoch;
         while ctx.cons.try_pop().is_some() {}
-        ctx.jitter_gate.reset();
-        ctx.last_sample = 0.0;
+        ctx.puller.reset();
     }
 
     if buffers.is_empty() {
@@ -809,26 +803,17 @@ unsafe extern "C" fn stream_writer_io_proc(
         }
         let ch = (b.mNumberChannels as usize).max(1);
         let total_frames = b_floats.div_ceil(ch);
-        let mut puller = CallbackUnderrunPuller::begin(
+        ctx.puller.begin(
             ctx.cons.occupied_len(),
             draining,
             total_frames,
-            ctx.fade_samples,
-            ctx.last_sample,
-            &mut ctx.jitter_gate,
             &ctx.underruns,
         );
         // SAFETY: `b.mData` is verified non-null and `f32`-aligned, and CoreAudio grants
         // writable access to `b_floats` `f32` samples for this IOProc.
         let slice = unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
-        for (frame_idx, frame) in slice.chunks_mut(ch).enumerate() {
-            let s = puller.next_sample(
-                total_frames - frame_idx,
-                &mut ctx.cons,
-                &mut ctx.last_sample,
-                &mut ctx.jitter_gate,
-                &ctx.underruns,
-            );
+        for frame in slice.chunks_mut(ch) {
+            let s = ctx.puller.next_sample(&mut ctx.cons, &ctx.underruns);
             for slot in frame.iter_mut() {
                 *slot = s;
             }
@@ -850,24 +835,15 @@ unsafe extern "C" fn stream_writer_io_proc(
             return 0;
         }
 
-        let mut puller = CallbackUnderrunPuller::begin(
+        ctx.puller.begin(
             ctx.cons.occupied_len(),
             draining,
             max_frames,
-            ctx.fade_samples,
-            ctx.last_sample,
-            &mut ctx.jitter_gate,
             &ctx.underruns,
         );
 
         for frame_idx in 0..max_frames {
-            let s = puller.next_sample(
-                max_frames - frame_idx,
-                &mut ctx.cons,
-                &mut ctx.last_sample,
-                &mut ctx.jitter_gate,
-                &ctx.underruns,
-            );
+            let s = ctx.puller.next_sample(&mut ctx.cons, &ctx.underruns);
             for b in buffers.iter_mut() {
                 let b_floats = (b.mDataByteSize as usize) / std::mem::size_of::<f32>();
                 if b.mData.is_null()
@@ -917,10 +893,8 @@ impl LiveHalWriter {
             flush_epoch,
             seen_flush_epoch,
             draining,
-            jitter_gate: JitterPlaybackGate::for_sample_rate(sample_rate),
+            puller: CallbackUnderrunPuller::new(sample_rate),
             underruns,
-            fade_samples: fade_samples_for_rate(sample_rate),
-            last_sample: 0.0,
         }));
         let mut io_proc_id: AudioDeviceIOProcID = None;
         // SAFETY: `ctx_ptr` is a valid heap allocation kept alive until `LiveHalWriter::drop`.
@@ -996,5 +970,162 @@ impl Drop for LiveHalWriter {
             let _ = AudioDeviceDestroyIOProcID(self.writer_id, self.io_proc_id);
             drop(Box::from_raw(self.ctx_ptr));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of_val};
+
+    use super::*;
+    use crate::playback::{fade_samples_for_rate, pcm16_to_f32};
+
+    const SRC_RATE: u32 = 24_000;
+    const DST_RATE: u32 = 48_000;
+    const FRAMES: usize = 480;
+
+    #[repr(C)]
+    struct TwoBufferList {
+        m_number_buffers: u32,
+        m_buffers: [AudioBuffer; 2],
+    }
+
+    fn test_ctx(cap: usize) -> (ringbuf::HeapProd<f32>, StreamWriterCtx) {
+        let (prod, cons) = HeapRb::<f32>::new(cap).split();
+        let ctx = StreamWriterCtx {
+            cons,
+            flush_epoch: Arc::new(AtomicU64::new(0)),
+            seen_flush_epoch: 0,
+            draining: Arc::new(AtomicBool::new(false)),
+            puller: CallbackUnderrunPuller::new(DST_RATE),
+            underruns: Arc::new(AtomicUsize::new(0)),
+        };
+        (prod, ctx)
+    }
+
+    fn render_io_proc(ctx: &mut StreamWriterCtx, non_interleaved: bool) -> Vec<f32> {
+        const {
+            assert!(offset_of!(TwoBufferList, m_buffers) == offset_of!(AudioBufferList, mBuffers));
+            assert!(align_of::<TwoBufferList>() == align_of::<AudioBufferList>());
+        }
+        let (mut a, mut b) = if non_interleaved {
+            (vec![f32::NAN; FRAMES], vec![f32::NAN; FRAMES])
+        } else {
+            (vec![f32::NAN; FRAMES * 2], Vec::new())
+        };
+        let buf = |ch, v: &mut [f32]| AudioBuffer {
+            mNumberChannels: ch,
+            mDataByteSize: size_of_val(v) as u32,
+            mData: v.as_mut_ptr().cast(),
+        };
+        let mut abl = TwoBufferList {
+            m_number_buffers: if non_interleaved { 2 } else { 1 },
+            m_buffers: if non_interleaved {
+                [buf(1, &mut a), buf(1, &mut b)]
+            } else {
+                [buf(2, &mut a), AudioBuffer::default()]
+            },
+        };
+        let (t, ib) = (ptr::null(), ptr::null());
+        let (abl_ptr, ctx_ptr) = (ptr::from_mut(&mut abl).cast(), ptr::from_mut(ctx).cast());
+        // SAFETY: `TwoBufferList` matches `AudioBufferList` layout/alignment for 1 or 2 buffers,
+        // backed by `a`/`b` and an exclusively borrowed `ctx` for this call.
+        let status = unsafe { stream_writer_io_proc(0, t, ib, t, abl_ptr, t, ctx_ptr) };
+        assert_eq!(status, 0);
+        let check = |l: f32, r: f32| {
+            assert!(l.is_finite() && l.to_bits() == r.to_bits());
+            l
+        };
+        if non_interleaved {
+            a.into_iter().zip(b).map(|(l, r)| check(l, r)).collect()
+        } else {
+            a.chunks_exact(2).map(|p| check(p[0], p[1])).collect()
+        }
+    }
+
+    /// [TC-AUD-055] [HAL `IOProc` Paced Playback Both Layouts]
+    #[test]
+    fn stream_writer_io_proc_eliminates_paced_stutter_across_both_buffer_layouts() {
+        for non_interleaved in [false, true] {
+            let layout = ["interleaved", "non_interleaved"][usize::from(non_interleaved)];
+            let (mut prod, mut ctx) = test_ctx((DST_RATE as usize) * 8);
+            let mut resampler = StreamingMonoResampler::new(SRC_RATE, DST_RATE);
+            let (mut src_cursor, mut pushed) = (0usize, 0usize);
+            let mut output = Vec::with_capacity(FRAMES * 50);
+
+            for cb in 0..50 {
+                let dur_ms = match cb {
+                    0 => Some(160),
+                    16..=34 if cb % 2 == 0 => Some(20),
+                    _ => None,
+                };
+                if let Some(dur_ms) = dur_ms {
+                    let n = (SRC_RATE as usize * dur_ms) / 1000;
+                    let pcm: Vec<i16> = (src_cursor..src_cursor + n)
+                        .map(|i| {
+                            let p =
+                                2.0 * std::f64::consts::PI * 200.0 * i as f64 / f64::from(SRC_RATE);
+                            (p.sin() * 24_000.0).round() as i16
+                        })
+                        .collect();
+                    src_cursor += n;
+                    let mut push = |xs: Vec<f32>| {
+                        assert_eq!(prod.push_slice(&xs), xs.len());
+                        pushed += xs.len();
+                    };
+                    push(resampler.push(&pcm16_to_f32(&pcm)));
+                    if cb == 34 {
+                        push(resampler.flush());
+                        ctx.draining.store(true, Ordering::Release);
+                    }
+                }
+                output.extend_from_slice(&render_io_proc(&mut ctx, non_interleaved));
+            }
+
+            let first = output.iter().position(|s| s.abs() > 1e-3).expect("onset");
+            let last = output.iter().rposition(|s| s.abs() > 1e-3).expect("tail");
+            let active = &output[first..=last];
+            let span = active.len();
+            let rms = (active.iter().map(|s| s * s).sum::<f32>() / span as f32).sqrt();
+            let near_zero = active
+                .iter()
+                .fold((0usize, 0usize), |(best, run), &s| {
+                    let next = if s.abs() < 1e-4 { run + 1 } else { 0 };
+                    (best.max(next), next)
+                })
+                .0;
+            let max_step = output
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max);
+            let underruns = ctx.underruns.load(Ordering::Relaxed);
+            println!("[hal_{layout}] pushed={pushed} active={first}..={last} span={span} rms={rms:.3} near_zero={near_zero} max_step={max_step:.5} underruns={underruns}");
+
+            assert_eq!(ctx.cons.occupied_len(), 0);
+            assert!(rms > 0.3, "{layout}: rms={rms:.4}");
+            assert!(first < FRAMES, "{layout}: onset={first}");
+            assert!((pushed - FRAMES..=pushed + FRAMES).contains(&span));
+            assert!(near_zero < fade_samples_for_rate(DST_RATE));
+            assert!(max_step < 0.05, "{layout}: max_step={max_step:.5}");
+            assert!(underruns <= 1, "{layout}: underruns={underruns}");
+        }
+    }
+
+    /// [TC-AUD-056] [HAL `IOProc` Flush Epoch Cutoff]
+    #[test]
+    fn stream_writer_io_proc_flush_epoch_cutoff_clears_state_without_replay() {
+        let (mut prod, mut ctx) = test_ctx(16_384);
+        (0..FRAMES * 13 - 1).for_each(|_| assert!(prod.try_push(0.85).is_ok()));
+        (0..13).for_each(|_| drop(render_io_proc(&mut ctx, false)));
+        assert_eq!(ctx.underruns.load(Ordering::Relaxed), 1);
+
+        (0..FRAMES).for_each(|_| assert!(prod.try_push(0.6).is_ok()));
+        ctx.flush_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(render_io_proc(&mut ctx, true).iter().all(|&s| s == 0.0));
+        assert_eq!(ctx.cons.occupied_len(), 0);
+
+        (0..960).for_each(|_| assert!(prod.try_push(-0.4).is_ok()));
+        assert!(render_io_proc(&mut ctx, false).iter().all(|&s| s == 0.0));
+        assert_eq!(ctx.cons.occupied_len(), 960);
     }
 }

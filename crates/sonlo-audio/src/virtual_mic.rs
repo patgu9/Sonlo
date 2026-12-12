@@ -15,7 +15,7 @@ use sonlo_core::types::{DeviceManifest, SonloError};
 pub use crate::playback::{pcm16_to_f32, resample_linear_mono, JitterPlaybackGate};
 
 use crate::platform::{self, VirtualMicWriterBackend};
-use crate::playback::{fade_samples_for_rate, validate_sample_rate, CallbackUnderrunPuller};
+use crate::playback::{validate_sample_rate, CallbackUnderrunPuller};
 use crate::resampler::StreamingMonoResampler;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,9 +459,7 @@ impl StreamingVirtualMicPipeline {
                 let drain_cb = Arc::clone(&turn_draining);
                 let underruns_cb = Arc::clone(&output_underruns);
                 let mut seen_flush = flush_cb.load(Ordering::Acquire);
-                let mut jitter_gate = JitterPlaybackGate::for_sample_rate(spk_rate);
-                let fade_samples = fade_samples_for_rate(spk_rate);
-                let mut last_sample = 0.0_f32;
+                let mut puller = CallbackUnderrunPuller::new(spk_rate);
                 let stream = spk
                     .build_output_stream(
                         &spk_cfg.into(),
@@ -470,28 +468,18 @@ impl StreamingVirtualMicPipeline {
                             if cur_epoch != seen_flush {
                                 seen_flush = cur_epoch;
                                 while cons.try_pop().is_some() {}
-                                jitter_gate.reset();
-                                last_sample = 0.0;
+                                puller.reset();
                             }
                             let total_frames = buf.len().div_ceil(spk_channels);
                             let draining = drain_cb.load(Ordering::Acquire);
-                            let mut puller = CallbackUnderrunPuller::begin(
+                            puller.begin(
                                 cons.occupied_len(),
                                 draining,
                                 total_frames,
-                                fade_samples,
-                                last_sample,
-                                &mut jitter_gate,
                                 &underruns_cb,
                             );
-                            for (frame_idx, frame) in buf.chunks_mut(spk_channels).enumerate() {
-                                let s = puller.next_sample(
-                                    total_frames - frame_idx,
-                                    &mut cons,
-                                    &mut last_sample,
-                                    &mut jitter_gate,
-                                    &underruns_cb,
-                                );
+                            for frame in buf.chunks_mut(spk_channels) {
+                                let s = puller.next_sample(&mut cons, &underruns_cb);
                                 for ch in frame.iter_mut() {
                                     *ch = s;
                                 }

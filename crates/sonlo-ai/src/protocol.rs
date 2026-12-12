@@ -798,6 +798,174 @@ mod tests {
         assert!(rendered.contains("resumption_handle") && rendered.contains("<redacted>"));
     }
 
+    /// [TC-AI-039] Default instructions cover fragments and preserve terms before the ASR hint.
+    #[test]
+    fn live_prompt_default_template_interprets_fragments_and_keeps_terms() {
+        let plain = build_live_prompt_system_instruction(" JA ", None);
+        assert!(plain.contains("Japanese (ja)"));
+        assert!(plain.contains("real-time speech interpreter and transcriber"));
+        assert!(plain.contains("single word") && plain.contains("Do not ask for more context"));
+        assert!(plain.contains("identifiers, code tokens, and placeholders"));
+        assert!(!plain.contains("{{"));
+        assert_eq!(plain, plain.trim());
+        assert_eq!(
+            build_live_prompt_system_instruction_with_terms("ja", None, Some(" \r\n ")),
+            plain
+        );
+        let params = LivePromptParams {
+            target_language_code: "ja",
+            source_language_code: None,
+            terms_prompt: Some("  Keep ソンロ and {{to}}.  "),
+        };
+        let expected = format!("{plain}\n\nKeep ソンロ and {{{{to}}}}.");
+        assert_eq!(
+            render_live_prompt_template(DEFAULT_LIVE_PROMPT_TEMPLATE, &params),
+            expected
+        );
+        let anchored = build_live_prompt_system_instruction_with_terms(
+            " JA ",
+            Some("cmn"),
+            params.terms_prompt,
+        );
+        assert!(anchored.starts_with(&format!(
+            "{expected}\nThe speaker is speaking Mandarin Chinese (zh-CN)."
+        )));
+        assert!(anchored.ends_with("target language 'ja'."));
+    }
+
+    /// [TC-AI-040] Only template tokens expand. Unknown and unfinished tokens stay literal.
+    #[test]
+    fn live_prompt_custom_template_expands_supported_tokens_once() {
+        let params = LivePromptParams {
+            target_language_code: " EN-gb ",
+            source_language_code: Some(" cmn "),
+            terms_prompt: Some("  Sonlo → 声络 {{to}} {{terms_prompt}}  "),
+        };
+        assert_eq!(
+            render_live_prompt_template(
+                "  {{ to }}|{{to_code}}|{{to_name}}|{{from}}|{{ from_code }}\n{{ terms_prompt }}|{{ keep_me }}|{{keep_me}}|{{unfinished  ",
+                &params,
+            ),
+            "English (United Kingdom) (en-GB)|en-GB|English (United Kingdom)|Chinese (Simplified) (zh-CN)|zh-CN\nSonlo → 声络 {{to}} {{terms_prompt}}|{{ keep_me }}|{{keep_me}}|{{unfinished"
+        );
+        let params = LivePromptParams {
+            target_language_code: " xx-YY ",
+            source_language_code: Some(" JA "),
+            terms_prompt: Some(" gloss {{from}} "),
+        };
+        assert_eq!(
+            render_live_prompt_template(
+                " {{to}}|{{to_code}}|{{to_name}}|{{from}}|{{from_code}} ",
+                &params
+            ),
+            "xx-YY|xx-YY|xx-YY|ja-JP|ja-JP\n\ngloss {{from}}"
+        );
+        assert_eq!(
+            render_live_prompt_template(" \t ", &params),
+            "gloss {{from}}"
+        );
+        assert_eq!(
+            render_live_prompt_template("  Literal. \n", &params),
+            "Literal.\n\ngloss {{from}}"
+        );
+    }
+
+    /// [TC-AI-045] Tokens in a value cannot consume the glossary or change the source.
+    #[test]
+    fn live_prompt_unknown_language_tokens_remain_literal_and_terms_append() {
+        let request = SetupMessageRequest {
+            target_language_code: " {{terms_prompt}} ",
+            custom_system_instruction: Some("From {{from_code}} into {{to}}: {{unfinished"),
+            terms_prompt: Some(" Keep {{from_code}} "),
+            ..prompt_request()
+        };
+        let payload = build_setup_message_from_request(&request);
+        assert_eq!(
+            payload["setup"]["systemInstruction"]["parts"][0]["text"],
+            "From zh-CN into {{terms_prompt}}: {{unfinished\n\nKeep {{from_code}}"
+        );
+    }
+
+    /// [TC-AI-041] Blank terms leave no padded lines or dangling separators.
+    #[test]
+    fn live_prompt_empty_parameters_use_auto_and_clean_blank_lines() {
+        for empty in [None, Some(" \t ")] {
+            let params = LivePromptParams {
+                target_language_code: "zh-cn",
+                source_language_code: empty,
+                terms_prompt: empty,
+            };
+            assert_eq!(
+                render_live_prompt_template(
+                    " {{from}} / {{from_code}}\r\n\r\n  {{terms_prompt}} \t\r\n\r\n{{to}}\r\n",
+                    &params
+                ),
+                "auto-detected language / auto\n\nChinese (Simplified) (zh-CN)"
+            );
+            assert_eq!(
+                render_live_prompt_template("  Interpret verbatim. \n", &params),
+                "Interpret verbatim."
+            );
+        }
+    }
+
+    /// [TC-AI-042] Diagnostics show the presence of private prompts without their contents.
+    #[test]
+    fn live_prompt_debug_redacts_configured_terms_only() {
+        for terms_prompt in [Some("private-glossary"), None] {
+            let params = LivePromptParams {
+                target_language_code: "en",
+                source_language_code: None,
+                terms_prompt,
+            };
+            let request = SetupMessageRequest {
+                terms_prompt,
+                resumption_handle: None,
+                custom_system_instruction: None,
+                ..prompt_request()
+            };
+            let mut config = crate::AiClientConfig::for_pipeline(
+                TranslationPipeline::LivePrompt,
+                "en",
+                EndpointingMode::ManualActivity,
+            );
+            config.terms_prompt = terms_prompt.map(str::to_owned);
+            for debug in [
+                format!("{params:?}"),
+                format!("{request:?}"),
+                format!("{config:?}"),
+            ] {
+                assert!(!debug.contains("private-glossary"));
+                if terms_prompt.is_some() {
+                    assert!(
+                        debug.contains("terms_prompt: Some(\"<redacted>\")"),
+                        "{debug}"
+                    );
+                } else {
+                    assert!(debug.contains("terms_prompt: None") && !debug.contains("<redacted>"));
+                }
+            }
+            config.system_prompt = Some("private-template".into());
+            assert!(!format!("{config:?}").contains("private-template"));
+        }
+    }
+
+    /// [TC-AI-043] Terminology is scoped to the general Live model.
+    #[test]
+    fn live_translate_custom_template_and_terms_leave_setup_unchanged() {
+        let request = SetupMessageRequest {
+            pipeline: TranslationPipeline::LiveTranslate,
+            model_id: DEFAULT_LIVE_TRANSLATE_MODEL,
+            source_opts: SourceLanguageSetupOptions::default(),
+            custom_system_instruction: Some("{{to}} {{terms_prompt}}"),
+            terms_prompt: Some("private-glossary"),
+            ..prompt_request()
+        };
+        let payload = build_setup_message_from_request(&request);
+        assert!(payload["setup"].get("systemInstruction").is_none());
+        assert!(payload["setup"]["generationConfig"]["translationConfig"].is_object());
+    }
+
     /// [TC-AI-001] [TR2] [F3-AC5]
     #[test]
     fn setup_message_enforces_minimal_contract_and_optional_resumption_or_manual_vad() {

@@ -372,6 +372,141 @@ async fn runtime_session_set_target_language_switches_and_emits_ready_event() {
     assert!(report.passed);
 }
 
+async fn accept_prompt(
+    listener: &TcpListener,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    String,
+) {
+    let (stream, _) = listener.accept().await.expect("connect");
+    let mut ws = tokio_tungstenite::accept_async(stream)
+        .await
+        .expect("upgrade");
+    let frame = ws.next().await.expect("setup").expect("frame");
+    let payload: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+    let setup = &payload["setup"];
+    assert_eq!(
+        setup["inputAudioTranscription"]["languageCodes"],
+        json!(["zh-CN"])
+    );
+    let prompt = setup["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .expect("prompt")
+        .to_owned();
+    ws.send(Message::Text(
+        json!({"setupComplete": {}}).to_string().into(),
+    ))
+    .await
+    .expect("ready");
+    (ws, prompt)
+}
+
+async fn check_prompt_switch(start: &str, command: SessionCommand, template: Option<&str>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let url = format!("ws://{}/ws", listener.local_addr().expect("address"));
+    let mut config = mock_session_config(url, Some(1));
+    config.pipeline = TranslationPipeline::LivePrompt;
+    config.model_id = "models/gemini-4-live".into();
+    config.target_lang = start.into();
+    config.system_prompt = template.map(str::to_owned);
+    config.terms_prompt = Some("Keep Sonlo".into());
+    let (tx, rx) = mpsc::channel(8);
+    let mut switching = Vec::new();
+    let session = run_session(config, rx, |event| match event {
+        SessionEvent::StartupReady(info) => {
+            assert_eq!(info.target_lang, "en");
+            tx.try_send(SessionCommand::SetTargetLanguage(" En ".into()))
+                .expect("same language");
+        }
+        SessionEvent::LanguageReady { target_lang, .. } if target_lang == "en" => {
+            tx.try_send(command.clone()).expect("switch");
+        }
+        SessionEvent::LanguageSwitching { target_lang, .. } => switching.push(target_lang),
+        SessionEvent::LanguageReady { target_lang, .. } => {
+            assert_eq!(target_lang, "ja");
+            tx.try_send(SessionCommand::PttDown).expect("speak");
+        }
+        _ => {}
+    });
+    let peer = async {
+        let (_original, first) = accept_prompt(&listener).await;
+        let (mut ws, second) = accept_prompt(&listener).await;
+        for (text, name, code) in [(&first, "English", "en"), (&second, "Japanese", "ja")] {
+            if template.is_some() {
+                assert_eq!(
+                    text,
+                    &format!("{name} ({code})|{code}|{name}|zh-CN|Keep Sonlo")
+                );
+            } else {
+                assert!(text.contains(&format!("{name} ({code})")));
+                assert!(
+                    text.contains("Keep Sonlo\nThe speaker is speaking Mandarin Chinese (zh-CN)")
+                );
+                assert!(text.ends_with(&format!("target language '{code}'.")));
+            }
+        }
+        let mut spoke = false;
+        loop {
+            let frame = ws.next().await.expect("turn").expect("frame");
+            let msg: Value = serde_json::from_str(frame.to_text().expect("text")).expect("input");
+            let input = &msg["realtimeInput"];
+            if !spoke && input["audio"]["data"].is_string() {
+                spoke = true;
+                tx.try_send(SessionCommand::PttUp).expect("release");
+            }
+            if input.get("activityEnd").is_some() {
+                assert!(spoke);
+                ws.send(Message::Text(
+                    json!({"serverContent":{"turnComplete": true}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("finish");
+                break;
+            }
+        }
+    };
+    let (report, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(session, peer)
+    }))
+    .await
+    .expect("switch and speak");
+    let report = report.expect("session");
+    assert_eq!(switching, ["ja"]);
+    assert_eq!(report.target_lang, "ja");
+    assert_eq!(report.turns_completed, 1);
+    assert!(report.passed);
+}
+
+/// [TC-RT-005] Switching patches both the interpreter and its recognition anchor.
+#[tokio::test]
+async fn live_prompt_set_target_language_reconnects_with_terms_and_asr_anchor() {
+    check_prompt_switch("en", SessionCommand::SetTargetLanguage("ja".into()), None).await;
+}
+
+/// [TC-RT-006] A padded initial code must still cycle to Japanese on the next connection.
+#[tokio::test]
+async fn live_prompt_cycle_language_rerenders_custom_terms_after_mixed_case_start() {
+    check_prompt_switch(
+        " EN ",
+        SessionCommand::CycleLanguage,
+        Some("{{to}}|{{to_code}}|{{to_name}}|{{from_code}}|{{terms_prompt}}"),
+    )
+    .await;
+}
+
+/// [TC-RT-007] Session diagnostics must keep templates and terminology private.
+#[test]
+fn live_prompt_session_debug_redacts_terms_and_template() {
+    let mut config = mock_session_config("ws://localhost".into(), None);
+    config.system_prompt = Some("private-template".into());
+    config.terms_prompt = Some("private-terms".into());
+    let debug = format!("{config:?}");
+    assert!(debug.contains("terms_prompt: Some(\"<redacted>\")"));
+    assert!(!debug.contains("private-"));
+}
+
 /// [TC-RT-003] [Session Runtime] [TR19 Screen Lock]
 #[tokio::test]
 async fn runtime_session_screen_lock_forces_release_and_rearms_cleanly() {

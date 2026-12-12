@@ -451,5 +451,14 @@ mod tests {
             dbg_none.contains("endpoint_url: None"),
             "PttCliOptions Debug should show None when endpoint_url is absent: {dbg_none}"
         );
+
+        let prompts = PttCliOptions {
+            system_prompt: Some("private-template".into()),
+            terms_prompt: Some("private-terms".into()),
+            ..opts_none
+        };
+        let debug = format!("{prompts:?}");
+        assert!(debug.contains("terms_prompt: Some(\"<redacted>\")"));
+        assert!(!debug.contains("private-"));
     }
 }

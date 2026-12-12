@@ -138,6 +138,46 @@ async fn live_prompt_auto_detect_always_sends_instruction() {
     assert_eq!(messages.len(), 1);
 }
 
+/// [TC-AI-044] The server receives the custom template rendered with the actual setup options.
+#[tokio::test]
+async fn live_prompt_handshake_renders_custom_template_with_terms() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let url = spawn_mock_ws_server(|mut ws, _| async move {
+        let frame = ws.next().await.expect("setup").expect("frame");
+        let payload: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+        tx.send(payload).expect("capture setup");
+        ws.send(Message::Text(
+            json!({"setupComplete":{}}).to_string().into(),
+        ))
+        .await
+        .expect("acknowledge setup");
+    })
+    .await;
+    let mut cfg = AiClientConfig::local_mock_for_pipeline(
+        sonlo_ai::TranslationPipeline::LivePrompt,
+        url,
+        " EN ",
+        EndpointingMode::ManualActivity,
+    );
+    cfg.source_language = Some("cmn".into());
+    cfg.system_prompt = Some("{{from_code}} → {{to}}: {{terms_prompt}}".into());
+    cfg.terms_prompt = Some(" Keep Sonlo {{to}} ".into());
+    let (_client, _) = AiLiveClient::connect_ready(
+        1,
+        1,
+        Zeroizing::new("mock".into()),
+        cfg,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("handshake");
+    let payload = rx.await.expect("setup");
+    assert_eq!(
+        payload["setup"]["systemInstruction"]["parts"][0]["text"],
+        "zh-CN → English (en): Keep Sonlo {{to}}"
+    );
+}
+
 /// [TC-AI-001] [TR2] [F3-AC5] [P0-1]
 #[tokio::test]
 async fn minimal_setup_header_and_manual_activity_roundtrip() {

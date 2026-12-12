@@ -15,17 +15,61 @@ const NEAR_ZERO_EPS: f32 = 1e-4;
 const ACTIVE_EPS: f32 = 1e-3;
 
 struct PullerHarness {
+    prod: ringbuf::HeapProd<f32>,
+    cons: ringbuf::HeapCons<f32>,
     puller: CallbackUnderrunPuller,
+    underruns: AtomicUsize,
+    output: Vec<f32>,
 }
 
 impl PullerHarness {
-    fn new(sample_rate: u32) -> Self {
+    fn new(sample_rate: u32, ring_capacity: usize) -> Self {
+        let (prod, cons) = HeapRb::<f32>::new(ring_capacity).split();
         Self {
+            prod,
+            cons,
             puller: CallbackUnderrunPuller::new(sample_rate),
+            underruns: AtomicUsize::new(0),
+            output: Vec::new(),
         }
     }
 
-    fn reset(&mut self) {
+    fn push_dc(&mut self, count: usize, value: f32) {
+        for _ in 0..count {
+            assert!(
+                self.prod.try_push(value).is_ok(),
+                "ring buffer overflow in test"
+            );
+        }
+    }
+
+    fn push_slice(&mut self, samples: &[f32]) {
+        assert_eq!(
+            self.prod.push_slice(samples),
+            samples.len(),
+            "ring buffer overflow in test"
+        );
+    }
+
+    fn render(&mut self, draining: bool, total_frames: usize) -> &[f32] {
+        let start = self.output.len();
+        self.puller
+            .begin(self.buffered(), draining, total_frames, &self.underruns);
+        for _ in 0..total_frames {
+            let s = self.puller.next_sample(&mut self.cons, &self.underruns);
+            self.output.push(s);
+        }
+        &self.output[start..]
+    }
+
+    fn render_n(&mut self, count: usize, draining: bool, total_frames: usize) {
+        for _ in 0..count {
+            self.render(draining, total_frames);
+        }
+    }
+
+    fn cutoff_reset(&mut self) {
+        while self.cons.try_pop().is_some() {}
         self.puller.reset();
     }
 
@@ -33,26 +77,13 @@ impl PullerHarness {
         self.puller.is_primed()
     }
 
-    fn render_callback(
-        &mut self,
-        cons: &mut ringbuf::HeapCons<f32>,
-        draining: bool,
-        total_frames: usize,
-        underruns: &AtomicUsize,
-        out: &mut Vec<f32>,
-    ) {
-        self.puller
-            .begin(cons.occupied_len(), draining, total_frames, underruns);
-        for _ in 0..total_frames {
-            let s = self.puller.next_sample(cons, underruns);
-            out.push(s);
-        }
+    fn buffered(&self) -> usize {
+        self.cons.occupied_len()
     }
-}
 
-struct ScheduledPacket {
-    at_ms: usize,
-    duration_ms: usize,
+    fn underruns(&self) -> usize {
+        self.underruns.load(Ordering::Relaxed)
+    }
 }
 
 struct ScenarioReport {
@@ -82,35 +113,40 @@ fn generate_pcm24k_sine(start_sample: usize, count: usize) -> Vec<i16> {
         .collect()
 }
 
-fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> ScenarioReport {
-    let tuples: Vec<(usize, usize)> = schedule.iter().map(|p| (p.at_ms, p.duration_ms)).collect();
-    run_scheduled_scenario_with(label, DST_RATE, CALLBACK_FRAMES, &tuples)
+fn push_resampled(
+    samples: &[f32],
+    harness: &mut PullerHarness,
+    pushed_samples: &mut usize,
+    pushed_energy: &mut f64,
+) {
+    harness.push_slice(samples);
+    *pushed_samples += samples.len();
+    *pushed_energy += samples
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>();
 }
 
-fn run_scheduled_scenario_with(
+fn run_scenario(
     label: &str,
     dst_rate: u32,
     callback_frames: usize,
     schedule: &[(usize, usize)],
 ) -> ScenarioReport {
-    let rb = HeapRb::<f32>::new((dst_rate as usize) * 8);
-    let (mut prod, mut cons) = rb.split();
+    let mut harness = PullerHarness::new(dst_rate, (dst_rate as usize) * 8);
     let mut resampler = StreamingMonoResampler::new(SRC_RATE, dst_rate);
-    let mut harness = PullerHarness::new(dst_rate);
-    let underruns = AtomicUsize::new(0);
 
     let mut src_cursor = 0usize;
     let mut pushed_samples = 0usize;
     let mut pushed_energy = 0.0_f64;
     let mut draining = false;
     let mut next_pkt_idx = 0usize;
-    let mut output = Vec::new();
 
     let last_pkt_ms = schedule.last().map_or(0, |&(at_ms, _)| at_ms);
     let mut quiet_callbacks_after_drain = 0usize;
 
     loop {
-        let output_frame = output.len();
+        let output_frame = harness.output.len();
         while next_pkt_idx < schedule.len()
             && (schedule[next_pkt_idx].0 as u64) * u64::from(dst_rate)
                 <= 1000 * (output_frame as u64)
@@ -119,39 +155,33 @@ fn run_scheduled_scenario_with(
             let count = (SRC_RATE as usize * duration_ms) / 1000;
             let pcm = generate_pcm24k_sine(src_cursor, count);
             src_cursor += count;
-            let f32_in = pcm16_to_f32(&pcm);
-            let upsampled = resampler.push(&f32_in);
-            for s in upsampled {
-                pushed_energy += f64::from(s) * f64::from(s);
-                pushed_samples += 1;
-                assert!(prod.try_push(s).is_ok(), "ring buffer overflow in test");
-            }
+            let upsampled = resampler.push(&pcm16_to_f32(&pcm));
+            push_resampled(
+                &upsampled,
+                &mut harness,
+                &mut pushed_samples,
+                &mut pushed_energy,
+            );
             next_pkt_idx += 1;
             if next_pkt_idx == schedule.len() {
                 let flushed = resampler.flush();
-                for s in flushed {
-                    pushed_energy += f64::from(s) * f64::from(s);
-                    pushed_samples += 1;
-                    assert!(prod.try_push(s).is_ok(), "ring buffer overflow on flush");
-                }
+                push_resampled(
+                    &flushed,
+                    &mut harness,
+                    &mut pushed_samples,
+                    &mut pushed_energy,
+                );
                 draining = true;
             }
         }
 
-        let before_len = output.len();
-        harness.render_callback(
-            &mut cons,
-            draining,
-            callback_frames,
-            &underruns,
-            &mut output,
-        );
-        let cb_peak = output[before_len..]
+        let cb_peak = harness
+            .render(draining, callback_frames)
             .iter()
             .map(|s| s.abs())
             .fold(0.0_f32, f32::max);
 
-        if draining && cons.occupied_len() == 0 && cb_peak < NEAR_ZERO_EPS {
+        if draining && harness.buffered() == 0 && cb_peak < NEAR_ZERO_EPS {
             quiet_callbacks_after_drain += 1;
             if quiet_callbacks_after_drain >= 4 {
                 break;
@@ -166,12 +196,14 @@ fn run_scheduled_scenario_with(
         );
     }
 
+    let remaining_in_ring = harness.buffered();
+    let underruns = harness.underruns();
     let report = analyze_output(
-        output,
+        harness.output,
         pushed_samples,
         pushed_energy,
-        cons.occupied_len(),
-        underruns.load(Ordering::Relaxed),
+        remaining_in_ring,
+        underruns,
     );
     println!(
         "[{label}] pushed={pushed_samples} active={first_active}..={last_active} (span={} excess={}) max_near_zero={} ({:.2}ms) gaps={} max_step={:.6}@{} underruns={} energy_ratio={:.4}",
@@ -219,9 +251,7 @@ fn analyze_output(
         for &s in &output[first_active..=last_active] {
             if s.abs() < NEAR_ZERO_EPS {
                 cur_run += 1;
-                if cur_run > max_internal_near_zero_frames {
-                    max_internal_near_zero_frames = cur_run;
-                }
+                max_internal_near_zero_frames = max_internal_near_zero_frames.max(cur_run);
             } else {
                 if cur_run >= 2 {
                     internal_multi_frame_gaps += 1;
@@ -268,21 +298,31 @@ fn max_step(samples: &[f32]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
+fn dc_after_mid_callback_underrun(
+    frames: usize,
+    callbacks: usize,
+    shortage: usize,
+    level: f32,
+) -> PullerHarness {
+    let mut h = PullerHarness::new(DST_RATE, 16_384);
+    h.push_dc(callbacks * frames - shortage, level);
+    h.render_n(callbacks, false, frames);
+    assert_eq!(h.underruns(), 1);
+    assert!(
+        !h.is_primed(),
+        "gate must stay unprimed after mid-callback underrun"
+    );
+    h
+}
+
 /// [TC-AUD-049] [Playback Quality: Paced 20ms Chunks]
 #[test]
 fn paced_20ms_chunks_avoid_rebuffer_dropout_clicks_and_audio_loss() {
-    let mut schedule = vec![ScheduledPacket {
-        at_ms: 0,
-        duration_ms: 160,
-    }];
-    for step in 0..10 {
-        schedule.push(ScheduledPacket {
-            at_ms: 160 + step * 20,
-            duration_ms: 20,
-        });
-    }
+    let schedule: Vec<_> = std::iter::once((0, 160))
+        .chain((0..10).map(|step| (160 + step * 20, 20)))
+        .collect();
 
-    let report = run_scheduled_scenario("paced_20ms", &schedule);
+    let report = run_scenario("paced_20ms", DST_RATE, CALLBACK_FRAMES, &schedule);
     let fade_budget = fade_samples_for_rate(DST_RATE); // 144 frames = 3 ms
 
     assert_eq!(report.remaining_in_ring, 0, "all pushed samples must drain");
@@ -324,25 +364,17 @@ fn paced_20ms_chunks_avoid_rebuffer_dropout_clicks_and_audio_loss() {
 /// [TC-AUD-050] [Playback Quality: Regular 100ms Chunks]
 #[test]
 fn regular_100ms_chunks_stream_uninterrupted_with_zero_gaps_and_unchanged_step() {
-    let mut schedule = vec![ScheduledPacket {
-        at_ms: 0,
-        duration_ms: 160,
-    }];
-    for step in 0..6 {
-        schedule.push(ScheduledPacket {
-            at_ms: 100 + step * 100,
-            duration_ms: 100,
-        });
-    }
+    let schedule: Vec<_> = std::iter::once((0, 160))
+        .chain((0..6).map(|step| (100 + step * 100, 100)))
+        .collect();
 
-    let report = run_scheduled_scenario("regular_100ms", &schedule);
+    let report = run_scenario("regular_100ms", DST_RATE, CALLBACK_FRAMES, &schedule);
 
-    // Build reference uninterrupted resampled output to verify zero added latency or fade.
     let mut ref_rs = StreamingMonoResampler::new(SRC_RATE, DST_RATE);
     let mut expected = Vec::new();
     let mut src_cursor = 0usize;
-    for pkt in &schedule {
-        let count = (SRC_RATE as usize * pkt.duration_ms) / 1000;
+    for &(_, duration_ms) in &schedule {
+        let count = (SRC_RATE as usize * duration_ms) / 1000;
         let pcm = generate_pcm24k_sine(src_cursor, count);
         src_cursor += count;
         expected.extend(ref_rs.push(&pcm16_to_f32(&pcm)));
@@ -374,38 +406,17 @@ fn regular_100ms_chunks_stream_uninterrupted_with_zero_gaps_and_unchanged_step()
 /// [TC-AUD-051] [Playback Quality: Longer Stall]
 #[test]
 fn longer_stall_gates_at_80ms_counts_once_and_resumes_without_click() {
-    let schedule = vec![
-        ScheduledPacket {
-            at_ms: 0,
-            duration_ms: 160,
-        },
-        ScheduledPacket {
-            at_ms: 180,
-            duration_ms: 120,
-        },
-        ScheduledPacket {
-            at_ms: 280,
-            duration_ms: 100,
-        },
-        ScheduledPacket {
-            at_ms: 380,
-            duration_ms: 100,
-        },
-        ScheduledPacket {
-            at_ms: 480,
-            duration_ms: 100,
-        },
-        ScheduledPacket {
-            at_ms: 580,
-            duration_ms: 100,
-        },
-        ScheduledPacket {
-            at_ms: 680,
-            duration_ms: 100,
-        },
+    let schedule = [
+        (0, 160),
+        (180, 120),
+        (280, 100),
+        (380, 100),
+        (480, 100),
+        (580, 100),
+        (680, 100),
     ];
 
-    let report = run_scheduled_scenario("longer_stall", &schedule);
+    let report = run_scenario("longer_stall", DST_RATE, CALLBACK_FRAMES, &schedule);
 
     assert_eq!(report.remaining_in_ring, 0, "all pushed samples must drain");
     assert_eq!(
@@ -434,91 +445,45 @@ fn longer_stall_gates_at_80ms_counts_once_and_resumes_without_click() {
 #[test]
 fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
     // Part A: Single-frame mid-callback underrun (!draining) must fade smoothly across callbacks.
-    let rb = HeapRb::<f32>::new(16_384);
-    let (mut prod, mut cons) = rb.split();
-    let mut harness = PullerHarness::new(DST_RATE);
-    let underruns = AtomicUsize::new(0);
-    let mut out = Vec::new();
-
-    // Prime past 120 ms (5760) with exact amount so callback 12 has (CALLBACK_FRAMES - 1) samples.
-    let initial_samples = CALLBACK_FRAMES * 13 - 1; // 6239 samples -> 479 left on cb 12
-    for _ in 0..initial_samples {
-        assert!(prod.try_push(0.8).is_ok());
-    }
-    for _ in 0..13 {
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-    }
-    assert_eq!(underruns.load(Ordering::Relaxed), 1);
-    assert!(!harness.is_primed(), "gate must be unprimed after underrun");
-
-    // Next callback is empty: fade must continue smoothly from callback 12 into callback 13.
-    harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+    let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, 1, 0.8);
+    h.render(false, CALLBACK_FRAMES);
     assert_eq!(
-        underruns.load(Ordering::Relaxed),
+        h.underruns(),
         1,
         "empty callback during rebuffer must not double-count underrun"
     );
     assert_eq!(
-        *out.last().expect("non-empty output"),
+        *h.output.last().expect("non-empty output"),
         0.0,
         "fade must reach silence within the next callback"
     );
 
-    // Resume after 80 ms rebuffer (3840 samples) must ramp smoothly back to 0.8.
-    for _ in 0..3_840 {
-        assert!(prod.try_push(0.8).is_ok());
-    }
-    harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-
-    // Check continuity starting right after initial DC onset (frame 1..).
-    let peak_step_underrun = max_step(&out[1..]);
+    h.push_dc(3_840, 0.8);
+    h.render(false, CALLBACK_FRAMES);
+    let peak_step_underrun = max_step(&h.output[1..]);
     println!("[single_frame_underrun] peak_step={peak_step_underrun:.6}");
     assert!(
         peak_step_underrun < 0.05,
         "single-frame underrun fade + resume must have no jump > 0.05, got {peak_step_underrun:.6}"
     );
 
-    // Part B: Single-frame mid-callback drain (draining=true) must also fade across callbacks with 0 underruns.
-    let rb_d = HeapRb::<f32>::new(8_192);
-    let (mut prod_d, mut cons_d) = rb_d.split();
-    let mut harness_d = PullerHarness::new(DST_RATE);
-    let underruns_d = AtomicUsize::new(0);
-    let mut out_d = Vec::new();
-
-    for _ in 0..(CALLBACK_FRAMES - 1) {
-        assert!(prod_d.try_push(0.8).is_ok());
+    // Parts B & C: Single-frame mid-callback drain and exact-boundary drain fade smoothly with 0 underruns.
+    for (label, samples) in [
+        ("single_frame_drain", CALLBACK_FRAMES - 1),
+        ("boundary_drain", CALLBACK_FRAMES),
+    ] {
+        let mut hd = PullerHarness::new(DST_RATE, 8_192);
+        hd.push_dc(samples, 0.8);
+        hd.render_n(2, true, CALLBACK_FRAMES);
+        assert_eq!(hd.underruns(), 0);
+        assert_eq!(*hd.output.last().expect("non-empty drain output"), 0.0);
+        let peak = max_step(&hd.output[1..]);
+        println!("[{label}] peak_step={peak:.6}");
+        assert!(
+            peak < 0.05,
+            "{label} fade must stay smooth across callbacks (< 0.05), got {peak:.6}"
+        );
     }
-    harness_d.render_callback(&mut cons_d, true, CALLBACK_FRAMES, &underruns_d, &mut out_d);
-    harness_d.render_callback(&mut cons_d, true, CALLBACK_FRAMES, &underruns_d, &mut out_d);
-    assert_eq!(underruns_d.load(Ordering::Relaxed), 0);
-    assert_eq!(*out_d.last().expect("non-empty drain output"), 0.0);
-    let peak_step_drain = max_step(&out_d[1..]);
-    println!("[single_frame_drain] peak_step={peak_step_drain:.6}");
-    assert!(
-        peak_step_drain < 0.05,
-        "single-frame drain fade must stay smooth across callbacks (< 0.05), got {peak_step_drain:.6}"
-    );
-
-    // Part C: Exact-boundary drain (ring ends on final frame of callback, next callback empty with draining=true).
-    let rb_b = HeapRb::<f32>::new(8_192);
-    let (mut prod_b, mut cons_b) = rb_b.split();
-    let mut harness_b = PullerHarness::new(DST_RATE);
-    let underruns_b = AtomicUsize::new(0);
-    let mut out_b = Vec::new();
-
-    for _ in 0..CALLBACK_FRAMES {
-        assert!(prod_b.try_push(0.8).is_ok());
-    }
-    harness_b.render_callback(&mut cons_b, true, CALLBACK_FRAMES, &underruns_b, &mut out_b);
-    harness_b.render_callback(&mut cons_b, true, CALLBACK_FRAMES, &underruns_b, &mut out_b);
-    assert_eq!(underruns_b.load(Ordering::Relaxed), 0);
-    assert_eq!(*out_b.last().expect("non-empty boundary drain output"), 0.0);
-    let peak_step_boundary_drain = max_step(&out_b[1..]);
-    println!("[boundary_drain] peak_step={peak_step_boundary_drain:.6}");
-    assert!(
-        peak_step_boundary_drain < 0.05,
-        "boundary drain fade must stay smooth across callbacks (< 0.05), got {peak_step_boundary_drain:.6}"
-    );
 }
 
 /// [TC-AUD-053] [Playback Quality: Recovery Budget & Rebuffer Boundary]
@@ -528,41 +493,20 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
 
     // Case 1: Regular callback (480 <= 20ms) shortage > 3ms recovers immediately on full next callback.
     {
-        let rb = HeapRb::<f32>::new(16_384);
-        let (mut prod, mut cons) = rb.split();
-        let mut harness = PullerHarness::new(DST_RATE);
-        let underruns = AtomicUsize::new(0);
-        let mut out = Vec::new();
-
-        let total = CALLBACK_FRAMES * 13 - (fade_budget + 56); // 200 missing frames > 3ms
-        for _ in 0..total {
-            assert!(prod.try_push(0.7).is_ok());
-        }
-        for _ in 0..13 {
-            harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        }
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget + 56, 0.7);
+        h.push_dc(CALLBACK_FRAMES, -0.7);
+        let resumed = h.render(false, CALLBACK_FRAMES).to_vec();
         assert!(
-            !harness.is_primed(),
-            "gate must stay unprimed after mid-callback underrun"
-        );
-
-        for _ in 0..CALLBACK_FRAMES {
-            assert!(prod.try_push(-0.7).is_ok());
-        }
-        let before = out.len();
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        assert!(
-            harness.is_primed(),
+            h.is_primed(),
             "single-callback shortage within callback + fade budget must resume on full callback"
         );
-        assert_eq!(cons.occupied_len(), 0);
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        assert_eq!(h.buffered(), 0);
+        assert_eq!(h.underruns(), 1);
         assert!(
-            out[before..].iter().any(|&s| s < -0.5),
+            resumed.iter().any(|&s| s < -0.5),
             "resumed callback must actually play incoming audio"
         );
-        let step = max_step(&out[1..]);
+        let step = max_step(&h.output[1..]);
         println!("[recovery_over_3ms_within_budget] max_step={step:.6}");
         assert!(
             step < 0.05,
@@ -570,49 +514,26 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         );
     }
 
-    // Case 2: Regular callback just inside (gap == 480 + 144 = 624): next partial is NOT consumed,
+    // Case 2: Regular callback just inside (gap == 480 + 144 = 624): next partial NOT consumed,
     // then full callback within cumulative budget fast-resumes smoothly.
     {
-        let rb = HeapRb::<f32>::new(16_384);
-        let (mut prod, mut cons) = rb.split();
-        let mut harness = PullerHarness::new(DST_RATE);
-        let underruns = AtomicUsize::new(0);
-        let mut out = Vec::new();
+        let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget, 0.7);
+        h.push_dc(CALLBACK_FRAMES - 1, -0.7);
+        h.render(false, CALLBACK_FRAMES);
+        assert!(!h.is_primed(), "partial next callback must not fast-resume");
+        assert_eq!(h.buffered(), CALLBACK_FRAMES - 1);
+        assert_eq!(h.underruns(), 1);
 
-        let total = CALLBACK_FRAMES * 13 - fade_budget; // 144 missing frames
-        for _ in 0..total {
-            assert!(prod.try_push(0.7).is_ok());
-        }
-        for _ in 0..13 {
-            harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        }
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
-        assert!(!harness.is_primed());
-
-        // Next callback has 479 (< 480) -> must NOT resume or consume; cumulative gap reaches 624.
-        for _ in 0..(CALLBACK_FRAMES - 1) {
-            assert!(prod.try_push(-0.7).is_ok());
-        }
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+        h.push_dc(1, -0.7);
+        let resumed = h.render(false, CALLBACK_FRAMES).to_vec();
         assert!(
-            !harness.is_primed(),
-            "partial next callback must not fast-resume"
-        );
-        assert_eq!(cons.occupied_len(), CALLBACK_FRAMES - 1);
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
-
-        // One more sample completes a full callback right at cumulative gap == 624 -> fast-resumes.
-        assert!(prod.try_push(-0.7).is_ok());
-        let before = out.len();
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        assert!(
-            harness.is_primed(),
+            h.is_primed(),
             "cumulative missing == callback + fade_samples must still fast-resume on full callback"
         );
-        assert_eq!(cons.occupied_len(), 0);
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
-        assert!(out[before..].iter().any(|&s| s < -0.5));
-        let step = max_step(&out[1..]);
+        assert_eq!(h.buffered(), 0);
+        assert_eq!(h.underruns(), 1);
+        assert!(resumed.iter().any(|&s| s < -0.5));
+        let step = max_step(&h.output[1..]);
         println!("[recovery_regular_just_inside] max_step={step:.6}");
         assert!(
             step < 0.05,
@@ -622,207 +543,85 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
 
     // Case 3: Regular callback just beyond (gap == 480 + 145 = 625) -> expires into 80ms fallback.
     {
-        let rb = HeapRb::<f32>::new(16_384);
-        let (mut prod, mut cons) = rb.split();
-        let mut harness = PullerHarness::new(DST_RATE);
-        let underruns = AtomicUsize::new(0);
-        let mut out = Vec::new();
+        let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget + 1, 0.6);
+        h.push_dc(CALLBACK_FRAMES - 1, 0.6);
+        h.render(false, CALLBACK_FRAMES);
+        assert!(!h.is_primed());
+        assert_eq!(h.buffered(), CALLBACK_FRAMES - 1);
 
-        let total = CALLBACK_FRAMES * 13 - (fade_budget + 1); // 145 missing frames
-        for _ in 0..total {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        for _ in 0..13 {
-            harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        }
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
-        assert!(!harness.is_primed());
-
-        // Next callback partial (479 < 480) -> unconsumed, cumulative gap becomes 145 + 480 = 625.
-        for _ in 0..(CALLBACK_FRAMES - 1) {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        assert!(!harness.is_primed());
-        assert_eq!(cons.occupied_len(), CALLBACK_FRAMES - 1);
-
-        // Full callback (960 < 3840) after window expiry -> must wait for 80ms rebuffer.
-        for _ in 0..481 {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+        h.push_dc(481, 0.6);
+        h.render(false, CALLBACK_FRAMES);
         assert!(
-            !harness.is_primed(),
+            !h.is_primed(),
             "cumulative gap beyond callback + fade_samples must require 80ms rebuffer"
         );
-        assert_eq!(cons.occupied_len(), 960);
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        assert_eq!(h.buffered(), 960);
+        assert_eq!(h.underruns(), 1);
 
-        // Reaching 80 ms (3840) resumes normally.
-        for _ in 0..(3_840 - 960) {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        assert!(harness.is_primed(), "usual 80 ms rebuffer must resume");
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        h.push_dc(3_840 - 960, 0.6);
+        h.render(false, CALLBACK_FRAMES);
+        assert!(h.is_primed(), "usual 80 ms rebuffer must resume");
+        assert_eq!(h.underruns(), 1);
     }
 
     // Case 4: Oversized callback (> 20ms, 1024@48k, budget == 2048): just inside vs just beyond.
     {
         const OVERSIZED_FRAMES: usize = 1024;
         // Just inside: 1023 missing + 1024 partial wait = 2047 <= 2048 -> resumes on 2nd 20ms packet.
-        let rb = HeapRb::<f32>::new(16_384);
-        let (mut prod, mut cons) = rb.split();
-        let mut harness = PullerHarness::new(DST_RATE);
-        let underruns = AtomicUsize::new(0);
-        let mut out = Vec::new();
+        let mut h = dc_after_mid_callback_underrun(OVERSIZED_FRAMES, 7, OVERSIZED_FRAMES - 1, 0.6);
+        h.push_dc(960, 0.6);
+        h.render(false, OVERSIZED_FRAMES);
+        assert!(!h.is_primed());
+        assert_eq!(h.buffered(), 960);
 
-        let total = OVERSIZED_FRAMES * 6 + 1; // 6145 -> 6 full callbacks + 1 sample (1023 missing)
-        for _ in 0..total {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        for _ in 0..7 {
-            harness.render_callback(&mut cons, false, OVERSIZED_FRAMES, &underruns, &mut out);
-        }
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
-        assert!(!harness.is_primed());
-
-        // One 20ms packet (960 < 1024) -> partial, must NOT consume; cumulative gap = 2047.
-        for _ in 0..960 {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        harness.render_callback(&mut cons, false, OVERSIZED_FRAMES, &underruns, &mut out);
-        assert!(!harness.is_primed());
-        assert_eq!(cons.occupied_len(), 960);
-
-        // Second 20ms packet (1920 >= 1024, < 3840) -> resumes within 2-callback oversized budget.
-        for _ in 0..960 {
-            assert!(prod.try_push(0.6).is_ok());
-        }
-        harness.render_callback(&mut cons, false, OVERSIZED_FRAMES, &underruns, &mut out);
+        h.push_dc(960, 0.6);
+        h.render(false, OVERSIZED_FRAMES);
         assert!(
-            harness.is_primed(),
+            h.is_primed(),
             "oversized callback within 2-callback budget must resume once 2 packets fill a callback"
         );
-        assert_eq!(cons.occupied_len(), 1920 - OVERSIZED_FRAMES);
-        assert_eq!(underruns.load(Ordering::Relaxed), 1);
-        assert!(max_step(&out[1..]) < 0.05);
+        assert_eq!(h.buffered(), 1920 - OVERSIZED_FRAMES);
+        assert_eq!(h.underruns(), 1);
+        assert!(max_step(&h.output[1..]) < 0.05);
 
         // Just beyond: 1 missing + 2 partial waits (2049 > 2048) -> falls back to 80ms rebuffer.
-        let rb2 = HeapRb::<f32>::new(16_384);
-        let (mut prod2, mut cons2) = rb2.split();
-        let mut harness2 = PullerHarness::new(DST_RATE);
-        let underruns2 = AtomicUsize::new(0);
-        let mut out2 = Vec::new();
+        let mut h2 = dc_after_mid_callback_underrun(OVERSIZED_FRAMES, 7, 1, 0.6);
+        for (push, expect_buffered) in [(960, 960), (63, 1023), (897, 1920)] {
+            h2.push_dc(push, 0.6);
+            h2.render(false, OVERSIZED_FRAMES);
+            assert!(!h2.is_primed());
+            assert_eq!(h2.buffered(), expect_buffered);
+        }
+        assert_eq!(h2.underruns(), 1);
 
-        for _ in 0..(OVERSIZED_FRAMES * 7 - 1) {
-            assert!(prod2.try_push(0.6).is_ok());
-        }
-        for _ in 0..7 {
-            harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
-        }
-        assert_eq!(underruns2.load(Ordering::Relaxed), 1);
-        assert!(!harness2.is_primed());
-
-        for _ in 0..960 {
-            assert!(prod2.try_push(0.6).is_ok());
-        }
-        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
-        assert!(!harness2.is_primed());
-        assert_eq!(cons2.occupied_len(), 960);
-
-        for _ in 0..63 {
-            assert!(prod2.try_push(0.6).is_ok());
-        }
-        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
-        assert!(!harness2.is_primed());
-        assert_eq!(cons2.occupied_len(), 1023);
-
-        for _ in 0..897 {
-            assert!(prod2.try_push(0.6).is_ok());
-        }
-        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
+        h2.push_dc(3_840 - 1920, 0.6);
+        h2.render(false, OVERSIZED_FRAMES);
         assert!(
-            !harness2.is_primed(),
-            "oversized callback beyond 2-callback budget must require 80ms rebuffer"
-        );
-        assert_eq!(cons2.occupied_len(), 1920);
-        assert_eq!(underruns2.load(Ordering::Relaxed), 1);
-
-        for _ in 0..(3_840 - 1920) {
-            assert!(prod2.try_push(0.6).is_ok());
-        }
-        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
-        assert!(
-            harness2.is_primed(),
+            h2.is_primed(),
             "80ms fallback must resume oversized callback"
         );
-        assert_eq!(underruns2.load(Ordering::Relaxed), 1);
+        assert_eq!(h2.underruns(), 1);
     }
 }
 
 /// [TC-AUD-054] [Playback Quality: Cutoff Reset Isolation]
 #[test]
 fn cutoff_reset_clears_fade_and_recovery_state_without_replaying_old_audio() {
-    let rb = HeapRb::<f32>::new(16_384);
-    let (mut prod, mut cons) = rb.split();
-    let mut harness = PullerHarness::new(DST_RATE);
-    let underruns = AtomicUsize::new(0);
-    let mut out = Vec::new();
+    let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, 1, 0.9);
+    h.cutoff_reset();
 
-    // Trigger a single-frame mid-callback underrun on high-amplitude audio (leaves fade + fast-resume pending).
-    let total = CALLBACK_FRAMES * 13 - 1;
-    for _ in 0..total {
-        assert!(prod.try_push(0.9).is_ok());
-    }
-    for _ in 0..13 {
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-    }
-    assert_eq!(underruns.load(Ordering::Relaxed), 1);
-
-    // Barge-in cutoff reset clears ring and all puller state.
-    while cons.try_pop().is_some() {}
-    harness.reset();
-
-    // Immediately next callback with empty ring must emit pure silence (no residual old-turn fade).
-    let mut post_reset = Vec::new();
-    harness.render_callback(
-        &mut cons,
-        false,
-        CALLBACK_FRAMES,
-        &underruns,
-        &mut post_reset,
-    );
     assert!(
-        post_reset.iter().all(|&s| s == 0.0),
+        h.render(false, CALLBACK_FRAMES).iter().all(|&s| s == 0.0),
         "cutoff reset must never replay or fade old audio"
     );
 
-    // Pushing 960 samples (< 120 ms onset prime) must NOT fast-resume after reset.
-    for _ in 0..960 {
-        assert!(prod.try_push(-0.5).is_ok());
-    }
-    let mut partial_new = Vec::new();
-    harness.render_callback(
-        &mut cons,
-        false,
-        CALLBACK_FRAMES,
-        &underruns,
-        &mut partial_new,
-    );
-    assert!(
-        !harness.is_primed(),
-        "reset must require full 120 ms onset prime"
-    );
-    assert!(partial_new.iter().all(|&s| s == 0.0));
+    h.push_dc(960, -0.5);
+    assert!(h.render(false, CALLBACK_FRAMES).iter().all(|&s| s == 0.0));
+    assert!(!h.is_primed(), "reset must require full 120 ms onset prime");
 
-    // Reaching 120 ms onset prime plays the new turn cleanly with zero positive residue from old turn.
-    for _ in 0..(5_760 - 960) {
-        assert!(prod.try_push(-0.5).is_ok());
-    }
-    let mut new_turn = Vec::new();
-    harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut new_turn);
-    assert!(harness.is_primed());
+    h.push_dc(5_760 - 960, -0.5);
+    let new_turn = h.render(false, CALLBACK_FRAMES).to_vec();
+    assert!(h.is_primed());
     assert!(
         new_turn.iter().all(|&s| (s - (-0.5)).abs() < 1e-6),
         "new turn after reset must start cleanly without old-turn crossfade residue"
@@ -832,10 +631,9 @@ fn cutoff_reset_clears_fade_and_recovery_state_without_replaying_old_audio() {
 /// [TC-AUD-055] [Playback Quality: Parametric Geometry Sweep]
 #[test]
 fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
-    let mut schedule = vec![(0usize, 160usize)];
-    for at_ms in (160..=580).step_by(20) {
-        schedule.push((at_ms, 20));
-    }
+    let schedule: Vec<_> = std::iter::once((0usize, 160usize))
+        .chain((160..=580).step_by(20).map(|at_ms| (at_ms, 20)))
+        .collect();
 
     let mut failures = Vec::new();
     for rate in [44_100u32, 48_000] {
@@ -845,7 +643,7 @@ fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
 
         for frames in [64usize, 128, 256, 441, 480, 512, 960, 1024] {
             let label = format!("sweep_{rate}hz_{frames}f");
-            let report = run_scheduled_scenario_with(&label, rate, frames, &schedule);
+            let report = run_scenario(&label, rate, frames, &schedule);
             let gap_limit = if (frames as u64) * 1000 <= 20 * u64::from(rate) {
                 frames + three_ms
             } else {

@@ -159,6 +159,7 @@ impl CallbackUnderrunPuller {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_gate(jitter_gate: JitterPlaybackGate, fade_samples: usize) -> Self {
         Self::with_config(jitter_gate, fade_samples, usize::MAX)
     }

@@ -20,6 +20,125 @@ use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 
 use crate::common::spawn_mock_ws_server;
 
+/// Loopback peer accepts promptless connections so an unsafe fallback is observable.
+async fn prompt_handshake(
+    reject_instruction: bool,
+    source: Option<&str>,
+) -> (Result<SourceLangDeliveryMode, AiError>, Vec<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("ws://{}/ws", listener.local_addr().expect("address"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade");
+            let frame = ws.next().await.expect("frame").expect("setup");
+            let v: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+            let setup = &v["setup"];
+            let reject = setup["inputAudioTranscription"]
+                .get("languageCodes")
+                .is_some()
+                || (reject_instruction && setup.get("systemInstruction").is_some());
+            tx.send(v).expect("record setup");
+            if reject {
+                ws.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Invalid,
+                    reason: "unsupported field".into(),
+                })))
+                .await
+                .expect("reject");
+            } else {
+                ws.send(Message::Text(
+                    json!({"setupComplete": {}}).to_string().into(),
+                ))
+                .await
+                .expect("accept");
+                break;
+            }
+        }
+    });
+    let cfg = AiClientConfig {
+        source_language: source.map(str::to_owned),
+        model: "   ".into(),
+        ..AiClientConfig::local_mock_for_pipeline(
+            sonlo_ai::TranslationPipeline::LivePrompt,
+            url,
+            "en",
+            EndpointingMode::ManualActivity,
+        )
+    };
+    let result = AiLiveClient::connect_ready(
+        1,
+        1,
+        Zeroizing::new("k".into()),
+        cfg,
+        Duration::from_secs(3),
+    )
+    .await
+    .map(|(_, mode)| mode);
+    server.abort();
+    (result, rx.try_iter().collect())
+}
+
+/// [TC-AI-036] A 1007 can remove language codes but must preserve the interpreter.
+#[tokio::test]
+async fn live_prompt_language_codes_rejected_retries_with_same_instruction() {
+    let (result, messages) = prompt_handshake(false, Some("zh")).await;
+    assert_eq!(
+        result.expect("retry"),
+        SourceLangDeliveryMode::SystemInstructionOnly
+    );
+    assert_eq!(messages.len(), 2);
+    let first = &messages[0]["setup"];
+    let retry = &messages[1]["setup"];
+    assert_eq!(
+        first["inputAudioTranscription"]["languageCodes"],
+        json!(["zh-CN"])
+    );
+    assert_eq!(retry["inputAudioTranscription"], json!({}));
+    assert_eq!(retry["systemInstruction"], first["systemInstruction"]);
+    for msg in &messages {
+        let setup = &msg["setup"];
+        assert_eq!(setup["model"], "models/gemini-4-live");
+        assert_eq!(
+            setup["generationConfig"],
+            json!({"responseModalities":["AUDIO"]})
+        );
+        let text = setup["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .expect("prompt");
+        assert!(text.contains("zh-CN") && text.contains("English (en)"));
+    }
+}
+
+/// [TC-AI-037] Refuse a source-hint downgrade that would drop the interpreter.
+#[tokio::test]
+async fn live_prompt_instruction_rejected_fails_closed() {
+    let (result, messages) = prompt_handshake(true, Some("zh")).await;
+    assert!(matches!(result, Err(AiError::SetupRejected(_))));
+    assert_eq!(messages.len(), 2);
+    assert!(messages
+        .iter()
+        .all(|v| v["setup"]["systemInstruction"].is_object()));
+}
+
+/// [TC-AI-038] Auto detection still needs interpreter instructions.
+#[tokio::test]
+async fn live_prompt_auto_detect_always_sends_instruction() {
+    let (result, messages) = prompt_handshake(false, None).await;
+    assert_eq!(result.expect("setup"), SourceLangDeliveryMode::AutoDetect);
+    assert_eq!(messages.len(), 1);
+    let setup = &messages[0]["setup"];
+    assert_eq!(setup["inputAudioTranscription"], json!({}));
+    assert!(setup["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .is_some_and(|s| s.contains("English (en)")));
+    let (rejected, messages) = prompt_handshake(true, None).await;
+    assert!(matches!(rejected, Err(AiError::SetupRejected(_))));
+    assert_eq!(messages.len(), 1);
+}
+
 /// [TC-AI-001] [TR2] [F3-AC5] [P0-1]
 #[tokio::test]
 async fn minimal_setup_header_and_manual_activity_roundtrip() {

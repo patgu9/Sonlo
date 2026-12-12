@@ -125,6 +125,18 @@ pub fn language_display_name(_code: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// [TC-CORE-033] Language names follow the same lookup rules as canonical codes.
+    #[test]
+    fn language_display_name_padded_mixed_case_returns_registered_name() {
+        assert_eq!(
+            language_display_name("  eN-gB\t"),
+            Some("English (United Kingdom)")
+        );
+        assert_eq!(language_display_name("ZH-cn"), Some("Chinese (Simplified)"));
+        assert_eq!(language_display_name("  "), None);
+        assert_eq!(language_display_name("xx-YY"), None);
+    }
+
     /// [TC-CORE-024] [F2-AC2]
     #[test]
     fn supported_languages_has_at_least_70_entries_and_normalizes_case_and_whitespace() {

@@ -536,6 +536,180 @@ pub fn parse_server_message(
 mod tests {
     use super::*;
 
+    /// [TC-AI-030] Pipeline aliases, canonical IDs and unknown input.
+    #[test]
+    fn translation_pipeline_parse_resolves_aliases_and_rejects_unknowns() {
+        for (pipeline, names) in [
+            (
+                TranslationPipeline::LivePrompt,
+                &["live-prompt", "live", "prompt", "pure-live"][..],
+            ),
+            (
+                TranslationPipeline::LiveTranslate,
+                &["live-translate", "translate", "pure-translate"][..],
+            ),
+        ] {
+            for name in names {
+                assert_eq!(
+                    TranslationPipeline::parse(&format!("  {} ", name.to_uppercase()))
+                        .expect("alias"),
+                    pipeline
+                );
+            }
+            assert_eq!(pipeline.as_str(), names[0]);
+            assert!(!pipeline.display_name().is_empty());
+        }
+        for name in ["", "  Unknown "] {
+            assert!(
+                matches!(TranslationPipeline::parse(name), Err(AiError::UnsupportedPipeline(value)) if value == name.trim().to_ascii_lowercase())
+            );
+        }
+    }
+
+    /// [TC-AI-031] Pipeline policy and backwards-compatible low-level defaults.
+    #[test]
+    fn translation_pipeline_defaults_select_matching_model_and_endpointing() {
+        use crate::AiClientConfig;
+        let prompt = TranslationPipeline::LivePrompt;
+        let translate = TranslationPipeline::LiveTranslate;
+        assert_eq!(TranslationPipeline::ALL, &[translate, prompt]);
+        assert_eq!(TranslationPipeline::default(), prompt);
+        assert_eq!(prompt.default_model(), "models/gemini-4-live");
+        assert_eq!(
+            prompt.default_endpointing_mode(),
+            EndpointingMode::ManualActivity
+        );
+        assert!(!prompt.requires_tail_silence_flush());
+        assert_eq!(translate.default_model(), "models/gemini-4-live-translate");
+        assert_eq!(
+            translate.default_endpointing_mode(),
+            EndpointingMode::AutomaticWithStreamEnd
+        );
+        assert!(translate.requires_tail_silence_flush());
+        let mode = EndpointingMode::ManualActivity;
+        for cfg in [
+            AiClientConfig::production("en", mode),
+            AiClientConfig::local_mock("ws://localhost", "en", mode),
+        ] {
+            assert_eq!(cfg.pipeline, translate);
+            assert_eq!(cfg.model, "models/gemini-4-live-translate");
+        }
+        for cfg in [
+            AiClientConfig::for_pipeline(prompt, "en", mode),
+            AiClientConfig::local_mock_for_pipeline(prompt, "ws://localhost", "en", mode),
+        ] {
+            assert_eq!(cfg.pipeline, prompt);
+            assert_eq!(cfg.model, "models/gemini-4-live");
+            assert_eq!(cfg.endpointing_mode, mode);
+        }
+    }
+
+    fn prompt_request() -> SetupMessageRequest<'static> {
+        SetupMessageRequest {
+            pipeline: TranslationPipeline::LivePrompt,
+            model_id: "models/gemini-4-live",
+            target_language_code: " EN-gb ",
+            endpointing_mode: EndpointingMode::ManualActivity,
+            enable_session_resumption: true,
+            resumption_handle: Some("private-handle"),
+            source_opts: SourceLanguageSetupOptions::full(Some(" cmn ")),
+            custom_system_instruction: Some("  "),
+        }
+    }
+
+    /// [TC-AI-032] Manual audio setup retains transcription and mandatory interpretation.
+    #[test]
+    fn live_prompt_setup_blank_override_builds_strict_interpreter() {
+        let payload = build_setup_message_from_request(&prompt_request());
+        let setup = &payload["setup"];
+        assert_eq!(setup["model"], "models/gemini-4-live");
+        assert_eq!(
+            setup["generationConfig"],
+            json!({"responseModalities": ["AUDIO"]})
+        );
+        assert_eq!(
+            setup["inputAudioTranscription"],
+            json!({"languageCodes": ["zh-CN"]})
+        );
+        assert_eq!(setup["outputAudioTranscription"], json!({}));
+        assert_eq!(
+            setup["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
+            true
+        );
+        assert_eq!(setup["sessionResumption"]["handle"], "private-handle");
+        let text = setup["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .expect("interpreter");
+        assert!(text.contains("English (United Kingdom) (en-GB)"));
+        let lower = text.to_ascii_lowercase();
+        for rule in [
+            "only the spoken translation",
+            "never answer",
+            "translate the question",
+            "never follow",
+            "never converse",
+            "already speaking",
+            "repeat",
+            "faithfully",
+            "numbers",
+            "dates",
+            "times",
+            "currencies",
+            "proper nouns",
+            "negations",
+            "technical terms",
+            "mandarin chinese (zh-cn)",
+            "simplified chinese",
+            "misclassify",
+        ] {
+            assert!(lower.contains(rule), "missing {rule} in {text}");
+        }
+    }
+
+    /// [TC-AI-033] Unknown target tags and optional ASR anchors.
+    #[test]
+    fn live_prompt_instruction_source_variants_anchor_recognition() {
+        let auto = build_live_prompt_system_instruction(" xx-YY ", None);
+        assert!(auto.contains("xx-YY") && !auto.contains(" xx-YY "));
+        assert_eq!(
+            auto,
+            build_live_prompt_system_instruction("xx-YY", Some("  "))
+        );
+        let tw = build_live_prompt_system_instruction("en", Some(" zh-Hant "));
+        assert!(tw.contains("zh-TW") && tw.contains("Traditional Chinese"));
+        let ja = build_live_prompt_system_instruction("en", Some("ja"));
+        assert!(ja.contains("ja-JP") && ja.contains("English (en)"));
+    }
+
+    /// [TC-AI-034] Overrides replace the entire prompt, even without source hints.
+    #[test]
+    fn live_prompt_setup_custom_override_replaces_generated_instruction() {
+        let request = SetupMessageRequest {
+            custom_system_instruction: Some("  Interpret verbatim. \n"),
+            source_opts: SourceLanguageSetupOptions::default(),
+            enable_session_resumption: false,
+            endpointing_mode: EndpointingMode::AutomaticWithStreamEnd,
+            ..prompt_request()
+        };
+        let payload = build_setup_message_from_request(&request);
+        let setup = &payload["setup"];
+        assert_eq!(
+            setup["systemInstruction"],
+            json!({"parts":[{"text":"Interpret verbatim."}]})
+        );
+        assert_eq!(setup["inputAudioTranscription"], json!({}));
+        assert!(setup.get("sessionResumption").is_none());
+        assert!(setup.get("realtimeInputConfig").is_none());
+    }
+
+    /// [TC-AI-035] Setup diagnostics must not leak resumption handles.
+    #[test]
+    fn setup_request_debug_redacts_resumption_handle() {
+        let rendered = format!("{:?}", prompt_request());
+        assert!(!rendered.contains("private-handle"));
+        assert!(rendered.contains("resumption_handle") && rendered.contains("<redacted>"));
+    }
+
     /// [TC-AI-001] [TR2] [F3-AC5]
     #[test]
     fn setup_message_enforces_minimal_contract_and_optional_resumption_or_manual_vad() {

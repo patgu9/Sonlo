@@ -486,7 +486,7 @@ fn mtg_int_07_late_release_3s_trailing_silence_no_hallucination() {
     assert!(q.trailing_200ms_rms < 0.03);
 }
 
-/// [TC-MTG-INT-08] [MTG-DOM-05] [Tight Tail Release Inverted Word Order]
+/// [TC-MTG-INT-08] [Tight Tail Release Inverted Word Order]
 #[cfg(unix)]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
@@ -564,7 +564,6 @@ fn mtg_int_09_toggle_mode_long_monologue_report_complete() {
         env_file.as_deref(),
     );
 
-    // ~37.3 s structured monologue.
     let (report, _) = run_ptt_script_live(
         &args,
         &[PttAction::HoldTurn {
@@ -1135,12 +1134,10 @@ fn mtg_lng_02_dynamic_mid_session_target_language_switch_en_to_ja() {
     let out_arr = report["output_transcripts"].as_array().unwrap();
     assert_eq!(out_arr.len(), 2);
 
-    // Turn 1: English
     let out_en = out_arr[0].as_str().unwrap_or("");
     let purity_en = evaluate_script_purity(out_en, TargetScript::LatinEnglish);
     assert!(purity_en.purity_ratio >= 0.90 && purity_en.cjk_chars == 0);
 
-    // Turn 2: Japanese after live language switch
     let out_ja = out_arr[1].as_str().unwrap_or("");
     let purity_ja = evaluate_script_purity(out_ja, TargetScript::Japanese);
     assert!(
@@ -1676,10 +1673,8 @@ fn mtg_saf_04_accidental_short_tap_and_silent_hold_zero_billing_live() {
     let (report, _) = run_ptt_script_live(
         &args,
         &[
-            // Accidental 60 ms spacebar tap
             PttAction::HoldExpectDiscard { hold_ms: 60 },
             PttAction::SleepMs(400),
-            // Hold without speaking for 1.1 s
             PttAction::HoldExpectDiscard { hold_ms: 1100 },
             PttAction::Quit,
         ],
@@ -1766,7 +1761,7 @@ fn mtg_ops_01_ten_minute_real_cadence_meeting_marathon() {
     }
 }
 
-/// [TC-MTG-OPS-02] [P0-3 Live Billing And 5-Min Idle Zero Cost Baseline]
+/// [TC-MTG-OPS-02] [Live Billing And 5-Min Idle Zero Cost Baseline]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env), network access, and ~7 min runtime"]
 fn mtg_ops_02_p0_3_live_billing_and_idle_zero_cost_baseline() {
@@ -1849,7 +1844,7 @@ fn mtg_ops_03_voiceprint_gender_pair_clean_tail_quality() {
     }
 }
 
-/// [TC-MTG-OPS-04] [P0-2 10-Minute Live Reconnect And Fault Probe]
+/// [TC-MTG-OPS-04] [10-Minute Live Reconnect And Fault Probe]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env), network access, and ~10 min runtime"]
 fn mtg_ops_04_p0_2_ten_minute_live_reconnect_probe() {

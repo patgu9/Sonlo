@@ -252,7 +252,7 @@ async fn live_prompt_silent_tap_reuses_socket_and_ends_next_speech_immediately()
     assert_eq!(report.to_ptt_e2e_json()["pipeline"], "live-prompt");
 }
 
-/// [TC-RT-001] [Session Runtime] [Single Turn]
+/// [TC-RT-001]
 #[tokio::test]
 async fn runtime_session_single_turn_completes_with_transcripts_and_report() {
     let url = spawn_mock_ws_server().await;
@@ -314,7 +314,7 @@ async fn runtime_session_single_turn_completes_with_transcripts_and_report() {
     assert_eq!(json_report["pipeline"], "live-translate");
 }
 
-/// [TC-RT-002] [Session Runtime] [Language Switch]
+/// [TC-RT-002]
 #[tokio::test]
 async fn runtime_session_set_target_language_switches_and_emits_ready_event() {
     let url = spawn_mock_ws_server().await;
@@ -507,7 +507,7 @@ fn live_prompt_session_debug_redacts_terms_and_template() {
     assert!(!debug.contains("private-"));
 }
 
-/// [TC-RT-003] [Session Runtime] [TR19 Screen Lock]
+/// [TC-RT-003]
 #[tokio::test]
 async fn runtime_session_screen_lock_forces_release_and_rearms_cleanly() {
     let url = spawn_mock_ws_server().await;

@@ -1,4 +1,3 @@
-# Ruff configuration for Python helper and fixture scripts (tests/, scripts/).
 target-version = "py311"
 line-length = 120
 

@@ -4,7 +4,7 @@ use crate::common::{rms_i16, run_cli_json, tts_fixture, TempDirGuard};
 #[cfg(unix)]
 use crate::common::{run_ptt_script_offline, run_ptt_signal_turns, PttAction};
 
-/// [TC-CLI-011] [F2-E7] [F3-E11] [F3-E13]
+/// [TC-CLI-011]
 #[test]
 fn p0_1_multilingual_codemix_and_target_echo_wav_roundtrip() {
     let tmp = TempDirGuard::new("p0_1_multilingual");
@@ -57,7 +57,7 @@ fn p0_1_multilingual_codemix_and_target_echo_wav_roundtrip() {
     }
 }
 
-/// [TC-CLI-012] [F3-E2]
+/// [TC-CLI-012]
 #[cfg(unix)]
 #[test]
 fn ptt_single_turn_mandarin_tts_full_chain_and_dumped_wavs() {
@@ -98,7 +98,7 @@ fn ptt_single_turn_mandarin_tts_full_chain_and_dumped_wavs() {
     assert!(rms_i16(&dumped_out) > 0.01);
 }
 
-/// [TC-CLI-013] [TR11] [Anti-Aliasing Resampler]
+/// [TC-CLI-013] [Anti-Aliasing Resampler]
 #[cfg(unix)]
 #[test]
 fn ptt_48khz_44k1_and_inverted_stereo_tts_auto_resampled() {
@@ -147,7 +147,7 @@ fn ptt_48khz_44k1_and_inverted_stereo_tts_auto_resampled() {
     }
 }
 
-/// [TC-CLI-014] [F3-E4] [TR23]
+/// [TC-CLI-014]
 #[cfg(unix)]
 #[test]
 fn ptt_keyclick_negative_fixture_discarded_with_zero_billing() {
@@ -233,7 +233,7 @@ fn ptt_keyclick_negative_fixture_discarded_with_zero_billing() {
     assert_eq!(transitions.last().copied(), Some("未连接"));
 }
 
-/// [TC-CLI-015] [F3-E10] [TR19]
+/// [TC-CLI-015]
 #[cfg(unix)]
 #[test]
 fn ptt_screen_lock_sighup_mid_tts_speech_aborts_immediately() {
@@ -315,7 +315,7 @@ fn ptt_screen_lock_sighup_mid_tts_speech_aborts_immediately() {
     assert_eq!(transitions.last().copied(), Some("未连接"));
 }
 
-/// [TC-CLI-016] [F3-AC4]
+/// [TC-CLI-016]
 #[cfg(unix)]
 #[test]
 fn ptt_two_overlapping_turns_with_tts_speech_complete_sequentially() {

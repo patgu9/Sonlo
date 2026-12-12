@@ -1,9 +1,5 @@
-//! L1 DSP & Audio Gating Integration Suite for `sonlo-audio`.
-//!
-//! Covers deterministic synthetic waveforms across rolling pre-roll (`P0-5`/`TR7`/`TR23`),
-//! upstream-first downlink cutoff & multi-turn FIFO queueing (`TR3`/`TR20`/`F3-AC4`),
-//! raw passthrough anti-reread & PI clock-drift compensation (`TR10`/`P0-6`),
-//! anti-aliased resampling, and device manifest / anti-loopback qualification (`TR11`/`TR24`/`TR27`).
+//! Synthetic tests for speech gating, playback cutoff, FIFO turn ordering, raw passthrough,
+//! clock drift correction, resampling, and device loopback protection.
 
 mod capture_aec;
 #[path = "../common/mod.rs"]

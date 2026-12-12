@@ -19,7 +19,7 @@ use sonlo_ai::credentials::{
 use sonlo_ai::{resolve_provider_endpoint_url, resolve_provider_endpoint_url_with_lookup};
 use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 
-/// [TC-AI-008] [F2-AC1] [Credentials]
+/// [TC-AI-008] [Credentials]
 #[test]
 fn provider_scoped_credentials_enforce_strict_isolation_and_precedence() {
     assert_eq!(
@@ -231,7 +231,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// [TC-AI-022] [INV-7] [INV-9] [Security]
+/// [TC-AI-022] [Security]
 #[test]
 fn endpoint_url_resolution_defaults_only_gemini_and_blocks_non_gemini_fallback() {
     let tmp = TempDirGuard::new("sonlo_ai_ep_default");
@@ -284,7 +284,7 @@ fn endpoint_url_resolution_defaults_only_gemini_and_blocks_non_gemini_fallback()
     }
 }
 
-/// [TC-AI-023] [INV-7] [Security]
+/// [TC-AI-023] [Security]
 #[test]
 fn endpoint_url_resolution_enforces_wss_or_loopback_ws_and_trims_whitespace() {
     for (provider, input, expected) in [
@@ -394,7 +394,7 @@ fn endpoint_url_resolution_enforces_wss_or_loopback_ws_and_trims_whitespace() {
     );
 }
 
-/// [TC-AI-024] [INV-7] [INV-9] [Credentials]
+/// [TC-AI-024] [Credentials]
 #[test]
 fn endpoint_url_resolution_loads_dotenv_and_respects_precedence() {
     let tmp = TempDirGuard::new("sonlo_ai_ep_dotenv");

@@ -8,7 +8,7 @@ use sonlo_core::traits::EndpointingMode;
 
 use crate::common::spawn_mock_ws_server;
 
-/// [TC-AI-004] [TR1] [P0-3]
+/// [TC-AI-004]
 #[tokio::test]
 async fn usage_metadata_tracks_per_modality_tokens_and_deduplicates_reports() {
     let url = spawn_mock_ws_server(|mut ws, _| async move {

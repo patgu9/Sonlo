@@ -326,8 +326,8 @@ fn render_session_event(
 }
 
 pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
-    // Register control channel & OS signal handlers IMMEDIATELY so early SIGUSR1/SIGUSR2
-    // signals never terminate the process with default Unix signal disposition.
+    // Register handlers before startup work. An early SIGUSR1 or SIGUSR2 would
+    // otherwise terminate the process under the default Unix signal disposition.
     let (tx_cmd, rx_cmd) = mpsc::channel::<SessionCommand>(64);
     spawn_signal_forwarder(tx_cmd.clone());
 
@@ -400,7 +400,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 mod tests {
     use super::*;
 
-    /// [TC-CLI-022] [TR26] `PttCliOptions` `Debug` output must redact `endpoint_url` credentials and query tokens.
+    /// [TC-CLI-022] `PttCliOptions` `Debug` output must redact `endpoint_url` credentials and query tokens.
     #[test]
     fn ptt_cli_options_debug_redacts_endpoint_url() {
         let opts = PttCliOptions {

@@ -50,7 +50,6 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
-# High-signal restriction & nursery lints for real-time audio/network safety
 branches_sharing_code = "warn"
 collection_is_never_read = "warn"
 dbg_macro = "warn"

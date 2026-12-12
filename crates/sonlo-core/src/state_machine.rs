@@ -1,9 +1,9 @@
 //! Single-actor 7-state domain state machine for `sonlo-core`.
 //!
-//! Enforces all 7 canonical states, 1 initialization edge, 21 runtime transition edges,
-//! `TR19` (`safety_gen` anti-reopen barrier), `TR21` (`PendingTurn` language commit barrier),
-//! `TR22` (idle promotion vs active-turn disconnect passthrough), `TR25` (`clear_gen` watermark),
-//! and `TR13`/`TR18` (5+2 preflight & transaction guards).
+//! The actor checks readiness before capture and binds each press to one language.
+//! Generation checks prevent stale opens after release. A standby can replace an idle
+//! connection, but an active turn falls back to passthrough on disconnect.
+//! Transcript watermarks keep late fragments from restoring cleared text.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub const GO_AWAY_IMMEDIATE_PREWARM_THRESHOLD: Duration = Duration::from_secs(10
 pub const STANDBY_TTL: Duration = Duration::from_secs(240);
 pub const MAX_STANDBY_RETRIES: u32 = 2;
 
-/// 5 system/device preflight checks (F1-AC3 / TR18).
+/// Inputs for the five system and device readiness checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightInput {
     pub mic_permission_granted: bool,
@@ -47,7 +47,7 @@ impl PreflightInput {
     }
 }
 
-/// 2 model session configuration checks (F2-AC1 / F2-AC2 / TR18).
+/// API key availability and target language for the two model readiness checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelConfigInput {
     pub has_api_key: bool,
@@ -241,9 +241,8 @@ pub enum CoreAction {
         turn_gen: u64,
     },
     DiscardPendingAudio,
-    /// Detaches an earlier turn's connection so it keeps draining its translated tail audio in the
-    /// background without interrupting playback when the user starts speaking the next turn
-    /// (Solution A / revised F3-AC4).
+    /// Keeps the previous connection open for playback while the next turn uses
+    /// a separate connection.
     DetachTailForDrain {
         conn_gen: u64,
         turn_gen: u64,
@@ -415,7 +414,7 @@ impl CoreStateMachine {
         }
     }
 
-    /// Evaluates the 5 system/device preflight checks and 2 model config checks separately (TR18).
+    /// Reports the five system and device checks separately from the two model checks.
     pub fn evaluate_readiness(
         &self,
         preflight: &PreflightInput,
@@ -505,7 +504,6 @@ impl CoreStateMachine {
             return Err(SonloError::PreflightFailed(report));
         };
 
-        // F4-AC1: starting a new session clears retained transcript from the previous session.
         self.transcript.clear(None, None);
         self.last_preflight = Some(preflight);
         self.active_target_language = Some(lang);
@@ -651,9 +649,7 @@ impl CoreStateMachine {
         self.requested_lang_ver += 1;
         self.pending_target_language = Some(normalized.clone());
 
-        // Single candidate rule (TR21): only prewarm latest requested language if we are NOT
-        // already holding an active PendingTurn locked to an earlier version, or spawn a
-        // candidate for the active PendingTurn's locked version when needed.
+        // A pending turn reserves the only standby for the language selected at key-down.
         if self.pending_turn.is_none() && self.state != TransportState::Disconnected {
             if let Some(old_s) = self.standby.take() {
                 actions.push(CoreAction::CloseConnection {
@@ -715,9 +711,8 @@ impl CoreStateMachine {
         self.on_ptt_down_with_gens(s_gen, c_gen, now)
     }
 
-    /// Opens a PTT turn using `(expected_safety_gen, expected_capture_gen)` captured on the
-    /// platform shell thread at physical key-down so concurrent screen-lock / release races are
-    /// rejected atomically by `SafetyGate` (TR19).
+    /// Opens a turn with the safety and capture generations recorded at key-down.
+    /// The gate rejects the press if a screen lock or release invalidated it.
     pub fn on_ptt_down_with_gens(
         &mut self,
         expected_safety_gen: u64,
@@ -760,8 +755,7 @@ impl CoreStateMachine {
                     OutputGateMode::Translated
                 };
 
-                // TR19 atomicity: execute SafetyGate CAS BEFORE mutating any internal state so a
-                // rejected open leaves the state machine completely untouched.
+                // A rejected press must leave the actor state unchanged.
                 self.safety_gate
                     .try_open_gate(
                         expected_safety_gen,
@@ -781,14 +775,11 @@ impl CoreStateMachine {
                 let mut detached_old_conn = false;
                 if was_tail {
                     if self.pending_turn.take().is_some() {
-                        // Previous un-flushed language-wait turn had not emitted audio yet -> discard it cleanly.
+                        // A turn still waiting for its language has no playback to drain.
                         self.pending_turn_safety_gen = None;
                         self.active_tail_draining = false;
                         actions.push(CoreAction::DiscardPendingAudio);
                     } else if self.active_tail_draining {
-                        // Solution A (revised F3-AC4 / TR20): do NOT interrupt or silence Turn N's
-                        // playback! Detach its connection to keep draining in the background and
-                        // isolate Turn N+1 onto a fresh or promoted connection.
                         self.active_tail_draining = false;
                         if let Some(old_c) = self.active_conn_gen.take() {
                             if self.pending_primary_setup_conn_gen == Some(old_c) {
@@ -807,11 +798,8 @@ impl CoreStateMachine {
                     }
                 }
 
-                // Check if requested language differs from currently active primary language (TR21)
                 if self.requested_lang_ver == self.active_lang_ver {
                     if detached_old_conn || self.active_conn_gen.is_none() {
-                        // Promote a ready matching standby if available; otherwise allocate a fresh
-                        // primary connection so the new turn is 100% isolated from the draining tail.
                         if has_ready_same_lang {
                             if let Some(promoted) =
                                 self.take_ready_standby(self.active_lang_ver, now)
@@ -860,7 +848,6 @@ impl CoreStateMachine {
                         );
                     }
                 } else {
-                    // Create PendingTurn locked to requested_lang_ver at press instant (TR21).
                     self.active_press_id = Some(press_id);
                     self.active_press_gens = Some((expected_safety_gen, expected_capture_gen));
                     self.pending_turn_safety_gen = Some(expected_safety_gen);
@@ -875,7 +862,6 @@ impl CoreStateMachine {
                         reason: WaitReason::LanguageSwitch,
                     });
 
-                    // Ensure candidate for locked_lang_ver is warming up
                     let needs_spawn = self
                         .standby
                         .as_ref()
@@ -960,21 +946,17 @@ impl CoreStateMachine {
 
         match self.state {
             TransportState::Translating => {
-                // Synchronous capture close; preserves Translated output gate for tail playback
                 self.safety_gate.sync_on_ptt_up(false);
                 self.active_press_id = None;
                 self.active_press_gens = None;
 
                 if let Some(pending) = &mut self.pending_turn {
                     if pending.speech_confirmed {
-                        // TR21: confirmed speech released during wait -> enter Tail & wait up to deadline
                         pending.released_at = Some(now);
                         self.active_tail_draining = true;
                         self.transition_to(TransportState::Tail);
                         actions.push(CoreAction::StateChanged(self.state_snapshot()));
                     } else {
-                        // TR21: unconfirmed silent press during wait -> discard; stay in Tail if
-                        // an earlier turn is still draining, otherwise return Ready/PassthroughIdle.
                         self.pending_turn = None;
                         self.pending_turn_safety_gen = None;
                         actions.push(CoreAction::DiscardPendingAudio);
@@ -1001,9 +983,6 @@ impl CoreStateMachine {
                     }
                     actions.push(CoreAction::StateChanged(self.state_snapshot()));
                 } else {
-                    // F3-AC2 / TR23: quiet false tap or silence -> discard locally, zero turn-end.
-                    // If an earlier turn is still draining in background, preserve Translated output
-                    // and return to Tail until it completes; otherwise silence & return Ready/PassthroughIdle.
                     actions.push(CoreAction::DiscardPendingAudio);
                     if self.draining_tails.is_empty() {
                         self.finish_to_idle_state(now, &mut actions);
@@ -1015,7 +994,6 @@ impl CoreStateMachine {
                 }
             }
             TransportState::PassthroughLive => {
-                // Synchronous close of capture + output Silence + safety_gen increment
                 self.safety_gate.sync_on_ptt_up(true);
                 self.active_press_id = None;
                 self.active_press_gens = None;
@@ -1037,7 +1015,6 @@ impl CoreStateMachine {
         now: Duration,
     ) -> Vec<CoreAction> {
         let mut actions = Vec::new();
-        // TR19: synchronously advance safety_gen and close ALL gates
         self.safety_gate.sync_force_close_all();
 
         let active_press_in_flight = self.physical_hotkey_pressed
@@ -1126,7 +1103,6 @@ impl CoreStateMachine {
                     );
 
                 if !is_initial_connecting && !is_pipelined_primary {
-                    // Late SetupComplete after stop_session or superseded connection -> ignore!
                     actions.push(CoreAction::CloseConnection { conn_gen });
                     return actions;
                 }
@@ -1135,7 +1111,6 @@ impl CoreStateMachine {
 
                 if is_initial_connecting {
                     if !preflight_recheck.is_valid_for_capture() {
-                        // TR19: Connecting handshake succeeded, but recheck failed -> Disconnected (not Passthrough)
                         self.active_conn_gen = None;
                         self.transition_to(TransportState::Disconnected);
                         actions.push(CoreAction::CloseConnection { conn_gen });
@@ -1153,7 +1128,6 @@ impl CoreStateMachine {
                     actions.push(CoreAction::StateChanged(self.state_snapshot()));
                     self.maybe_promote_standby_in_ready(now, &mut actions);
                 } else {
-                    // Pipelined turn fresh primary connection completed setup: keep alive!
                     if !preflight_recheck.is_valid_for_capture() {
                         actions.extend(
                             self.force_release_ptt(ForceReleaseReason::PermissionRevoked, now),
@@ -1188,7 +1162,6 @@ impl CoreStateMachine {
 
             CoreEvent::TailRenderConfirmed { turn_gen }
             | CoreEvent::TailIdleTimeout { turn_gen } => {
-                // 1. Check detached background draining tails first (Solution A)
                 if let Some(drained) = self
                     .draining_tails
                     .iter()
@@ -1212,7 +1185,6 @@ impl CoreStateMachine {
                     && self.active_turn_gen == turn_gen
                     && self.pending_turn.is_none()
                 {
-                    // 2. Primary active turn finished draining
                     self.active_tail_draining = false;
                     if let Some(delta) = self.transcript.finalize_turn(turn_gen) {
                         actions.push(CoreAction::TranscriptDelta(delta));
@@ -1373,14 +1345,13 @@ impl CoreStateMachine {
             }
 
             CoreEvent::Tick => {
-                // 1. Check PendingTurn 2.0s deadline (TR21)
                 if let Some(pending) = self.pending_turn.take_if(|p| now >= p.wait_deadline) {
                     self.active_press_id = None;
                     self.active_press_gens = None;
                     self.pending_turn_safety_gen = None;
                     self.active_tail_draining = false;
                     self.current_press_speech_confirmed = false;
-                    // Close the stalled standby handshake so retries spawn a fresh connection.
+                    // Retrying on the stalled connection would reuse the same incomplete handshake.
                     if let Some(stalled) = self
                         .standby
                         .take_if(|s| s.lang_ver == pending.locked_lang_ver && !s.ready)
@@ -1408,7 +1379,6 @@ impl CoreStateMachine {
                     actions.push(CoreAction::StateChanged(self.state_snapshot()));
                 }
 
-                // 2. Check GoAway latest_swap_deadline (honoring MAX_STANDBY_RETRIES)
                 if let Some(deadline) = self.latest_swap_deadline {
                     if self.go_away_pending
                         && now >= deadline
@@ -1418,7 +1388,6 @@ impl CoreStateMachine {
                     }
                 }
 
-                // 3. Check standby TTL expiration (<= 4 min)
                 if let Some(expired) = self
                     .standby
                     .take_if(|s| s.expires_at.is_some_and(|exp| now >= exp))
@@ -1431,7 +1400,6 @@ impl CoreStateMachine {
                     }
                 }
 
-                // 4. Check ReadyDeferred TTL expiration (<= 4 min)
                 if let Some(expired_rd) = self
                     .ready_deferred
                     .take_if(|rd| rd.expires_at.is_some_and(|exp| now >= exp))
@@ -1487,8 +1455,7 @@ impl CoreStateMachine {
         standby.expires_at = Some(now.saturating_add(STANDBY_TTL));
         self.standby_retries = 0;
 
-        // Case 1: PendingTurn waiting on this exact locked_lang_ver (TR21)
-        // Guard against non-audio states (e.g. PassthroughIdle) so output can NEVER reopen illegally (TR19).
+        // Late setup must not reopen output after the turn has left translation or playback.
         if matches!(
             self.state,
             TransportState::Translating | TransportState::Tail
@@ -1507,8 +1474,7 @@ impl CoreStateMachine {
                     }
 
                     let gate_opened = if pending.released_at.is_some() {
-                        // User already released with confirmed speech: verify safety_gen has NOT
-                        // advanced via concurrent force_close before opening Translated output.
+                        // Normal release permits playback, but a concurrent forced close invalidates it.
                         let (cur_s, cur_c) = self.safety_gate.snapshot_gens();
                         let s_matches = expected_safety_gen.is_none_or(|exp| exp == cur_s);
                         s_matches
@@ -1551,13 +1517,11 @@ impl CoreStateMachine {
             }
         }
 
-        // Case 2: Idle Ready promotion (TR22)
         if self.state == TransportState::Ready {
             self.maybe_promote_standby_in_ready(now, actions);
             return;
         }
 
-        // Case 3: Manual reconnect succeeded in PassthroughIdle -> Ready
         if self.state == TransportState::PassthroughIdle {
             let preflight_ok = self
                 .last_preflight
@@ -1580,7 +1544,6 @@ impl CoreStateMachine {
             return;
         }
 
-        // Case 4: Manual reconnect succeeded during PassthroughLive -> store ReadyDeferred (F4-AC4)
         if self.state == TransportState::PassthroughLive {
             if let Some(promoted) = self.standby.take() {
                 if let Some(old_rd) = self.ready_deferred.replace(ReadyDeferred {
@@ -1666,7 +1629,6 @@ impl CoreStateMachine {
         now: Duration,
         actions: &mut Vec<CoreAction>,
     ) {
-        // 0. Detached draining tail connection lost (non-fatal to active healthy primary turn!)
         if let Some(lost) = self
             .draining_tails
             .iter()
@@ -1691,7 +1653,6 @@ impl CoreStateMachine {
             return;
         }
 
-        // 1. ReadyDeferred candidate dropped while user still holding in PassthroughLive (TR19)
         if self
             .ready_deferred
             .as_ref()
@@ -1706,9 +1667,7 @@ impl CoreStateMachine {
             return;
         }
 
-        // 2. Standby candidate dropped
         if let Some(dropped) = self.standby.take_if(|s| s.conn_gen == conn_gen) {
-            // If a PendingTurn was waiting on this exact candidate -> fail turn cleanly (TR21)
             if self
                 .pending_turn
                 .as_ref()
@@ -1738,14 +1697,11 @@ impl CoreStateMachine {
                 return;
             }
 
-            // TR22: If primary is still healthy, retry standby up to MAX_STANDBY_RETRIES without
-            // prematurely degrading the healthy primary!
             if self.active_conn_gen.is_some() && self.go_away_pending {
                 self.standby_retries += 1;
                 if self.standby_retries <= MAX_STANDBY_RETRIES {
                     self.ensure_standby_prewarm(actions);
                 } else {
-                    // Stop further Tick-driven prewarm attempts once retry budget is exhausted.
                     self.latest_swap_deadline = None;
                     actions.push(CoreAction::EmitAlert(AlertEvent {
                         code: "STANDBY_PREWARM_EXHAUSTED".into(),
@@ -1766,7 +1722,6 @@ impl CoreStateMachine {
             return;
         }
 
-        // 3. Primary connection lost
         if self.active_conn_gen != Some(conn_gen) {
             return;
         }
@@ -1777,7 +1732,6 @@ impl CoreStateMachine {
 
         match self.state {
             TransportState::Connecting => {
-                // F2-AC3: initial connection failure ALWAYS returns Disconnected (never Passthrough)
                 self.transition_to(TransportState::Disconnected);
                 actions.push(CoreAction::EmitAlert(AlertEvent {
                     code: "INITIAL_CONNECT_FAILED".into(),
@@ -1787,7 +1741,6 @@ impl CoreStateMachine {
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
             }
             TransportState::Ready => {
-                // TR22: Idle promotion allowed ONLY if a healthy non-expired matching standby exists
                 if let Some(promoted) = self.take_ready_standby(self.requested_lang_ver, now) {
                     self.active_conn_gen = Some(promoted.conn_gen);
                     self.active_lang_ver = promoted.lang_ver;
@@ -1806,8 +1759,7 @@ impl CoreStateMachine {
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
             }
             TransportState::Translating => {
-                // TR22: NEVER promote clean standby to take over an active turn!
-                // Preserve any ready matching standby as ReadyDeferred for release verification.
+                // A new connection lacks the current turn's audio history. Defer promotion until release.
                 if let Some(s) = self.standby.take() {
                     if s.ready
                         && s.lang_ver == self.requested_lang_ver
@@ -1837,7 +1789,6 @@ impl CoreStateMachine {
                     actions.push(CoreAction::TranscriptDelta(delta));
                 }
 
-                // TR19: Verify safety_gen + capture_gen via atomic CAS before entering PassthroughLive!
                 let passthrough_gens = match self.active_press_gens {
                     Some((s_gen, c_gen))
                         if self.active_press_id.is_some()
@@ -1864,7 +1815,6 @@ impl CoreStateMachine {
                         capture_gen: c_gen,
                     });
                 } else {
-                    // Translating -> PassthroughIdle (21st runtime edge, concurrent lock/release!)
                     self.safety_gate.close_output_silence();
                     self.active_press_id = None;
                     self.active_press_gens = None;
@@ -1934,7 +1884,7 @@ impl CoreStateMachine {
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
                 return;
             }
-            // Do not orphan a live billed WebSocket when recovery is rejected or expired.
+            // Rejected or expired connections can still incur charges until closed.
             actions.push(CoreAction::CloseConnection {
                 conn_gen: rd.conn_gen,
             });

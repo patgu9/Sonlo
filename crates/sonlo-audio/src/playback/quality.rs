@@ -315,7 +315,7 @@ fn dc_after_mid_callback_underrun(
     h
 }
 
-/// [TC-AUD-049] [Playback Quality: Paced 20ms Chunks]
+/// [TC-AUD-049]
 #[test]
 fn paced_20ms_chunks_avoid_rebuffer_dropout_clicks_and_audio_loss() {
     let schedule: Vec<_> = std::iter::once((0, 160))
@@ -361,7 +361,7 @@ fn paced_20ms_chunks_avoid_rebuffer_dropout_clicks_and_audio_loss() {
     );
 }
 
-/// [TC-AUD-050] [Playback Quality: Regular 100ms Chunks]
+/// [TC-AUD-050]
 #[test]
 fn regular_100ms_chunks_stream_uninterrupted_with_zero_gaps_and_unchanged_step() {
     let schedule: Vec<_> = std::iter::once((0, 160))
@@ -403,7 +403,7 @@ fn regular_100ms_chunks_stream_uninterrupted_with_zero_gaps_and_unchanged_step()
     );
 }
 
-/// [TC-AUD-051] [Playback Quality: Longer Stall]
+/// [TC-AUD-051]
 #[test]
 fn longer_stall_gates_at_80ms_counts_once_and_resumes_without_click() {
     let schedule = [
@@ -441,7 +441,7 @@ fn longer_stall_gates_at_80ms_counts_once_and_resumes_without_click() {
     );
 }
 
-/// [TC-AUD-052] [Playback Quality: Single-Frame Shortage & Drain Fade]
+/// [TC-AUD-052]
 #[test]
 fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
     let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, 1, 0.8);
@@ -484,7 +484,7 @@ fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
     }
 }
 
-/// [TC-AUD-053] [Playback Quality: Recovery Budget & Rebuffer Boundary]
+/// [TC-AUD-053]
 #[test]
 fn playback_shortages_resume_within_budget_and_rebuffer_after_expiry() {
     let fade_budget = fade_samples_for_rate(DST_RATE);
@@ -614,7 +614,7 @@ fn playback_shortages_resume_within_budget_and_rebuffer_after_expiry() {
     }
 }
 
-/// [TC-AUD-054] [Playback Quality: Cutoff Reset Isolation]
+/// [TC-AUD-054]
 #[test]
 fn cutoff_reset_clears_fade_and_recovery_state_without_replaying_old_audio() {
     let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, 1, 0.9);
@@ -638,7 +638,7 @@ fn cutoff_reset_clears_fade_and_recovery_state_without_replaying_old_audio() {
     );
 }
 
-/// [TC-AUD-057] [Playback Quality: Parametric Geometry Sweep]
+/// [TC-AUD-057]
 #[test]
 fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
     let schedule: Vec<_> = std::iter::once((0usize, 160usize))
@@ -707,7 +707,7 @@ fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
     );
 }
 
-/// [TC-AUD-058] [Playback Quality: Slow-Tail Jitter Rebuffer]
+/// [TC-AUD-058]
 #[test]
 fn slow_tail_20ms_jitter_rebuffers_once_instead_of_repeating_fast_resume_stutters() {
     let mut schedule = Vec::new();
@@ -777,7 +777,7 @@ fn slow_tail_20ms_jitter_rebuffers_once_instead_of_repeating_fast_resume_stutter
     );
 }
 
-/// [TC-AUD-059] [Playback Quality: Gemini 250ms Chunks]
+/// [TC-AUD-059]
 #[test]
 fn gemini_250ms_chunks_stream_without_resampler_alternation_underruns() {
     let schedule: Vec<_> = (0..8).map(|step| (step * 250, 250)).collect();
@@ -836,7 +836,7 @@ fn gemini_250ms_chunks_stream_without_resampler_alternation_underruns() {
     );
 }
 
-/// [TC-AUD-060] [Playback Quality: Cumulative Fast-Resume Budget]
+/// [TC-AUD-060]
 #[test]
 fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
     const FRAMES: usize = 512;
@@ -911,7 +911,7 @@ fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
     assert_eq!(h.buffered(), 0);
 }
 
-/// [TC-AUD-061] [Playback Quality: Monitor Puller Jitter Cushion]
+/// [TC-AUD-061]
 #[test]
 fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
     const FRAMES: usize = 512;

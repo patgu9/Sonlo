@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify Apache 2.0 (main app/crates) vs GPLv3 (drivers/macos-blackhole) license isolation (TR9).
+# Keep the Apache-2.0 app and crates isolated from the GPLv3 BlackHole driver.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,8 +23,7 @@ if [[ -d "${ROOT}/apps" ]]; then
   SCAN_DIRS+=("${ROOT}/apps")
 fi
 
-# Ensure no GPLv3 BlackHole C/ObjC source files or GPL headers were accidentally copied into Apache-2.0 dirs.
-# Capture output / use grep -rq instead of piping into `grep -q .` (avoids SIGPIPE 141 under pipefail!).
+# With pipefail, an early exit from grep -q can cause the upstream command to fail with SIGPIPE (141).
 UNEXPECTED_FILES="$(find "${SCAN_DIRS[@]}" \( -iname '*blackhole*' -o -iname '*.c' -o -iname '*.h' -o -iname '*.m' -o -iname '*.mm' -o -iname '*.cpp' \) -print)"
 if [[ -n "${UNEXPECTED_FILES}" ]]; then
   echo "[verify-licenses] ERROR: Unexpected C/ObjC/BlackHole source found inside Apache-2.0 dirs:" >&2

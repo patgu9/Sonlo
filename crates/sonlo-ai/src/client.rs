@@ -1,5 +1,5 @@
-//! WebSocket client for Sonlo AI live bidirectional speech translation with heartbeat half-open
-//! detection, entry-level stale-turn invalidation (TR20 Step 1), and usage accounting (TR1).
+//! Live speech translation over WebSocket with heartbeat monitoring,
+//! stale-turn filtering, and usage accounting.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -587,8 +587,8 @@ impl AiLiveClient {
         Err(last_err.unwrap_or(AiError::Closed))
     }
 
-    /// Connects to the live AI endpoint with `x-goog-api-key` header (zeroized immediately after
-    /// handshake construction), sends `setup`, and spawns reader + Ping/Pong heartbeat tasks.
+    /// Builds the upgrade request with the provider’s authentication header, drops the
+    /// zeroizing key buffer, sends `setup`, and starts the reader, writer, and heartbeat.
     pub async fn connect(
         conn_gen: u64,
         lang_ver: u64,
@@ -624,7 +624,6 @@ impl AiLiveClient {
         let mut req = parsed.as_str().into_client_request()?;
         cfg.provider
             .apply_auth_header(req.headers_mut(), api_key.as_str())?;
-        // Zeroize API key immediately after constructing HTTP upgrade request
         drop(api_key);
 
         let (ws_stream, _resp) = match deadline {
@@ -670,7 +669,6 @@ impl AiLiveClient {
         let closed = Arc::new(AtomicBool::new(false));
         let usage = Arc::new(Mutex::new(SessionUsageMetrics::new(conn_gen)));
 
-        // Outbound writer task: polls cancellation and priority control frames ahead of data.
         let closed_w = Arc::clone(&closed);
         tokio::spawn(async move {
             let mut send_close_frame = false;
@@ -733,7 +731,6 @@ impl AiLiveClient {
             closed_w.store(true, Ordering::SeqCst);
         });
 
-        // Inbound reader + Ping/Pong half-open connection watchdog task
         let tx_ctrl_hb = tx_ctrl.clone();
         let reader_shutdown_tx = cancel_tx.clone();
         let active_tg_r = Arc::clone(&active_turn_gen);
@@ -746,7 +743,7 @@ impl AiLiveClient {
         tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(ping_interval);
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate tick at t=0
+            // Consume Tokio’s immediate first tick so the first ping waits a full interval.
             ping_tick.tick().await;
             let mut awaiting_pong_deadline: Option<tokio::time::Instant> = None;
 
@@ -1042,16 +1039,14 @@ async fn handle_server_json(
     match parse_server_message(text, conn_gen, lang_ver, turn_gen) {
         Ok(events) => {
             for ev in events {
-                // TR20 Step 1: reload min_valid per-event so concurrent barge-in drops stale events immediately.
+                // A new turn can invalidate events from the same server message between iterations.
                 if is_stale_turn_event(&ev, min_tg_r.load(Ordering::SeqCst)) {
                     continue;
                 }
 
-                // Update per-connection audio & token accounting (TR1 / P0-3)
                 match &ev {
                     TranslatorEvent::ModelAudioPcm24k { pcm_samples, .. } => {
                         if let Ok(mut m) = usage_r.lock() {
-                            // 24 kHz mono -> samples / 24 = ms
                             m.downlink_pcm_ms += (pcm_samples.len() as u64 * 1000) / 24_000;
                         }
                     }
@@ -1068,7 +1063,7 @@ async fn handle_server_json(
                     _ => {}
                 }
 
-                // Reload min_valid immediately before sending to close the accounting->send race window.
+                // The turn may have been invalidated while waiting for the usage lock.
                 if is_stale_turn_event(&ev, min_tg_r.load(Ordering::SeqCst)) {
                     continue;
                 }
@@ -1106,7 +1101,7 @@ mod tests {
         assert!(headers.is_empty());
     }
 
-    /// [TC-AI-011] [TR26]
+    /// [TC-AI-011]
     #[test]
     fn provider_auth_header_marks_value_sensitive_across_all_providers() {
         for provider in [
@@ -1134,7 +1129,7 @@ mod tests {
         }
     }
 
-    /// [TC-AI-015] [Security] [TR26]
+    /// [TC-AI-015] [Security]
     #[test]
     fn client_config_debug_redacts_resumption_handle_and_url_secrets() {
         let cfg = AiClientConfig {

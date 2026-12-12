@@ -11,7 +11,7 @@ use crate::common::{
     tts_fixtures_dir,
 };
 
-/// [TC-AUD-015] [TTS Fixture Manifest]
+/// [TC-AUD-015]
 #[test]
 fn manifest_and_all_generated_wav_fixtures_are_valid() {
     let manifest = load_tts_manifest();
@@ -66,7 +66,7 @@ fn manifest_and_all_generated_wav_fixtures_are_valid() {
     }
 }
 
-/// [TC-AUD-016] [F2-AC2] [F3-AC2] [TR23]
+/// [TC-AUD-016]
 #[test]
 fn multilingual_tts_utterances_confirm_speech_and_chunk_cleanly() {
     let speech_fixtures = [
@@ -117,7 +117,7 @@ fn multilingual_tts_utterances_confirm_speech_and_chunk_cleanly() {
     }
 }
 
-/// [TC-AUD-016] [P0-5] [TR23]
+/// [TC-AUD-016]
 #[test]
 fn two_seconds_silence_then_soft_tts_yes_overwrites_stale_silence() {
     let (sr, samples) = load_fixture_mono_f32("03_en_short_yes_after_2s_silence.wav");
@@ -155,7 +155,7 @@ fn two_seconds_silence_then_soft_tts_yes_overwrites_stale_silence() {
     assert!(rms_i16(&streamed) > 0.015);
 }
 
-/// [TC-AUD-016] [F3-E4] [TR23]
+/// [TC-AUD-016]
 #[test]
 fn negative_keyclick_and_quiet_tap_fixture_silently_discarded() {
     let (sr, samples) = load_fixture_mono_f32("12_edge_keyclick_and_quiet_tap.wav");
@@ -176,7 +176,7 @@ fn negative_keyclick_and_quiet_tap_fixture_silently_discarded() {
     assert_eq!(finish.total_uplink_samples, 0);
 }
 
-/// [TC-AUD-017] [Anti-Aliasing Resampler]
+/// [TC-AUD-017]
 #[test]
 fn resampler_48khz_and_44k1_tts_captures_confirm_speech_at_16khz() {
     for (press_id, filename, expected_sr) in [
@@ -211,7 +211,7 @@ fn resampler_48khz_and_44k1_tts_captures_confirm_speech_at_16khz() {
     }
 }
 
-/// [TC-AUD-017] [TR11]
+/// [TC-AUD-017]
 #[test]
 fn out_of_phase_stereo_tts_survives_channel_zero_extraction() {
     let path = tts_fixtures_dir().join("10_zh_stereo_inverted_phase.wav");
@@ -247,7 +247,7 @@ fn out_of_phase_stereo_tts_survives_channel_zero_extraction() {
     assert_eq!(finish.decision, SpeechDecision::ConfirmedSpeech);
 }
 
-/// [TC-AUD-017] [TR7]
+/// [TC-AUD-017]
 #[test]
 fn pre_press_isolation_and_multi_clause_utterance_with_mid_pause() {
     let (_, pre_press_speech) = load_fixture_mono_f32("01_zh_meeting_release.wav");
@@ -278,7 +278,7 @@ fn pre_press_isolation_and_multi_clause_utterance_with_mid_pause() {
     assert!(emitted_samples >= long_speech.len() - 4800);
 }
 
-/// [TC-AUD-018] [TR10] [F3-AC4]
+/// [TC-AUD-018]
 #[test]
 fn passthrough_anti_reread_and_ordered_multi_turn_fifo_cutoff_with_tts() {
     let (sr, speech_48k) = load_fixture_mono_f32("08_zh_48khz_mic_capture.wav");

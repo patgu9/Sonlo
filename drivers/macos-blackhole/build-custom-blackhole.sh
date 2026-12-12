@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GPLv3 isolated build script for Sonlo Virtual Mic custom HAL driver (Phase 0 P0-4).
+# Keep the GPLv3 Sonlo Virtual Mic HAL driver build isolated from the Apache-2.0 app.
 # Pins ExistentialAudio/BlackHole commit and emits generated/device-manifest.json.
 set -euo pipefail
 
@@ -57,7 +57,7 @@ if [[ "${MODE}" == "manifest-only" ]]; then
   exit 0
 fi
 
-# Check Xcode prerequisite (xcodebuild requires full Xcode.app, not just CLT).
+# The Command Line Tools alone cannot build the driver. xcodebuild needs the full Xcode app.
 if ! xcodebuild -version >/dev/null 2>&1; then
   echo "[sonlo-driver] ERROR: Full Xcode (16.0+) is required to build AudioServerPlugIn .driver." >&2
   echo "[sonlo-driver] Current active developer dir: $(xcode-select -p 2>&1 || true)" >&2
@@ -84,11 +84,9 @@ if [[ "${ACTUAL_COMMIT}" != "${UPSTREAM_COMMIT}" ]]; then
   exit 1
 fi
 
-# Compile-time macros enforcing TR11 & TR24 via a generated prefix header
-# (immune to xcodebuild whitespace/quote splitting for names containing spaces):
-# - Visible read-only virtual microphone (kDevice_HasInput=true, kDevice_HasOutput=false, kDevice_IsHidden=false)
-# - Hidden write endpoint (kDevice2_HasInput=false, kDevice2_HasOutput=true, kDevice2_IsHidden=true)
-# - Cannot be selected as default system output/input accidentally
+# A prefix header keeps xcodebuild from splitting device names at spaces.
+# Only the input is visible. The hidden writer keeps the microphone from exposing a duplex device.
+# Neither endpoint may become the default audio device.
 CONFIG_HEADER="${BUILD_DIR}/sonlo_driver_config.h"
 cat > "${CONFIG_HEADER}" <<EOF
 #define kDriver_Name "${DRIVER_NAME}"
@@ -130,7 +128,6 @@ if [[ ! -d "${DRIVER_BUNDLE_PATH}" ]]; then
   exit 1
 fi
 
-# Optional Developer ID signing if SIGN_IDENTITY is set.
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   echo "[sonlo-driver] Signing ${DRIVER_BUNDLE_PATH} with identity: ${SIGN_IDENTITY}"
   codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${DRIVER_BUNDLE_PATH}"
@@ -141,7 +138,6 @@ BINARY_PATH="${DRIVER_BUNDLE_PATH}/Contents/MacOS/${DRIVER_NAME}"
 BINARY_SHA256="$(shasum -a 256 "${BINARY_PATH}" | awk '{print $1}')"
 write_manifest "${BINARY_SHA256}"
 
-# Optional .pkg packaging if INSTALLER_SIGN_IDENTITY is provided.
 if [[ -n "${INSTALLER_SIGN_IDENTITY:-}" ]]; then
   mkdir -p "${SCRIPT_DIR}/dist"
   PKG_PATH="${SCRIPT_DIR}/dist/SonloVirtualMic-${DRIVER_VERSION}.pkg"

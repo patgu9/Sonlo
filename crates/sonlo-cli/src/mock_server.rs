@@ -1,5 +1,4 @@
-//! Local mock Sonlo AI live WebSocket servers for offline Phase 0 probe verification
-//! (`--mock-local` mode in `p0-1`, `p0-2`, `p0-3`, `p0-6`).
+//! Local Live WebSocket server for offline probes.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -33,7 +32,6 @@ pub async fn spawn_local_mock(behavior: MockBehavior) -> anyhow::Result<String> 
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
-                // Expect initial setup message
                 let Some(Ok(Message::Text(_setup_txt))) = ws.next().await else {
                     return;
                 };
@@ -120,7 +118,6 @@ async fn serve_turn_loop(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net:
                 .unwrap_or(false);
 
         if is_turn_end {
-            // Synthesize a short 24kHz PCM16 tone (~100ms = 2400 samples)
             let samples: Vec<u8> = (0..2400)
                 .flat_map(|i| {
                     let s = ((i as f32 * 0.08).sin() * 8000.0) as i16;

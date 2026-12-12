@@ -1,4 +1,4 @@
-//! Single standby candidate prewarm & `goAway` swap policy (TR6 / TR22 / P0-2).
+//! Prewarms a single standby connection and schedules swaps on `goAway`.
 
 use std::time::Duration;
 
@@ -89,8 +89,8 @@ impl CandidateManager {
         false
     }
 
-    /// Handles standby prewarm failure while primary is still healthy: retries up to `2` times
-    /// before returning `PrewarmRetriesExhaustedKeepPrimary` (never degrades healthy primary!).
+    /// Retries standby prewarming twice while the primary connection is healthy.
+    /// Returns `PrewarmRetriesExhaustedKeepPrimary` if both retries fail.
     pub fn on_standby_failed(&mut self, _now: Duration) -> Option<CandidateAction> {
         self.standby = None;
         if self.retries < MAX_PREWARM_RETRIES {
@@ -103,7 +103,7 @@ impl CandidateManager {
         }
     }
 
-    /// Promotes ready, non-expired, language-matching standby ONLY when idle (`Ready`).
+    /// Call only when idle (`Ready`). The standby must be ready, unexpired, and match the language version.
     pub fn try_promote_in_idle(
         &mut self,
         requested_lang_ver: u64,
@@ -157,12 +157,11 @@ impl CandidateManager {
 mod tests {
     use super::*;
 
-    /// [TC-AI-006] [TR6] [TR22]
+    /// [TC-AI-006]
     #[test]
     fn candidate_manager_handles_delayed_go_away_ttl_expiry_and_lang_mismatch() {
         let mut mgr = CandidateManager::new(1, 1);
 
-        // 1. goAway > 10s schedules delayed prewarm at now + timeLeft - 10s
         let act = mgr.on_go_away(Duration::from_secs(30), Duration::from_secs(100));
         assert_eq!(
             act,
@@ -182,10 +181,8 @@ mod tests {
 
         assert!(mgr.on_standby_ready(standby_cg, Duration::from_secs(121)));
 
-        // 2. Language version mismatch blocks idle promotion
         assert_eq!(mgr.try_promote_in_idle(2, Duration::from_secs(122)), None);
 
-        // 3. Expired standby (> STANDBY_TTL) cannot promote and is closed by on_tick
         assert_eq!(
             mgr.try_promote_in_idle(1, Duration::from_secs(121) + STANDBY_TTL),
             None
@@ -197,7 +194,6 @@ mod tests {
             })
         );
 
-        // 4. Fresh standby promotes cleanly in idle
         let prewarm2 = mgr.on_tick(Duration::from_secs(400));
         let cg2 = match prewarm2 {
             Some(CandidateAction::StartPrewarm { conn_gen, .. }) => conn_gen,
@@ -214,18 +210,16 @@ mod tests {
         assert_eq!(mgr.primary_conn_gen(), cg2);
     }
 
-    /// [TC-AI-013] [TR6] [TR22]
+    /// [TC-AI-013]
     #[test]
     fn candidate_manager_stops_prewarm_ticks_after_retries_exhausted() {
         let mut mgr = CandidateManager::new(1, 1);
 
-        // Immediate goAway launches initial standby prewarm.
         assert!(matches!(
             mgr.on_go_away(Duration::from_secs(8), Duration::from_secs(100)),
             Some(CandidateAction::StartPrewarm { lang_ver: 1, .. })
         ));
 
-        // Exhaust all retries (MAX_PREWARM_RETRIES == 2 -> 2 retries, 3rd failure exhausts).
         for i in 1..=MAX_PREWARM_RETRIES {
             assert!(matches!(
                 mgr.on_standby_failed(Duration::from_secs(100 + u64::from(i))),
@@ -237,7 +231,6 @@ mod tests {
             Some(CandidateAction::PrewarmRetriesExhaustedKeepPrimary)
         );
 
-        // Subsequent periodic ticks MUST NOT trigger an infinite prewarm storm.
         for t in [111, 120, 300, 1000] {
             assert_eq!(
                 mgr.on_tick(Duration::from_secs(t)),

@@ -5,7 +5,7 @@ use sonlo_core::types::{OutputGateMode, TransportState, WaitReason};
 
 use crate::common::boot_to_ready;
 
-/// [TC-CORE-012] [F2-AC4] [TR21]
+/// [TC-CORE-012]
 #[test]
 fn pending_turn_locks_language_and_flushes_once_on_release_during_wait() {
     let mut sm = CoreStateMachine::new();
@@ -28,7 +28,6 @@ fn pending_turn_locks_language_and_flushes_once_on_release_during_wait() {
         .iter()
         .any(|a| matches!(a, CoreAction::SendAudioToPrimary)));
 
-    // Second switch to "fr" while holding MUST NOT overwrite locked_lang_ver!
     let (fr_ver, _) = sm
         .set_target_language("fr", Duration::from_millis(1200))
         .expect("switch to fr");
@@ -59,7 +58,7 @@ fn pending_turn_locks_language_and_flushes_once_on_release_during_wait() {
     ));
 }
 
-/// [TC-CORE-013] [F2-AC4] [TR21]
+/// [TC-CORE-013]
 #[test]
 fn pending_turn_unconfirmed_release_discards_and_deadline_timeout_rejects() {
     let mut sm = CoreStateMachine::new();
@@ -93,7 +92,7 @@ fn pending_turn_unconfirmed_release_discards_and_deadline_timeout_rejects() {
         .any(|a| matches!(a, CoreAction::EmitAlert(e) if e.code == "LANGUAGE_WAIT_TIMEOUT")));
 }
 
-/// [TC-CORE-014] [F2-AC4] [F2-E5] [TR21]
+/// [TC-CORE-014]
 #[test]
 fn pending_turn_promotes_and_continues_streaming_when_candidate_ready_while_held() {
     let mut sm = CoreStateMachine::new();
@@ -125,13 +124,12 @@ fn pending_turn_promotes_and_continues_streaming_when_candidate_ready_while_held
     ));
 }
 
-/// [TC-CORE-015] [F2-AC4] [F2-E10] [TR21]
+/// [TC-CORE-015]
 #[test]
 fn language_change_mid_turn_defers_until_ready_and_candidate_failure_aborts_pending_turn() {
     let mut sm = CoreStateMachine::new();
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
 
-    // Switch language during active Translating -> current turn stays on conn1 (en)!
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
     let press_id = sm.active_press_id().unwrap();
     let _ = sm.handle_event(
@@ -152,7 +150,6 @@ fn language_change_mid_turn_defers_until_ready_and_candidate_failure_aborts_pend
     assert_eq!(sm.active_conn_gen(), Some(conn1));
     assert_eq!(sm.active_lang_ver(), 1);
 
-    // Release -> Tail -> TailRenderConfirmed -> Ready auto-promotes fr_conn!
     let turn1 = sm.active_turn_gen();
     let _ = sm.on_ptt_up(Duration::from_millis(1500));
     assert_eq!(sm.state(), TransportState::Tail);
@@ -164,7 +161,6 @@ fn language_change_mid_turn_defers_until_ready_and_candidate_failure_aborts_pend
     assert_eq!(sm.active_conn_gen(), Some(fr_conn));
     assert_eq!(sm.active_lang_ver(), fr_ver);
 
-    // Candidate connection failure while PendingTurn is waiting -> emits alert & returns Ready.
     let (_de_ver, _) = sm
         .set_target_language("de", Duration::from_secs(3))
         .unwrap();
@@ -186,13 +182,12 @@ fn language_change_mid_turn_defers_until_ready_and_candidate_failure_aborts_pend
         .any(|a| matches!(a, CoreAction::EmitAlert(e) if e.code == "LANGUAGE_CANDIDATE_FAILED")));
 }
 
-/// [TC-CORE-030] [F3-AC3] [TR19] [TR21]
+/// [TC-CORE-030]
 #[test]
 fn pending_turn_timeout_and_candidate_drop_close_capture_gate_synchronously() {
     let mut sm = CoreStateMachine::new();
     let _ = boot_to_ready(&mut sm, Duration::from_secs(0));
 
-    // 1. PendingTurn deadline timeout closes capture_open & silence gate
     let _ = sm
         .set_target_language("ja", Duration::from_secs(1))
         .unwrap();
@@ -208,7 +203,6 @@ fn pending_turn_timeout_and_candidate_drop_close_capture_gate_synchronously() {
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
     assert!(!sm.safety_gate().is_capture_open());
 
-    // 2. Standby candidate drop during PendingTurn closes capture_open & silence gate
     let _ = sm
         .set_target_language("de", Duration::from_secs(5))
         .unwrap();
@@ -227,7 +221,7 @@ fn pending_turn_timeout_and_candidate_drop_close_capture_gate_synchronously() {
     assert!(!sm.safety_gate().is_capture_open());
 }
 
-/// [TC-CORE-034] [F3-AC3] [TR19] [TR21]
+/// [TC-CORE-034]
 #[test]
 fn tail_disconnect_with_pending_turn_clears_pending_and_blocks_illegal_reopen() {
     let mut sm = CoreStateMachine::new();
@@ -250,7 +244,6 @@ fn tail_disconnect_with_pending_turn_clears_pending_and_blocks_illegal_reopen() 
     assert_eq!(sm.state(), TransportState::Tail);
     let ja_conn = sm.standby_conn_gen().unwrap();
 
-    // Primary drops during Tail -> must clear pending_turn & emit DiscardPendingAudio.
     let lost_actions = sm.handle_event(
         CoreEvent::ConnectionLost {
             conn_gen: conn1,
@@ -264,7 +257,6 @@ fn tail_disconnect_with_pending_turn_clears_pending_and_blocks_illegal_reopen() 
         .iter()
         .any(|a| matches!(a, CoreAction::DiscardPendingAudio)));
 
-    // Late StandbySetupComplete must NOT illegally open Translated output in PassthroughIdle.
     let late = sm.handle_event(
         CoreEvent::StandbySetupComplete {
             conn_gen: ja_conn,

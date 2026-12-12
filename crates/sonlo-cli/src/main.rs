@@ -1,4 +1,4 @@
-//! `sonlo-cli` — Phase 0 Risk Probe & Interactive PTT E2E Runner (`P0-1`..`P0-6`, `devices`, `ptt`).
+//! Command-line probes, device inspection, and interactive push-to-talk sessions.
 
 mod mock_server;
 mod probes;
@@ -76,7 +76,7 @@ impl TranslationArgs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// P0-1: Endpointing mode comparison (activityStart/End vs audioStreamEnd), voiceprint & echo.
+    /// Endpointing mode comparison (activityStart/End vs audioStreamEnd), voiceprint & echo.
     #[command(name = "p0-1")]
     P01 {
         #[command(flatten)]
@@ -102,7 +102,7 @@ enum Commands {
         #[arg(long)]
         monitor_speakers: bool,
     },
-    /// P0-4: Inspect TR24 driver isolation (visible read-only mic + hidden writer) and run real loopback.
+    /// Inspect driver isolation (visible read-only mic + hidden writer) and run real loopback.
     #[command(name = "p0-4")]
     P04 {
         /// Optional PCM16 mono WAV to feed into Sonlo Virtual Mic Writer (default: 1.5s 440Hz tone).
@@ -115,7 +115,7 @@ enum Commands {
         #[arg(long)]
         inspect_only: bool,
     },
-    /// P0-2: >15 min live reconnect & fault injection probe.
+    /// >15 min live reconnect & fault injection probe.
     #[command(name = "p0-2")]
     P02 {
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
@@ -133,7 +133,7 @@ enum Commands {
         #[arg(long)]
         mock_local: bool,
     },
-    /// P0-3: 7-group billing & per-modality `LiveUsageMetadata` verification.
+    /// 7-group billing & per-modality `LiveUsageMetadata` verification.
     #[command(name = "p0-3")]
     P03 {
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
@@ -149,7 +149,7 @@ enum Commands {
         #[arg(long)]
         mock_local: bool,
     },
-    /// P0-5: Rolling 300 ms pre-roll buffer synthetic benchmark & real physical mic capture.
+    /// Rolling 300 ms pre-roll buffer synthetic benchmark & real physical mic capture.
     #[command(name = "p0-5")]
     P05 {
         #[arg(long)]
@@ -157,7 +157,7 @@ enum Commands {
         #[arg(long)]
         capture_mic: Option<u64>,
     },
-    /// P0-6: Half-open TCP blackhole detection, passthrough clock-drift & concurrent lock silence.
+    /// Half-open TCP blackhole detection, passthrough clock-drift & concurrent lock silence.
     #[command(name = "p0-6")]
     P06 {
         #[arg(long)]

@@ -1,11 +1,7 @@
 //! Stateful anti-aliased mono resampler backed by `rubato::SincFixedIn`.
 //!
-//! Replaces stateless per-callback linear decimation (`resample_linear_mono`) on real-time
-//! capture (e.g., 48 kHz / 44.1 kHz -> 16 kHz) and downlink playback (24 kHz -> 48 kHz):
-//! - Applies a windowed-sinc anti-aliasing low-pass filter so energy above the target Nyquist
-//!   frequency (e.g., > 8 kHz for 16 kHz uplink) does not alias into the speech band.
-//! - Maintains continuity across arbitrary hardware callback sizes (e.g., 512 frames at 48 kHz
-//!   or 44.1 kHz) with zero dropped fractional samples and zero boundary phase clicks.
+//! The windowed sinc filter reduces aliasing when downsampling speech. Buffering
+//! partial input blocks preserves phase across variable hardware callback sizes.
 
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -25,7 +21,7 @@ pub struct StreamingMonoResampler {
 
 impl StreamingMonoResampler {
     /// Creates a new stateful mono resampler from `src_rate` to `dst_rate`.
-    /// When `src_rate == dst_rate`, operates as a zero-overhead passthrough.
+    /// Equal nonzero rates bypass the filter.
     /// Zero rates or extreme ratios outside `[1/32, 32]` degrade safely to a no-op without OOM.
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
         let chunk_size_in = ((src_rate as usize) / 100).clamp(160, 2048);
@@ -176,16 +172,14 @@ impl StreamingMonoResampler {
 mod tests {
     use super::*;
 
-    /// [TC-AUD-005] [Anti-Aliasing Resampler]
+    /// [TC-AUD-005]
     #[test]
     fn resampler_same_rate_passthrough_upsample_and_reset_isolation() {
-        // 1. Same-rate passthrough (16k -> 16k)
         let mut passthrough = StreamingMonoResampler::new(16_000, 16_000);
         let input = vec![0.1_f32, -0.2, 0.3, -0.4];
         assert_eq!(passthrough.push(&input), input);
         assert!(passthrough.flush().is_empty());
 
-        // 2. 24 kHz -> 48 kHz upsample preserves ratio (~2x samples)
         let mut up = StreamingMonoResampler::new(24_000, 48_000);
         let tone: Vec<f32> = (0..4800)
             .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 24_000.0)).sin())
@@ -194,7 +188,6 @@ mod tests {
         out.extend(up.flush());
         assert!((out.len() as isize - 9600).abs() <= 160);
 
-        // 3. reset() clears buffered impulse so zero residue leaks into the next turn
         let mut rs = StreamingMonoResampler::new(48_000, 16_000);
         let loud = vec![0.9_f32; 2000];
         let _ = rs.push(&loud);
@@ -207,17 +200,15 @@ mod tests {
         );
     }
 
-    /// [TC-AUD-022] [Anti-Aliasing Resampler]
+    /// [TC-AUD-022]
     #[test]
     fn resampler_handles_zero_rate_extreme_ratio_and_idle_flush_safely() {
-        // 1. Zero rates & extreme ratios do not panic or OOM
         for (src, dst) in [(0, 16_000), (48_000, 0), (1, 1_000_000), (1_000_000, 1)] {
             let mut rs = StreamingMonoResampler::new(src, dst);
             assert!(rs.push(&[0.5_f32; 512]).is_empty());
             assert!(rs.flush().is_empty());
         }
 
-        // 2. Idle flush before any push (and immediately after reset) emits zero samples
         let mut rs = StreamingMonoResampler::new(24_000, 48_000);
         assert!(rs.flush().is_empty());
         let _ = rs.push(&[0.25_f32; 600]);
@@ -225,7 +216,7 @@ mod tests {
         assert!(rs.flush().is_empty());
     }
 
-    /// [TC-AUD-062] [Anti-Aliasing Resampler: 250ms Gemini Packet Cadence]
+    /// [TC-AUD-062]
     #[test]
     fn resampler_24k_to_48k_250ms_packets_emit_uniform_blocks_without_odd_even_remainder() {
         let mut rs = StreamingMonoResampler::new(24_000, 48_000);

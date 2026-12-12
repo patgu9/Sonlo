@@ -1,5 +1,5 @@
-//! Upstream-first 3-step barge-in cutoff, `rubato` DSP reset, SPSC consumer stale-chunk dropping,
-//! and tail render confirmation with dual timeouts (TR3 / TR20).
+//! Downlink cutoff and tail rendering. The producer rejects stale packets and resets
+//! the resampler before the output callback discards stale frames.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,9 +78,8 @@ impl DownlinkProducer {
         SincFixedIn::<f32>::new(ratio, 1.05, params, chunk_size_in, 1).ok()
     }
 
-    /// Producer pushes 24 kHz PCM `i16` samples tagged with immutable `turn_gen`.
-    /// Returns `false` if `turn_gen` was already invalidated (Step 1 / Step 2 guard)
-    /// or if the pipeline was initialized with invalid sample rates.
+    /// Accepts 24 kHz PCM tagged with `turn_gen`. Returns `false` for an older generation
+    /// or invalid pipeline sample rates.
     pub fn push_model_audio(&mut self, turn_gen: u64, pcm24k: &[i16]) -> bool {
         if self.invalid_rates || turn_gen < self.active_turn_gen {
             return false;
@@ -92,7 +91,6 @@ impl DownlinkProducer {
         self.has_pushed = true;
 
         if self.resampler.is_none() {
-            // Same-rate passthrough without resampling overhead
             let mono: Vec<f32> = pcm24k.iter().map(|&s| f32::from(s) / 32768.0).collect();
             self.enqueue_resampled(turn_gen, &mono);
             return true;
@@ -132,10 +130,8 @@ impl DownlinkProducer {
         true
     }
 
-    /// Step 1 & Step 2 of TR20:
-    /// 1. Invalidate `old_turn_gen` so late packets are rejected at entry.
-    /// 2. Stop pushing old samples, clear input accumulator, reset `DownRS` filter history.
-    /// 3. Raise `min_valid_turn_gen = new_turn_gen` so output consumer drops in-flight + queued old frames.
+    /// Rejects packets older than `new_turn_gen` and clears buffered input and filter history.
+    /// Only the consumer can discard stale queued and partially played frames.
     pub fn abort_turn_and_reset_dsp(&mut self, old_turn_gen: u64, new_turn_gen: u64) {
         debug_assert!(new_turn_gen > old_turn_gen);
         self.active_turn_gen = new_turn_gen;
@@ -150,8 +146,8 @@ impl DownlinkProducer {
             .store(new_turn_gen, Ordering::SeqCst);
     }
 
-    /// Normal tail end: flushes residual samples through `DownRS`, trims trailing zero-padding
-    /// to expected length + `output_delay()`, resets the resampler, and returns `final_sample_seq`.
+    /// Flushes the remaining input, retaining the filter delay but trimming excess padding.
+    /// Resets the resampler and returns the final sample sequence for render confirmation.
     pub fn mark_turn_complete_and_flush(&mut self, turn_gen: u64) -> u64 {
         if self.invalid_rates || turn_gen < self.active_turn_gen || !self.has_pushed {
             return self.next_sample_seq;
@@ -208,9 +204,7 @@ impl DownlinkProducer {
                 offset: 0,
                 samples: buf,
             };
-            // Non-blocking SPSC push (producer never touches consumer read pointer!).
-            // Only advance `next_sample_seq` for frames actually enqueued so overflow never
-            // permanently stalls `TailState` render confirmation.
+            // Counting dropped frames would make the final render sequence unreachable on overflow.
             if self.prod.try_push(frame).is_ok() {
                 self.next_sample_seq += slice.len() as u64;
             }
@@ -227,13 +221,11 @@ impl DownlinkProducer {
 }
 
 impl DownlinkConsumer {
-    /// Step 3 of TR20 (Consumer side — runs in RT output callback with ZERO heap allocs / `free()`):
-    /// Drops any in-flight partial frame or queued frames whose `turn_gen < min_valid_turn_gen`,
-    /// confirms cutoff watermark, and fills `out` with valid samples or strict zeros (`0.0`).
+    /// Discards stale partial and queued frames, then confirms the cutoff generation.
+    /// Fills `out` with valid samples and pads with silence without allocating or freeing memory.
     pub fn consumer_read_frame(&mut self, out: &mut [f32]) -> usize {
         let min_turn = self.shared.min_valid_turn_gen.load(Ordering::SeqCst);
 
-        // Drop in-flight partial old frame immediately (Copy type -> zero `free()`).
         if self
             .in_flight
             .as_ref()
@@ -242,7 +234,6 @@ impl DownlinkConsumer {
             self.in_flight = None;
         }
 
-        // Drop queued stale frames strictly from consumer side
         while let Some(front) = self.cons.try_peek() {
             if front.turn_gen < min_turn {
                 let _ = self.cons.try_pop();
@@ -284,7 +275,6 @@ impl DownlinkConsumer {
             }
         }
 
-        // Fill remainder with strict silence
         for s in &mut out[written..] {
             *s = 0.0;
         }
@@ -304,7 +294,7 @@ impl DownlinkConsumer {
     }
 }
 
-/// Downlink 24 kHz -> output sample rate pipeline implementing TR20 strict 3-step barge-in cutoff.
+/// Converts 24 kHz downlink audio to the output rate and supports mid-turn cutoff.
 pub struct DownlinkPipeline {
     producer: DownlinkProducer,
     consumer: DownlinkConsumer,
@@ -312,7 +302,7 @@ pub struct DownlinkPipeline {
 
 impl DownlinkPipeline {
     pub fn new(input_rate: u32, output_rate: u32, queue_chunks_capacity: usize) -> Self {
-        let chunk_size_in = 480; // 20ms @ 24kHz
+        let chunk_size_in = 480; // 20 ms at 24 kHz
         let mut invalid_rates = if input_rate == 0 || output_rate == 0 {
             true
         } else {
@@ -403,7 +393,7 @@ pub enum TailEndCheck {
     AbsoluteTimeoutProtocolError,
 }
 
-/// Tail playback completion tracker with render confirmation + 3.0s idle / 15.0s absolute guards (TR20).
+/// Tracks tail playback with a 3 s idle timeout and a 15 s deadline after release.
 #[derive(Debug, Clone)]
 pub struct TailState {
     pub turn_gen: u64,
@@ -440,12 +430,11 @@ impl TailState {
         rendered_sample_seq: u64,
         has_pending_samples: bool,
     ) -> TailEndCheck {
-        // 1. Absolute 15.0 s deadline from t_release -> protocol error regardless of server activity
         if now >= self.released_at + TAIL_ABSOLUTE_TIMEOUT {
             return TailEndCheck::AbsoluteTimeoutProtocolError;
         }
 
-        // 2. Normal server completion + consumer rendered_sample_seq >= final_sample_seq + 1 hw period
+        // Wait one hardware period after the callback consumes the last sample.
         if let Some(final_seq) = self.final_sample_seq {
             if rendered_sample_seq >= final_seq && !has_pending_samples {
                 match self.rendered_reached_at {
@@ -461,7 +450,6 @@ impl TailState {
             }
         }
 
-        // 3. Idle 3.0 s timeout from max(t_release, t_last_audio_chunk_received), ONLY when DownRB is empty!
         let anchor = self
             .last_audio_chunk_at
             .map_or(self.released_at, |t| t.max(self.released_at));
@@ -473,7 +461,7 @@ impl TailState {
     }
 }
 
-const DEFAULT_MAX_BUFFERED_SAMPLES_PER_TURN: usize = 24_000 * 60; // 60 s @ 24 kHz
+const DEFAULT_MAX_BUFFERED_SAMPLES_PER_TURN: usize = 24_000 * 60;
 const MAX_TRACKED_FINISHED_TURNS: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -484,14 +472,9 @@ struct QueuedTurnAudio {
     buffered_samples: usize,
 }
 
-/// Strictly-ordered multi-turn FIFO downlink audio queue (Solution A: non-interrupting sequential
-/// playback).
-///
-/// While an earlier turn (head of the queue) is still translating/draining, later turns buffer
-/// their 24 kHz PCM chunks in strict turn order without cutting off or overlapping the earlier
-/// turn. When the head turn completes (`mark_turn_complete`), all ready subsequent turns flush
-/// into the output sink in FIFO order. Safety cutoffs (`force_release_ptt` / `stop_session`)
-/// still clear the entire queue immediately via `clear_all`.
+/// Plays turns in FIFO order without overlap. Later turns buffer 24 kHz PCM until
+/// earlier turns finish. `mark_turn_complete` releases newly eligible batches in order.
+/// Safety cutoffs can discard all pending audio with `clear_all`.
 #[derive(Debug)]
 pub struct OrderedTurnAudioQueue {
     turns: VecDeque<QueuedTurnAudio>,
@@ -627,8 +610,7 @@ impl OrderedTurnAudioQueue {
         self.release_ready_front()
     }
 
-    /// Safety cutoff (TR19): immediately discards all queued turns & buffered audio and marks
-    /// those cleared turns finished so late in-flight packets cannot re-open them.
+    /// Discards all queued audio and marks cleared turns finished so late packets cannot reopen them.
     pub fn clear_all(&mut self) {
         while let Some(t) = self.turns.pop_front() {
             self.record_finished(t.turn_gen);

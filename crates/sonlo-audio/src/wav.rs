@@ -1,4 +1,4 @@
-//! Minimal dependency-free mono PCM16 WAV reader/writer for Phase 0 audio probes (`P0-1`, `P0-5`, `P0-6`).
+//! Dependency-free PCM16 WAV reader and mono writer.
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -18,13 +18,13 @@ pub fn write_pcm16_wav(
     f.write_all(&riff_size.to_le_bytes())?;
     f.write_all(b"WAVE")?;
     f.write_all(b"fmt ")?;
-    f.write_all(&16u32.to_le_bytes())?; // PCM fmt chunk size
-    f.write_all(&1u16.to_le_bytes())?; // PCM format
-    f.write_all(&1u16.to_le_bytes())?; // mono
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
     f.write_all(&sample_rate.to_le_bytes())?;
     f.write_all(&byte_rate.to_le_bytes())?;
     f.write_all(&block_align.to_le_bytes())?;
-    f.write_all(&16u16.to_le_bytes())?; // bits per sample
+    f.write_all(&16u16.to_le_bytes())?;
     f.write_all(b"data")?;
     f.write_all(&data_bytes.to_le_bytes())?;
     for &s in samples {
@@ -161,7 +161,7 @@ mod tests {
         }
     }
 
-    /// [TC-AUD-001] [WAV Codec]
+    /// [TC-AUD-001]
     #[test]
     fn wav_pcm16_roundtrip_and_invalid_header_or_bitdepth_errors() {
         let dir =
@@ -175,7 +175,6 @@ mod tests {
         assert_eq!(sr, 24_000);
         assert_eq!(decoded, samples);
 
-        // Non-RIFF file -> InvalidData
         let bad_magic = dir.0.join("bad_magic.wav");
         std::fs::write(
             &bad_magic,
@@ -185,7 +184,6 @@ mod tests {
         let err = read_pcm16_wav(&bad_magic).expect_err("bad magic must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Non-16-bit PCM (e.g., 24-bit) -> InvalidData
         let mut raw_24bit = std::fs::read(&valid_path).unwrap();
         raw_24bit[34..36].copy_from_slice(&24u16.to_le_bytes());
         let bad_bits = dir.0.join("bad_bits.wav");
@@ -193,7 +191,6 @@ mod tests {
         let err = read_pcm16_wav(&bad_bits).expect_err("24-bit wav must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Missing data chunk -> InvalidData
         let no_data = dir.0.join("no_data.wav");
         let mut header_only = raw_24bit[..36].to_vec();
         header_only[34..36].copy_from_slice(&16u16.to_le_bytes());
@@ -203,7 +200,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    /// [TC-AUD-024] [WAV Codec]
+    /// [TC-AUD-024]
     #[test]
     fn wav_reader_handles_data_before_fmt_and_rejects_non_pcm_or_malformed_chunks() {
         let dir = TempDirGuard(
@@ -211,9 +208,8 @@ mod tests {
         );
         let _ = std::fs::create_dir_all(&dir.0);
 
-        // 1. `data` chunk appearing BEFORE `fmt ` chunk (stereo, ch0 extraction via chunks_exact)
         let mut data_first = Vec::new();
-        let pcm_samples: [i16; 4] = [1000, -9999, 2000, -8888]; // 2 stereo frames -> ch0 = [1000, 2000]
+        let pcm_samples: [i16; 4] = [1000, -9999, 2000, -8888];
         let data_bytes = (pcm_samples.len() * 2) as u32;
         data_first.extend_from_slice(b"RIFF");
         data_first.extend_from_slice(&(4 + (8 + data_bytes) + (8 + 16)).to_le_bytes());
@@ -225,8 +221,8 @@ mod tests {
         }
         data_first.extend_from_slice(b"fmt ");
         data_first.extend_from_slice(&16u32.to_le_bytes());
-        data_first.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        data_first.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        data_first.extend_from_slice(&1u16.to_le_bytes());
+        data_first.extend_from_slice(&2u16.to_le_bytes());
         data_first.extend_from_slice(&48_000u32.to_le_bytes());
         data_first.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
         data_first.extend_from_slice(&4u16.to_le_bytes());
@@ -238,7 +234,6 @@ mod tests {
         assert_eq!(sr, 48_000);
         assert_eq!(mono, vec![1000, 2000]);
 
-        // 2. Non-PCM format tag (wFormatTag = 3 = IEEE float) must be rejected
         let mut non_pcm = data_first.clone();
         let fmt_offset = 12 + 8 + data_bytes as usize;
         non_pcm[fmt_offset + 8..fmt_offset + 10].copy_from_slice(&3u16.to_le_bytes());
@@ -251,7 +246,6 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
-        // 3. Missing `fmt ` chunk must be rejected
         let mut missing_fmt = Vec::new();
         missing_fmt.extend_from_slice(b"RIFF");
         missing_fmt.extend_from_slice(&20u32.to_le_bytes());
@@ -268,7 +262,6 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
-        // 4. Zero channels or zero sample_rate must be rejected
         let mut zero_ch = data_first.clone();
         zero_ch[fmt_offset + 10..fmt_offset + 12].copy_from_slice(&0u16.to_le_bytes());
         let zero_ch_path = dir.0.join("zero_ch.wav");
@@ -280,7 +273,6 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
-        // 5. Huge overflowing chunk size must fail safely without panic
         let mut overflow_chunk = Vec::new();
         overflow_chunk.extend_from_slice(b"RIFF");
         overflow_chunk.extend_from_slice(&16u32.to_le_bytes());

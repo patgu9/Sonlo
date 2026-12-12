@@ -296,7 +296,7 @@ fn cli_ptt_aec_flags_and_env_propagate_and_reject_invalid_values() {
     }
 }
 
-/// [TC-CLI-009] [F3-E2] [F4-AC2]
+/// [TC-CLI-009]
 #[cfg(unix)]
 #[test]
 fn cli_ptt_signal_driven_single_turn_completes_and_dumps_wavs() {
@@ -334,7 +334,7 @@ fn cli_ptt_signal_driven_single_turn_completes_and_dumps_wavs() {
     assert_eq!(transitions.last().copied(), Some("未连接"));
 }
 
-/// [TC-CLI-010] [F3-AC4] [F3-E5]
+/// [TC-CLI-010]
 #[cfg(unix)]
 #[test]
 fn cli_ptt_two_overlapping_turns_complete_sequentially_without_interruption() {
@@ -354,7 +354,7 @@ fn cli_ptt_two_overlapping_turns_complete_sequentially_without_interruption() {
     assert_eq!(report["output_transcripts"].as_array().unwrap().len(), 2);
 }
 
-/// [TC-CLI-018] [TR19] [`ScreenLock`]
+/// [TC-CLI-018] [`ScreenLock`]
 #[cfg(unix)]
 #[test]
 fn cli_ptt_screen_lock_sighup_rearms_cleanly_for_subsequent_turn() {
@@ -398,7 +398,6 @@ fn cli_ptt_screen_lock_sighup_rearms_cleanly_for_subsequent_turn() {
         .recv_timeout(Duration::from_secs(10))
         .expect("ptt ready banner");
 
-    // 1. Start speech, then inject SIGHUP (screen lock) mid-speech.
     // SAFETY: sending POSIX test signals to our own spawned child process.
     unsafe {
         libc::kill(pid, libc::SIGUSR1);
@@ -410,7 +409,6 @@ fn cli_ptt_screen_lock_sighup_rearms_cleanly_for_subsequent_turn() {
     }
     std::thread::sleep(Duration::from_millis(180));
 
-    // 2. Subsequent PTT press + release MUST NOT be permanently bricked by KeyZeroRequiredBeforeRearm!
     // SAFETY: sending SIGUSR1/SIGUSR2 to our own child process.
     unsafe {
         libc::kill(pid, libc::SIGUSR1);

@@ -1,8 +1,8 @@
 //! Sonlo audio pipeline (`sonlo-audio`).
 //!
-//! Implements `AudioBackend` from `sonlo-core`, rolling 300 ms pre-roll buffer + speech
-//! confirmation (`P0-5`), upstream-first 3-step barge-in cutoff + tail render confirmation (`TR20`),
-//! passthrough anti-reread + PI clock-drift compensation (`TR10`), and device qualification (`TR11`).
+//! Implements `AudioBackend` from `sonlo-core`. The pipeline qualifies input devices,
+//! confirms speech with a rolling 300 ms pre-roll, and tracks playback through cutoff
+//! and tail rendering. Raw passthrough skips translated audio and compensates for clock drift.
 
 pub mod capture;
 pub mod cutoff;

@@ -1,4 +1,4 @@
-//! BCP-47 target language registry for Sonlo AI live speech translation (70+ spoken languages, F2-AC2).
+//! BCP-47 target languages supported by Sonlo AI live speech translation.
 
 /// Canonical list of BCP-47 language codes supported by Sonlo AI live speech translation.
 pub const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(language_display_name("xx-YY"), None);
     }
 
-    /// [TC-CORE-024] [F2-AC2]
+    /// [TC-CORE-024]
     #[test]
     fn supported_languages_has_at_least_70_entries_and_normalizes_case_and_whitespace() {
         assert!(

@@ -1,4 +1,4 @@
-//! Device identity manifest loader supporting `mock-manifest` feature for driverless tests (TR11 / TR27).
+//! Device identity manifest loading with a `mock-manifest` fixture for driverless tests.
 
 use std::path::Path;
 use thiserror::Error;
@@ -84,7 +84,7 @@ fn validate_manifest(manifest: &DeviceManifest) -> Result<(), ManifestError> {
     Ok(())
 }
 
-/// Loads `DeviceManifest` from a specific JSON path and validates TR24 constraints.
+/// Loads a JSON manifest and validates its schema, channel count, device identities, and isolation settings.
 pub fn load_device_manifest_from_path(
     path: impl AsRef<Path>,
 ) -> Result<DeviceManifest, ManifestError> {
@@ -184,7 +184,7 @@ mod tests {
         }
     }
 
-    /// [TC-AUD-003] [TR24] [TR27]
+    /// [TC-AUD-003]
     #[test]
     fn manifest_loader_enforces_tr24_duplex_ban_and_reports_io_or_parse_errors() {
         let dir = TempDirGuard(
@@ -214,7 +214,7 @@ mod tests {
         assert!(matches!(err, ManifestError::Io { .. }));
     }
 
-    /// [TC-AUD-013] [TR24]
+    /// [TC-AUD-013]
     #[test]
     fn device_manifest_serde_deserializer_rejects_duplex_fallback_directly() {
         let err = serde_json::from_str::<DeviceManifest>(&sample_manifest_json(true))
@@ -222,7 +222,7 @@ mod tests {
         assert!(err.to_string().contains("duplex fallback is forbidden"));
     }
 
-    /// [TC-AUD-025] [TR24] [TR27]
+    /// [TC-AUD-025]
     #[test]
     fn manifest_loader_validates_schema_channels_and_distinct_non_empty_identities() {
         let dir = TempDirGuard(

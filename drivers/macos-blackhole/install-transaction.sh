@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Atomic, rollback-capable installation/uninstall transaction for SonloVirtualMic.driver (TR8).
+# Install SonloVirtualMic.driver with rollback support or remove it.
 set -Eeuo pipefail
 
 HAL_DIR="/Library/Audio/Plug-Ins/HAL"
@@ -90,7 +90,7 @@ if [[ "${ACTION}" == "install" ]]; then
     exit 1
   fi
 
-  # 1. Stage into root-owned 0700 directory on the target volume BEFORE verification (prevents TOCTOU).
+  # Stage a root-owned copy on the target volume so the verified files are the ones installed.
   trap rollback ERR INT TERM
   rm -rf "${BACKUP_PATH}"
   STAGING_PATH="$(mktemp -d "${HAL_DIR}/.${DRIVER_NAME}.staging.XXXXXX")"
@@ -99,7 +99,7 @@ if [[ "${ACTION}" == "install" ]]; then
   chown -R root:wheel "${STAGING_PATH}"
   chmod -R u=rwX,go=rX "${STAGING_PATH}"
 
-  # 2. Verify TR24 duplex ban, Bundle ID, manifest SHA-256, and code signature strictly on STAGING_PATH.
+  # Reject duplex fallback and verify the staged driver against the manifest.
   DUPLEX_FALLBACK="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("duplex_fallback_allowed", True)).lower())' "${MANIFEST}")"
   if [[ "${DUPLEX_FALLBACK}" != "false" ]]; then
     echo "[sonlo-install] ERROR: Manifest violates TR24 (duplex_fallback_allowed must be false, got ${DUPLEX_FALLBACK})." >&2
@@ -150,7 +150,7 @@ if [[ "${ACTION}" == "install" ]]; then
     fi
   fi
 
-  # 3. Atomic swap + commit, then disarm rollback trap BEFORE cleaning backup.
+  # Disarm rollback before deleting the backup it needs.
   chmod 755 "${STAGING_PATH}"
   if [[ -d "${TARGET_PATH}" ]]; then
     mv "${TARGET_PATH}" "${BACKUP_PATH}"

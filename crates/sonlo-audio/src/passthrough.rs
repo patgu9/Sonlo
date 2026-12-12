@@ -1,5 +1,5 @@
-//! Raw passthrough pre-buffer (<= 60 ms anti-reread), SPSC live buffer (400 ms), 3 ms fade-out,
-//! and PI clock-drift controller clamped to ±0.5% (TR10 / P0-6).
+//! Timestamped raw audio history, a live SPSC queue with an underrun fade, and
+//! a PI controller that limits clock drift correction to ±0.5%.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,9 +70,8 @@ impl PassthroughProducer {
         }
     }
 
-    /// Anti-reread drain: returns only pre-buffered samples strictly at or after `watermark_ms`,
-    /// slicing any partial block that straddles `watermark_ms` (preventing syllables already
-    /// translated by the model from being re-read raw while preserving post-watermark audio).
+    /// Drains audio from `watermark_ms` onward to avoid replaying translated speech.
+    /// If a block spans the watermark, only its remaining samples are returned.
     pub fn drain_prebuffer_after(&mut self, watermark_ms: u64) -> Vec<f32> {
         let mut out = Vec::new();
         while let Some((ts, block)) = self.prebuffer.pop_front() {
@@ -127,12 +126,11 @@ impl PassthroughConsumer {
         }
     }
 
-    /// Consumer reads a frame from `PassRB`. On underrun, applies a 3 ms linear fade-out to zero.
+    /// Reads live samples. On underrun, fades up to 3 ms of audio and pads with silence.
     pub fn consumer_read_live(&mut self, out: &mut [f32]) -> usize {
         self.sync_flush_epoch();
         let n = self.live_cons.pop_slice(out);
         if n < out.len() {
-            // Apply <= 3ms fade-out on the tail of what was read to avoid clicks
             let fade_len = ((self.sample_rate as usize * 3) / 1000).min(n);
             if fade_len > 0 {
                 let start = n - fade_len;
@@ -148,7 +146,7 @@ impl PassthroughConsumer {
         n
     }
 
-    /// Consumer-side overflow drop-oldest helper when queue exceeds high watermark.
+    /// Discards up to `count` oldest samples and returns the number discarded.
     pub fn consumer_drop_oldest(&mut self, count: usize) -> usize {
         self.sync_flush_epoch();
         self.live_cons.skip(count)
@@ -204,28 +202,27 @@ impl PassthroughBuffer {
         (self.producer, self.consumer)
     }
 
-    /// Pushes a timestamped raw f32 block during normal translation, capping history to <= 60 ms.
+    /// Stores timestamped audio up to the configured history limit.
     pub fn push_prebuffer(&mut self, start_ts_ms: u64, samples: &[f32]) {
         self.producer.push_prebuffer(start_ts_ms, samples);
     }
 
-    /// Anti-reread drain: returns only pre-buffered samples strictly AFTER `watermark_ms`
-    /// (preventing syllables already translated by the model from being re-read raw!).
+    /// Drains pre-buffered audio from `watermark_ms` onward, including the watermark.
     pub fn drain_prebuffer_after(&mut self, watermark_ms: u64) -> Vec<f32> {
         self.producer.drain_prebuffer_after(watermark_ms)
     }
 
-    /// Pushes live passthrough samples into the 400 ms ring buffer.
+    /// Pushes samples into the live ring buffer and returns the number accepted.
     pub fn push_live(&mut self, samples: &[f32]) -> usize {
         self.producer.push_live(samples)
     }
 
-    /// Consumer reads a frame from `PassRB`. On underrun, applies a 3 ms linear fade-out to zero.
+    /// Reads live samples. On underrun, fades up to 3 ms of audio and pads with silence.
     pub fn consumer_read_live(&mut self, out: &mut [f32]) -> usize {
         self.consumer.consumer_read_live(out)
     }
 
-    /// Consumer-side overflow drop-oldest helper when queue exceeds high watermark.
+    /// Discards up to `count` oldest samples and returns the number discarded.
     pub fn consumer_drop_oldest(&mut self, count: usize) -> usize {
         self.consumer.consumer_drop_oldest(count)
     }
@@ -234,15 +231,14 @@ impl PassthroughBuffer {
         self.consumer.live_len()
     }
 
-    /// Drains `PassRB` & clears pre-buffer on exit from `PassthroughLive` so stale raw voice
-    /// never leaks into the next PTT press (TR10).
+    /// Clears both buffers so raw audio cannot carry over to the next press.
     pub fn drain_on_exit(&mut self) {
         self.producer.clear_prebuffer();
         self.consumer.drain_live();
     }
 }
 
-/// Slow PI clock-drift controller clamped strictly to ±0.5% (`0.995..=1.005`, TR10).
+/// PI controller that limits the resampling ratio to `0.995..=1.005`.
 #[derive(Debug, Clone)]
 pub struct ClockDriftController {
     target_level_ms: f64,

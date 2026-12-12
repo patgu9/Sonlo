@@ -5,7 +5,7 @@ use sonlo_core::types::{ForceReleaseReason, OutputGateMode, SonloError, Transpor
 
 use crate::common::{boot_to_ready, ready_model_config, ready_preflight};
 
-/// [TC-CORE-005] [F2-E4] [F2-E13] [F4-AC2]
+/// [TC-CORE-005]
 #[test]
 fn seven_states_lifecycle_and_billing_notice_visibility() {
     let mut sm = CoreStateMachine::new();
@@ -82,10 +82,9 @@ fn seven_states_lifecycle_and_billing_notice_visibility() {
     assert!(!sm.is_billing_notice_active());
 }
 
-/// [TC-CORE-006] [F3-AC3] [F3-E10] [TR19]
+/// [TC-CORE-006]
 #[test]
 fn translating_lock_and_disconnect_races_always_land_in_passthrough_idle() {
-    // Case A: ForceRelease fires before ConnectionLost -> requires physical key zero before re-arm.
     let mut sm = CoreStateMachine::new();
     let conn_gen = boot_to_ready(&mut sm, Duration::from_secs(0));
 
@@ -113,7 +112,6 @@ fn translating_lock_and_disconnect_races_always_land_in_passthrough_idle() {
     assert!(sm.on_ptt_down(Duration::from_secs(4)).is_ok());
     assert_eq!(sm.state(), TransportState::PassthroughLive);
 
-    // Case B: Cross-thread sync_force_close_all beats ConnectionLost (direct Translating -> PassthroughIdle edge).
     let mut sm2 = CoreStateMachine::new();
     let conn2 = boot_to_ready(&mut sm2, Duration::from_secs(0));
     let _ = sm2.on_ptt_down(Duration::from_secs(1)).unwrap();
@@ -131,7 +129,7 @@ fn translating_lock_and_disconnect_races_always_land_in_passthrough_idle() {
     assert_eq!(sm2.safety_gate().output_mode(), OutputGateMode::Silence);
 }
 
-/// [TC-CORE-007] [F3-AC3] [F3-E9] [TR19]
+/// [TC-CORE-007]
 #[test]
 fn ptt_blocked_before_ready_and_recheck_or_release_races_enforce_silence() {
     let mut sm = CoreStateMachine::new();
@@ -166,7 +164,6 @@ fn ptt_blocked_before_ready_and_recheck_or_release_races_enforce_silence() {
     );
     assert_eq!(sm.state(), TransportState::Disconnected);
 
-    // Stop during Connecting, then late SetupComplete arrives -> closed and ignored.
     let _ = sm
         .start_session(
             ready_preflight(),
@@ -189,7 +186,6 @@ fn ptt_blocked_before_ready_and_recheck_or_release_races_enforce_silence() {
         .iter()
         .any(|a| matches!(a, CoreAction::CloseConnection { conn_gen: c } if *c == conn_gen2)));
 
-    // Normal PTT up right before ConnectionLost -> PassthroughIdle (never PassthroughLive).
     let conn3 = boot_to_ready(&mut sm, Duration::from_secs(2));
     let _ = sm.on_ptt_down(Duration::from_secs(3)).unwrap();
     let press_id = sm.active_press_id().unwrap();
@@ -210,7 +206,7 @@ fn ptt_blocked_before_ready_and_recheck_or_release_races_enforce_silence() {
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
 }
 
-/// [TC-CORE-008] [F2-AC3] [F2-E8] [F2-E9]
+/// [TC-CORE-008]
 #[test]
 fn initial_connect_failure_returns_disconnected_and_stop_session_silences_active_turns() {
     let mut sm = CoreStateMachine::new();
@@ -249,7 +245,7 @@ fn initial_connect_failure_returns_disconnected_and_stop_session_silences_active
         .any(|a| matches!(a, CoreAction::ClearAlerts)));
 }
 
-/// [TC-CORE-009] [F1-AC4] [F1-E5] [F1-E9]
+/// [TC-CORE-009]
 #[test]
 fn physical_mic_disconnect_mid_speech_silences_and_returns_ready() {
     let mut sm = CoreStateMachine::new();
@@ -269,7 +265,7 @@ fn physical_mic_disconnect_mid_speech_silences_and_returns_ready() {
     assert!(sm.requires_key_zero_before_rearm());
 }
 
-/// [TC-CORE-010] [F1-AC4] [F1-E10]
+/// [TC-CORE-010]
 #[test]
 fn zero_physical_mics_blocks_ptt_until_device_reconnects() {
     let mut sm = CoreStateMachine::new();
@@ -298,7 +294,7 @@ fn zero_physical_mics_blocks_ptt_until_device_reconnects() {
     assert_eq!(sm.state(), TransportState::Translating);
 }
 
-/// [TC-CORE-011] [F1-AC4] [TR19]
+/// [TC-CORE-011]
 #[test]
 fn mic_or_virtual_mic_loss_during_passthrough_live_never_recovers_to_ready() {
     let mut sm = CoreStateMachine::new();
@@ -314,7 +310,6 @@ fn mic_or_virtual_mic_loss_during_passthrough_live_never_recovers_to_ready() {
     );
     assert_eq!(sm.state(), TransportState::PassthroughLive);
 
-    // Reconnect succeeds while holding -> ReadyDeferred stored.
     let _ = sm.reconnect(Duration::from_secs(3)).unwrap();
     let standby = sm.standby_conn_gen().unwrap();
     let _ = sm.handle_event(
@@ -325,7 +320,6 @@ fn mic_or_virtual_mic_loss_during_passthrough_live_never_recovers_to_ready() {
         Duration::from_secs(4),
     );
 
-    // Virtual mic fails while holding -> MUST force-release to PassthroughIdle, NOT Ready!
     let mut bad_vmic = ready_preflight();
     bad_vmic.virtual_mic_ready = false;
     let _ = sm.handle_event(

@@ -97,7 +97,14 @@ impl fmt::Debug for FfiSessionConfig {
         let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
         f.debug_struct("FfiSessionConfig")
             .field("pipeline", &self.pipeline)
-            .field("system_prompt", &self.system_prompt)
+            .field(
+                "system_prompt",
+                &self.system_prompt.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "terms_prompt",
+                &self.terms_prompt.as_ref().map(|_| "<redacted>"),
+            )
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redacted_endpoint)

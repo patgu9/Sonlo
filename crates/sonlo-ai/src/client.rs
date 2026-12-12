@@ -251,7 +251,14 @@ impl std::fmt::Debug for AiClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiClientConfig")
             .field("pipeline", &self.pipeline)
-            .field("system_prompt", &self.system_prompt)
+            .field(
+                "system_prompt",
+                &self.system_prompt.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "terms_prompt",
+                &self.terms_prompt.as_ref().map(|_| "<redacted>"),
+            )
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redact_endpoint_url(&self.endpoint_url))
@@ -642,7 +649,7 @@ impl AiLiveClient {
             resumption_handle: cfg.resumption_handle.as_deref().map(String::as_str),
             source_opts,
             custom_system_instruction: cfg.system_prompt.as_deref(),
-            terms_prompt: None,
+            terms_prompt: cfg.terms_prompt.as_deref(),
         });
         let setup_frame = Message::Text(setup_json.to_string().into());
         match deadline {

@@ -34,6 +34,7 @@ struct TranslationArgs {
     /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
     #[arg(long, value_name = "TEXT")]
     system_prompt: Option<String>,
+    /// Terminology for the live-prompt interpreter (honors `SONLO_AI_TERMS_PROMPT`).
     #[arg(long, value_name = "TEXT")]
     terms_prompt: Option<String>,
 }
@@ -66,7 +67,9 @@ impl TranslationArgs {
             pipeline,
             model_id,
             system_prompt,
-            terms_prompt: self.terms_prompt,
+            terms_prompt: self
+                .terms_prompt
+                .or_else(|| resolve_setting("SONLO_AI_TERMS_PROMPT", env_file)),
         })
     }
 }

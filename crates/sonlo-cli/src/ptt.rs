@@ -51,7 +51,14 @@ impl fmt::Debug for PttCliOptions {
         let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
         f.debug_struct("PttCliOptions")
             .field("pipeline", &self.pipeline)
-            .field("system_prompt", &self.system_prompt)
+            .field(
+                "system_prompt",
+                &self.system_prompt.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "terms_prompt",
+                &self.terms_prompt.as_ref().map(|_| "<redacted>"),
+            )
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redacted_endpoint)
@@ -354,7 +361,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     let session_cfg = SessionConfig {
         pipeline: opts.pipeline,
         system_prompt: opts.system_prompt,
-        terms_prompt: None,
+        terms_prompt: opts.terms_prompt,
         provider: opts.provider,
         model_id: opts.model,
         endpoint_url,

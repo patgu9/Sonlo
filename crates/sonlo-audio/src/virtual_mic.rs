@@ -268,6 +268,8 @@ impl StreamingVirtualMicPipeline {
 
                     let mflush_spk = Arc::clone(&flush_epoch);
                     let mut seen_mflush_spk = mflush_spk.load(Ordering::Acquire);
+                    let mut puller = CallbackUnderrunPuller::for_monitor(spk_rate);
+                    let monitor_underruns = AtomicUsize::new(0);
                     let stream = spk
                         .build_output_stream(
                             &spk_cfg.into(),
@@ -276,9 +278,17 @@ impl StreamingVirtualMicPipeline {
                                 if cur_epoch != seen_mflush_spk {
                                     seen_mflush_spk = cur_epoch;
                                     while s2_cons.try_pop().is_some() {}
+                                    puller.reset();
                                 }
+                                let total_frames = buf.len().div_ceil(spk_channels);
+                                puller.begin(
+                                    s2_cons.occupied_len(),
+                                    false,
+                                    total_frames,
+                                    &monitor_underruns,
+                                );
                                 for frame in buf.chunks_mut(spk_channels) {
-                                    let s = s2_cons.try_pop().unwrap_or(0.0);
+                                    let s = puller.next_sample(&mut s2_cons, &monitor_underruns);
                                     for ch in frame.iter_mut() {
                                         *ch = s;
                                     }
@@ -367,6 +377,9 @@ impl StreamingVirtualMicPipeline {
                             let mut rs = StreamingMonoResampler::new(mic_rate, spk_rate);
                             let mut seen_epoch = flush_pump.load(Ordering::Acquire);
                             let mut scratch = Vec::<f32>::with_capacity(2048);
+                            let steady_cushion =
+                                CallbackUnderrunPuller::monitor_prime_samples(spk_rate)
+                                    + ((spk_rate as usize) * 30) / 1000;
                             while !stop_flag.load(Ordering::Acquire) {
                                 let cur_epoch = flush_pump.load(Ordering::Acquire);
                                 if cur_epoch != seen_epoch {
@@ -383,7 +396,7 @@ impl StreamingVirtualMicPipeline {
                                     }
                                 }
                                 if scratch.is_empty() {
-                                    std::thread::sleep(Duration::from_millis(4));
+                                    std::thread::sleep(Duration::from_millis(2));
                                 } else {
                                     let epoch_before = seen_epoch;
                                     let out = rs.push(&scratch);
@@ -400,7 +413,8 @@ impl StreamingVirtualMicPipeline {
                                     }
                                 }
                                 pending_counter.store(
-                                    s1_cons.occupied_len() + s2_prod.occupied_len(),
+                                    (s1_cons.occupied_len() + s2_prod.occupied_len())
+                                        .saturating_sub(steady_cushion),
                                     Ordering::Relaxed,
                                 );
                             }

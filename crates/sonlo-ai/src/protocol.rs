@@ -1,4 +1,4 @@
-//! Sonlo AI live bidirectional WebSocket protocol builders & parsers (TR2 / TR1).
+//! Builders and parsers for the bidirectional Live WebSocket protocol.
 
 use std::fmt;
 use std::time::Duration;
@@ -264,10 +264,10 @@ impl fmt::Debug for SetupMessageRequest<'_> {
     }
 }
 
-/// Builds the `setup` JSON payload strictly following tech-design.md §4.3 & TR2:
+/// Builds the default translation `setup` payload with these settings.
 /// - Model: `DEFAULT_LIVE_TRANSLATE_MODEL`
-/// - Omits `speechConfig` (default `original` voiceprint preservation, Q12)
-/// - Sets `echoTargetLanguage = true` (Q11)
+/// - Omits `speechConfig` (default `original` voiceprint preservation)
+/// - Sets `echoTargetLanguage = true`
 /// - Enables both `inputAudioTranscription` and `outputAudioTranscription`
 /// - Omits `sessionResumption` unless explicitly requested (`enable_session_resumption = true`)
 pub fn build_setup_message(
@@ -543,7 +543,7 @@ fn redact_json_slot(root: &mut Value, pointer: &str, label: &str) {
 }
 
 /// Redacts all sensitive user content (transcripts, inline audio, model text, session handles)
-/// from a parsed server JSON payload before debug logging (TR26).
+/// from a parsed server JSON payload before debug logging.
 pub fn redact_server_message_for_debug(v: &Value) -> Value {
     let mut redacted = v.clone();
     redact_json_slot(
@@ -1121,7 +1121,7 @@ mod tests {
         assert!(payload["setup"]["generationConfig"]["translationConfig"].is_object());
     }
 
-    /// [TC-AI-001] [TR2] [F3-AC5]
+    /// [TC-AI-001]
     #[test]
     fn setup_message_enforces_minimal_contract_and_optional_resumption_or_manual_vad() {
         let minimal =
@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(manual["setup"]["sessionResumption"]["handle"], "h_123");
     }
 
-    /// [TC-AI-009] [TR2] [P0-B]
+    /// [TC-AI-009]
     #[test]
     fn protocol_helpers_handle_proto_durations_pcm_chunks_and_invalid_json() {
         assert_eq!(parse_proto_duration("8s"), Some(Duration::from_secs(8)));
@@ -1190,7 +1190,6 @@ mod tests {
 
         assert!(parse_server_message("{invalid json", 1, 1, 1).is_err());
 
-        // Non-PCM inlineData must be ignored cleanly
         let non_pcm = json!({
             "serverContent": {
                 "modelTurn": {
@@ -1202,7 +1201,7 @@ mod tests {
         assert!(parse_server_message(&non_pcm, 1, 1, 1).unwrap().is_empty());
     }
 
-    /// [TC-AI-012] [TR26]
+    /// [TC-AI-012]
     #[test]
     fn server_message_debug_redaction_strips_transcripts_audio_handles_and_non_string_values() {
         let raw = json!({

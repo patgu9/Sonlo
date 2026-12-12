@@ -74,7 +74,7 @@ fn run_ptt_live(
     report
 }
 
-/// [TC-LIVE-001] [F3-E2] [P0-1] [SC1]
+/// [TC-LIVE-001]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
 fn live_01_zh_to_en_standard_meeting_accuracy_and_endpointing_parity() {
@@ -129,7 +129,7 @@ fn live_01_zh_to_en_standard_meeting_accuracy_and_endpointing_parity() {
     assert!(audio_q.trailing_200ms_rms < 0.03);
 }
 
-/// [TC-LIVE-002] [F3-E11] [F3-AC5]
+/// [TC-LIVE-002]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
 fn live_02_zh_en_codemix_preserves_tech_terms_with_no_source_leak() {
@@ -180,7 +180,7 @@ fn live_02_zh_en_codemix_preserves_tech_terms_with_no_source_leak() {
     assert!(audio_q.active_ms >= 1200 && audio_q.active_rms >= 0.015);
 }
 
-/// [TC-LIVE-003] [F3-E13] [F3-AC5]
+/// [TC-LIVE-003]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
 fn live_03_target_lang_echo_en_to_en_complete_output() {
@@ -218,7 +218,7 @@ fn live_03_target_lang_echo_en_to_en_complete_output() {
     assert!(audio_q.active_ms >= 900 && audio_q.active_rms >= 0.015);
 }
 
-/// [TC-LIVE-004] [F2-E7] [F2-AC2]
+/// [TC-LIVE-004]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
 fn live_04_multilingual_auto_detect_japanese_and_korean_to_en() {
@@ -286,7 +286,7 @@ fn live_04_multilingual_auto_detect_japanese_and_korean_to_en() {
     assert!(analyze_downlink_wav(&wav_ko).active_ms >= 800);
 }
 
-/// [TC-LIVE-005] [P0-5] [TR23]
+/// [TC-LIVE-005]
 #[cfg(unix)]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
@@ -351,7 +351,7 @@ fn live_05_short_utterances_zh_confirm_and_soft_en_yes_after_2s_silence() {
     assert!(q_yes.active_ms >= 160 && q_yes.active_rms >= 0.015);
 }
 
-/// [TC-LIVE-006] [F3-E6] [TR7] [TR20]
+/// [TC-LIVE-006]
 #[cfg(unix)]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
@@ -415,7 +415,7 @@ fn live_06_long_multi_clause_with_mid_pause_complete_without_tail_truncation() {
     assert!(audio_q.active_ms >= 2200 && audio_q.active_rms >= 0.015);
 }
 
-/// [TC-LIVE-007] [TR11] [F3-AC4]
+/// [TC-LIVE-007]
 #[cfg(unix)]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
@@ -500,7 +500,7 @@ fn live_07_ptt_48khz_inverted_stereo_and_two_overlapping_turns_complete() {
     }
 }
 
-/// [TC-LIVE-008] [P0-1 Smoke]
+/// [TC-LIVE-008] [Endpointing Smoke Test]
 #[test]
 #[ignore = "requires live GEMINI_API_KEY (.env or env) and network access"]
 fn live_08_p0_1_quick_smoke_zh_and_target_echo() {

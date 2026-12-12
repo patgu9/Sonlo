@@ -1,10 +1,10 @@
 //! L1 Integration Test Suite for `sonlo-ai`.
 //!
-//! Uses in-process loopback Mock WebSocket servers (`tokio-tungstenite`) to verify:
-//! - Minimal `setup` contract, endpointing modes, `1007` automatic downgrade, and `P0-B` parsing
-//! - Entry-level stale turn invalidation (`TR20` Step 1)
-//! - Heartbeat Ping/Pong half-open detection (`TR10`/`P0-6`) and `goAway` single-candidate policy (`TR6`/`TR22`)
-//! - Per-modality `LiveUsageMetadata` tracking and deduplication (`TR1`/`P0-3`)
+//! In-process WebSocket servers (`tokio-tungstenite`) exercise the following behavior.
+//! - Minimal `setup`, endpointing modes, fallback on close code 1007, and transcription parsing
+//! - Filtering stale events and outbound audio after turn invalidation
+//! - Ping/Pong detection of half-open connections and single-standby handling of `goAway`
+//! - Per-modality `LiveUsageMetadata` tracking and deduplication
 //! - Provider-scoped credential isolation and WebSocket authentication headers
 
 mod common;

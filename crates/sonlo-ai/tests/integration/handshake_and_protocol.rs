@@ -178,7 +178,7 @@ async fn live_prompt_handshake_renders_custom_template_with_terms() {
     );
 }
 
-/// [TC-AI-001] [TR2] [F3-AC5] [P0-1]
+/// [TC-AI-001]
 #[tokio::test]
 async fn minimal_setup_header_and_manual_activity_roundtrip() {
     assert_eq!(
@@ -312,7 +312,7 @@ async fn minimal_setup_header_and_manual_activity_roundtrip() {
     assert_eq!(client.usage_metrics().uplink_pcm_ms, 100);
 }
 
-/// [TC-AI-003] [TR2]
+/// [TC-AI-003]
 #[tokio::test]
 async fn source_language_1007_automatic_downgrade_and_setup_timeout() {
     let full = build_setup_message_with_options(
@@ -332,7 +332,6 @@ async fn source_language_1007_automatic_downgrade_and_setup_timeout() {
         .expect("systemInstruction text");
     assert!(instr.contains("Mandarin Chinese (zh-CN)"));
 
-    // 1. Server rejects languageCodes (1007), accepts systemInstruction
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -379,7 +378,6 @@ async fn source_language_1007_automatic_downgrade_and_setup_timeout() {
     assert_eq!(mode, SourceLangDeliveryMode::SystemInstructionOnly);
     client.close_connection(10);
 
-    // 2. Server rejects both languageCodes and systemInstruction (1007) -> MinimalAutoFallback
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url2 = format!("ws://{}/ws", listener2.local_addr().unwrap());
     tokio::spawn(async move {
@@ -426,7 +424,6 @@ async fn source_language_1007_automatic_downgrade_and_setup_timeout() {
     assert_eq!(mode2, SourceLangDeliveryMode::MinimalAutoFallback);
     client2.close_connection(11);
 
-    // 3. Server never replies setupComplete -> SetupTimeout
     let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url3 = format!("ws://{}/ws", listener3.local_addr().unwrap());
     tokio::spawn(async move {
@@ -449,7 +446,7 @@ async fn source_language_1007_automatic_downgrade_and_setup_timeout() {
     assert!(matches!(err, AiError::SetupTimeout));
 }
 
-/// [TC-AI-009] [P0-B] [TR2]
+/// [TC-AI-009]
 #[test]
 fn protocol_parses_transcription_language_code_and_finished_flags() {
     let full_msg = json!({
@@ -532,7 +529,7 @@ fn protocol_parses_transcription_language_code_and_finished_flags() {
     assert!(parse_server_message(&empty, 9, 1, 5).unwrap().is_empty());
 }
 
-/// [TC-AI-020] [TR2] [Timeout]
+/// [TC-AI-020] [Timeout]
 #[tokio::test]
 async fn connect_ready_enforces_setup_timeout_during_stalled_ws_upgrade() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -540,7 +537,6 @@ async fn connect_ready_enforces_setup_timeout_during_stalled_ws_upgrade() {
 
     let _stalled_tcp = tokio::spawn(async move {
         let (_stream, _) = listener.accept().await.unwrap();
-        // Hold TCP open without replying to HTTP Upgrade handshake.
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
 

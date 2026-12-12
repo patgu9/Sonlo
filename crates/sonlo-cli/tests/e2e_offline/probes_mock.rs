@@ -2,7 +2,7 @@ use std::process::Command;
 
 use crate::common::{run_cli_json, run_cli_raw, TempDirGuard};
 
-/// [TC-CLI-001] [P0-1]
+/// [TC-CLI-001]
 #[test]
 fn cli_p0_1_mock_local_verifies_both_endpointing_modes() {
     let report = run_cli_json(&["p0-1", "--mock-local", "--target-lang", "en"]);
@@ -11,7 +11,7 @@ fn cli_p0_1_mock_local_verifies_both_endpointing_modes() {
     assert_eq!(report["modes"].as_array().unwrap().len(), 2);
 }
 
-/// [TC-CLI-025] Both pipelines retain the P0-1 endpointing comparison.
+/// [TC-CLI-025] Both pipelines retain the endpointing comparison.
 #[test]
 fn cli_p0_1_pipeline_selection_reports_model_and_both_modes() {
     let tmp = TempDirGuard::new("p01_pipeline");
@@ -181,7 +181,7 @@ async fn cli_live_prompt_terms_follow_precedence_without_report_leaks() {
     }
 }
 
-/// [TC-CLI-002] [P0-2]
+/// [TC-CLI-002]
 #[test]
 fn cli_p0_2_mock_local_verifies_reconnect_and_fault_injections() {
     let report = run_cli_json(&["p0-2", "--mock-local"]);
@@ -190,7 +190,7 @@ fn cli_p0_2_mock_local_verifies_reconnect_and_fault_injections() {
     assert!(report["swaps_observed"].as_u64().unwrap() >= 1);
 }
 
-/// [TC-CLI-003] [P0-3]
+/// [TC-CLI-003]
 #[test]
 fn cli_p0_3_mock_local_verifies_seven_billing_groups() {
     let report = run_cli_json(&["p0-3", "--mock-local"]);
@@ -199,7 +199,7 @@ fn cli_p0_3_mock_local_verifies_seven_billing_groups() {
     assert_eq!(report["groups"].as_array().unwrap().len(), 7);
 }
 
-/// [TC-CLI-004] [P0-5]
+/// [TC-CLI-004]
 #[test]
 fn cli_p0_5_synthetic_suite_passes_all_cases() {
     let report = run_cli_json(&["p0-5", "--synthetic"]);
@@ -208,7 +208,7 @@ fn cli_p0_5_synthetic_suite_passes_all_cases() {
     assert!(report["cases"].as_array().unwrap().len() >= 6);
 }
 
-/// [TC-CLI-005] [P0-6]
+/// [TC-CLI-005]
 #[test]
 fn cli_p0_6_mock_local_verifies_half_open_and_safety_silence() {
     let report = run_cli_json(&["p0-6", "--mock-local"]);
@@ -218,7 +218,7 @@ fn cli_p0_6_mock_local_verifies_half_open_and_safety_silence() {
     assert_eq!(report["concurrent_lock_zero_leak"], true);
 }
 
-/// [TC-CLI-006] [F1-AC1] [TR24]
+/// [TC-CLI-006]
 #[test]
 fn cli_devices_reports_manifest_and_qualified_mics() {
     let report = run_cli_json(&["devices"]);
@@ -255,7 +255,7 @@ fn cli_devices_reports_output_route_and_vpio_recommendation() {
     );
 }
 
-/// [TC-CLI-007] [P0-4] [TR24]
+/// [TC-CLI-007]
 #[test]
 fn cli_p0_4_inspect_only_outputs_structured_driver_report() {
     let report = run_cli_json(&["p0-4", "--inspect-only"]);
@@ -265,7 +265,7 @@ fn cli_p0_4_inspect_only_outputs_structured_driver_report() {
     assert!(report["inspection"]["tr24_isolation_passed"].is_boolean());
 }
 
-/// [TC-CLI-008] [F2-AC1] [Multi-Provider]
+/// [TC-CLI-008] [Multi-Provider]
 #[test]
 fn cli_providers_reports_isolated_status_without_secret_leaks_and_rejects_unknown_provider() {
     let tmp = TempDirGuard::new("providers_env");
@@ -329,7 +329,6 @@ fn cli_providers_reports_isolated_status_without_secret_leaks_and_rejects_unknow
         .contains("MICROSOFT_API_KEY"));
     assert_eq!(openai["configured"], false);
 
-    // Invalid --provider flag fails cleanly with non-zero exit code
     let bad = run_cli_raw(&["p0-1", "--mock-local", "--provider", "unknown-vendor"]);
     assert!(!bad.status.success());
 }
@@ -343,7 +342,6 @@ fn cli_non_gemini_provider_refuses_default_google_endpoint_and_cleartext_ws() {
         .expect("write temp .env");
 
     let bin = env!("CARGO_BIN_EXE_sonlo-cli");
-    // 1. Non-Gemini provider without explicit endpoint URL must fail fast (never default to Google).
     let out = Command::new(bin)
         .args([
             "ptt",
@@ -363,7 +361,6 @@ fn cli_non_gemini_provider_refuses_default_google_endpoint_and_cleartext_ws() {
     );
     assert!(!stderr.contains("sk-test-never-send-to-google"));
 
-    // 2. Non-loopback cleartext ws:// endpoint must be rejected.
     let out_ws = Command::new(bin)
         .args([
             "ptt",

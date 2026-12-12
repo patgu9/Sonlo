@@ -325,7 +325,6 @@ where
 
     let expected_vars = provider.api_key_env_vars();
 
-    // 1. Check process environment variables strictly scoped to `provider`.
     for &var in expected_vars {
         if let Some(val) = env_lookup(var) {
             let trimmed = val.trim();
@@ -339,7 +338,6 @@ where
         }
     }
 
-    // 2. Check `.env` strictly scoped to `provider`.
     if let Some((path, map)) = dotenv {
         for &var in expected_vars {
             if let Some(val) = map.get(var) {
@@ -358,7 +356,6 @@ where
         }
     }
 
-    // Detect legacy undifferentiated SONLO_AI_API_KEY and give a clear migration error.
     let legacy_present = env_lookup(LEGACY_GENERIC_API_KEY_ENV)
         .is_some_and(|v| !v.trim().is_empty())
         || dotenv.is_some_and(|(_, m)| {
@@ -455,7 +452,7 @@ mod tests {
         }
     }
 
-    /// [TC-AI-008] [F2-AC1] [Credentials]
+    /// [TC-AI-008] [Credentials]
     #[test]
     fn dotenv_parser_key_file_errors_mock_precedence_and_debug_redaction() {
         let parsed = parse_dotenv_str(
@@ -473,7 +470,6 @@ mod tests {
         assert_eq!(parsed["MICROSOFT_REGION"].as_str(), "eastus");
         assert!(!parsed.contains_key("EMPTY_VAL"));
 
-        // mock_local always takes highest precedence
         let mocked = resolve_provider_api_key_with_lookup(
             AiProviderKind::GeminiLive,
             None,
@@ -485,7 +481,6 @@ mod tests {
         assert_eq!(mocked.source, CredentialSource::MockLocal);
         assert_eq!(mocked.key.as_str(), "mock-local-key");
 
-        // KeyFile valid / empty / missing error handling + Debug redaction
         let dir = TempDirGuard(
             std::env::temp_dir().join(format!("sonlo_cred_l0_{}", std::process::id())),
         );
@@ -538,7 +533,6 @@ mod tests {
         );
         std::fs::create_dir_all(&dir.0).expect("create temp dir");
 
-        // 1. Directory rejected as key file and as .env file
         let err_dir_key = resolve_provider_api_key_with_lookup(
             AiProviderKind::GeminiLive,
             Some(&dir.0),
@@ -553,7 +547,6 @@ mod tests {
             load_dotenv_map(Some(&dir.0)).expect_err("directory must be rejected as env file");
         assert!(matches!(err_dir_env, CredentialError::ReadEnvFile { .. }));
 
-        // 2. Oversized (> 64 KiB) key file and .env file rejected
         let oversized_key = dir.0.join("oversized.key");
         let big_payload = "A".repeat(usize::try_from(MAX_CREDENTIAL_FILE_BYTES + 1).expect("fits"));
         std::fs::write(&oversized_key, &big_payload).expect("write oversized key");
@@ -574,7 +567,6 @@ mod tests {
             load_dotenv_map(Some(&oversized_env)).expect_err("oversized env file must be rejected");
         assert!(matches!(err_big_env, CredentialError::ReadEnvFile { .. }));
 
-        // 3. Deferred dotenv loading: mock_local and explicit api_key_file skip reading env_file
         let mocked =
             resolve_provider_api_key(AiProviderKind::GeminiLive, None, Some(&oversized_env), true)
                 .expect("mock_local must not touch env_file");

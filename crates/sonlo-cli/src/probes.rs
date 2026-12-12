@@ -1,4 +1,4 @@
-//! Implementations of Phase 0 risk probes (`P0-1`, `P0-2`, `P0-3`, `P0-5`, `P0-6`, `devices`).
+//! Probes for live translation, billing, audio routing, and connection recovery.
 
 use std::f32::consts::PI;
 use std::path::PathBuf;
@@ -106,7 +106,7 @@ fn synthetic_f32_voice(sample_rate: u32, ms: u64, freq_hz: f32, amp: f32) -> Vec
         .collect()
 }
 
-/// Shared provider & credential options for Phase 0 live/mock probes.
+/// Provider and credential options shared by live and mock probes.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeAuthOptions<'a> {
     pub provider: AiProviderKind,
@@ -115,7 +115,7 @@ pub struct ProbeAuthOptions<'a> {
     pub mock_local: bool,
 }
 
-/// P0-1 compares both endpointing modes with the selected pipeline and model.
+/// Compares both endpointing modes with the selected pipeline and model.
 pub async fn run_p0_1(
     auth: ProbeAuthOptions<'_>,
     translation: &crate::TranslationOptions,
@@ -257,7 +257,6 @@ pub async fn run_p0_1(
         for chunk in full_uplink.chunks(1600) {
             client.send_pcm16_chunk(1, chunk).await?;
             if !mock_local {
-                // Full-duplex 100 ms pacing window: drain incoming audio/transcripts concurrently.
                 let tick_end = tokio::time::Instant::now() + Duration::from_millis(100);
                 while tokio::time::Instant::now() < tick_end {
                     let rem = tick_end.saturating_duration_since(tokio::time::Instant::now());
@@ -375,8 +374,8 @@ pub async fn run_p0_1(
     }))
 }
 
-/// P0-4: Inspect TR24 virtual mic driver isolation (visible read-only mic + hidden write-only
-/// endpoint) and optionally run real audio loopback (and test-mode speaker monitor).
+/// Checks virtual microphone isolation (visible read-only mic and hidden write-only
+/// endpoint) and optionally runs loopback with speaker monitoring in test mode.
 pub fn run_p0_4(
     wav_in: Option<&PathBuf>,
     monitor_speakers: bool,
@@ -421,8 +420,8 @@ pub fn run_p0_4(
     }))
 }
 
-/// P0-2: Long-session (> 15 min) reconnect & fault injection (goAway, short timeLeft, standby
-/// failure while primary healthy, mid-turn hard disconnect -> passthrough, language wait timeout).
+/// Tracks standby swaps after `goAway` during a long session and separately tests
+/// passthrough after an injected mid-turn disconnect.
 pub async fn run_p0_2(
     provider: AiProviderKind,
     target_lang: &str,
@@ -519,7 +518,6 @@ pub async fn run_p0_2(
 
     primary.close_connection(mgr.primary_conn_gen());
 
-    // Fault-injection verification against CoreStateMachine (TR22 / TR21)
     let mut sm = CoreStateMachine::new();
     let pf = PreflightInput {
         mic_permission_granted: true,
@@ -572,7 +570,7 @@ pub async fn run_p0_2(
     }))
 }
 
-/// P0-3: 7 billing baseline groups measuring per-connection PCM ms & `LiveUsageMetadata` per modality.
+/// Measures PCM duration per connection and `LiveUsageMetadata` per modality across seven billing groups.
 pub async fn run_p0_3(
     provider: AiProviderKind,
     target_lang: &str,
@@ -754,13 +752,12 @@ pub async fn run_p0_3(
     }))
 }
 
-/// P0-5: Rolling 300 ms pre-roll buffer probe (synthetic benchmark + optional real mic capture).
+/// Tests the 300 ms pre-roll buffer with synthetic audio or microphone input.
 pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value> {
     let mut cases = Vec::new();
     let sr = 16_000u32;
 
     if synthetic || capture_mic_secs.is_none() {
-        // Case 1: 100 ms quiet false tap
         let mut e = RollingPreRollEngine::new(PreRollConfig::default_16k());
         e.begin_press(1);
         let n1 = e.push_samples(&synthetic_f32_noise(sr, 100, 0.0015)).len();
@@ -771,7 +768,6 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
             "uplink_samples": f1.total_uplink_samples
         }));
 
-        // Case 2: 3 s pure silence
         let mut e = RollingPreRollEngine::new(PreRollConfig::default_16k());
         e.begin_press(2);
         for _ in 0..150 {
@@ -784,7 +780,6 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
             "uplink_samples": f2.total_uplink_samples
         }));
 
-        // Case 3: 2 s silence + soft 55 ms "Yes"
         let mut e = RollingPreRollEngine::new(PreRollConfig::default_16k());
         e.begin_press(3);
         let mut emitted = 0usize;
@@ -807,7 +802,6 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
             "uplink_samples": emitted
         }));
 
-        // Case 4: Single-frame mechanical keyclick impulse
         let mut e = RollingPreRollEngine::new(PreRollConfig::default_16k());
         e.begin_press(4);
         let mut click = synthetic_f32_noise(sr, 400, 0.001);
@@ -829,7 +823,6 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
             "uplink_samples": f4.total_uplink_samples
         }));
 
-        // Case 5: Trailing partial (< chunk_ms) chunk flush
         let mut e = RollingPreRollEngine::new(PreRollConfig::default_16k());
         e.begin_press(5);
         let speech = synthetic_f32_voice(sr, 220, 260.0, 0.15);
@@ -845,7 +838,6 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
             "uplink_samples": tot
         }));
 
-        // Case 6: Pre-press ambient audio isolation
         let mut e = RollingPreRollEngine::new(PreRollConfig::default_16k());
         let pre = e.push_samples(&synthetic_f32_voice(sr, 200, 300.0, 0.3));
         cases.push(json!({
@@ -922,8 +914,8 @@ pub fn run_p0_5(synthetic: bool, capture_mic_secs: Option<u64>) -> Result<Value>
     }))
 }
 
-/// P0-6: Half-open TCP blackhole detection, passthrough switch, 3-min clock drift stress,
-/// and concurrent lock-screen vs disconnect safety silence verification.
+/// Tests half-open connection detection, passthrough switching, three minutes of clock drift,
+/// and silence when the screen locks during a disconnect.
 pub async fn run_p0_6(mock_local: bool) -> Result<Value> {
     let url = spawn_local_mock(MockBehavior::HalfOpenBlackholeAfterSetup).await?;
     let cfg = AiClientConfig {
@@ -942,13 +934,12 @@ pub async fn run_p0_6(mock_local: bool) -> Result<Value> {
     let detect_ms = t_blackhole.elapsed().as_millis() as u64;
     let half_open_detected = matches!(ev, Some(TranslatorEvent::Disconnected { .. }));
 
-    // 3-minute equivalent clock-drift stress test (+100 ppm drift -> ~18 ms accumulated over 3 min)
+    // At 100 ppm, an uncorrected clock gains 18 ms in three minutes.
     let mut pt = PassthroughBuffer::new(48_000, 60, 400);
     let mut pi = ClockDriftController::new(50.0);
     let mut max_ratio_deviation = 0.0_f64;
     let mut queue_level_ms = 50.0_f64;
     for _ in 0..18_000 {
-        // 18,000 steps x 10 ms = 180 seconds (3 minutes)
         queue_level_ms += 0.001; // +100 ppm drift per 10 ms step
         let ratio = pi.update(queue_level_ms);
         queue_level_ms -= (ratio - 1.0) * 10.0;
@@ -959,7 +950,6 @@ pub async fn run_p0_6(mock_local: bool) -> Result<Value> {
     let forwarded = pt.drain_prebuffer_after(1010);
     let anti_reread_ok = forwarded.len() == 480;
 
-    // Concurrent lock screen vs disconnect -> must remain strictly silent (PassthroughIdle)
     let mut sm = CoreStateMachine::new();
     let pf = PreflightInput {
         mic_permission_granted: true,

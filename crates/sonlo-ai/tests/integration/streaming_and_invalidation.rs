@@ -11,7 +11,7 @@ use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 
 use crate::common::spawn_mock_ws_server;
 
-/// [TC-AI-002] [TR2] [TR20]
+/// [TC-AI-002]
 #[tokio::test]
 async fn auto_stream_end_and_stale_turn_invalidation_blocks_late_packets() {
     let url = spawn_mock_ws_server(|mut ws, _| async move {
@@ -68,7 +68,6 @@ async fn auto_stream_end_and_stale_turn_invalidation_blocks_late_packets() {
     client.send_pcm16_chunk(1, &[100_i16; 1600]).await.unwrap();
     client.end_turn(1).await.unwrap();
 
-    // TR20 Step 1: invalidate turn 1 before late packets arrive
     client.invalidate_turn(2, 1);
 
     let ev = client.recv_event().await.unwrap();
@@ -84,7 +83,7 @@ async fn auto_stream_end_and_stale_turn_invalidation_blocks_late_packets() {
     );
 }
 
-/// [TC-AI-021] [TR20]
+/// [TC-AI-021]
 #[tokio::test]
 async fn stale_start_turn_and_out_of_order_chunks_do_not_regress_turn_gen() {
     let url = spawn_mock_ws_server(|mut ws, _| async move {
@@ -95,8 +94,6 @@ async fn stale_start_turn_and_out_of_order_chunks_do_not_regress_turn_gen() {
         .await
         .unwrap();
 
-        // Expect ONLY one activityStart (for turn 2) and one audio chunk (for turn 2),
-        // followed by activityEnd (for turn 2). Stale turn 1 calls must not be sent.
         let m1: Value =
             serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert!(m1["realtimeInput"].get("activityStart").is_some());
@@ -131,7 +128,6 @@ async fn stale_start_turn_and_out_of_order_chunks_do_not_regress_turn_gen() {
         .unwrap();
     let _ = client.recv_event().await.unwrap();
 
-    // Invalidate turn 1, start turn 2, then attempt late turn 1 start/audio/end.
     client.invalidate_turn(21, 1);
     client.start_turn(2).await.unwrap();
     client.start_turn(1).await.unwrap();

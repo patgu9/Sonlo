@@ -12,7 +12,7 @@ use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 
 use crate::common::spawn_mock_ws_server;
 
-/// [TC-AI-005] [TR6] [TR22] [P0-2]
+/// [TC-AI-005]
 #[tokio::test]
 async fn go_away_and_candidate_manager_enforce_immediate_prewarm_and_retry_limit() {
     let url = spawn_mock_ws_server(|mut ws, _| async move {
@@ -84,7 +84,7 @@ async fn go_away_and_candidate_manager_enforce_immediate_prewarm_and_retry_limit
     );
 }
 
-/// [TC-AI-007] [TR10] [P0-6]
+/// [TC-AI-007]
 #[tokio::test]
 async fn half_open_blackhole_detected_by_heartbeat_pong_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -123,7 +123,7 @@ async fn half_open_blackhole_detected_by_heartbeat_pong_timeout() {
     );
 }
 
-/// [TC-AI-018] [TR10] [P0-6]
+/// [TC-AI-018]
 #[tokio::test]
 async fn half_open_watchdog_fires_under_saturated_outbound_audio_traffic() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -138,7 +138,7 @@ async fn half_open_watchdog_fires_under_saturated_outbound_audio_traffic() {
                 json!({"setupComplete": {}}).to_string().into(),
             ))
             .await;
-        // Stop reading completely (simulating blackhole with backpressure on client outbound queue).
+        // An open socket that never reads creates backpressure without signaling a disconnect.
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
 
@@ -153,7 +153,6 @@ async fn half_open_watchdog_fires_under_saturated_outbound_audio_traffic() {
         .unwrap();
     let _ = client.recv_event().await.unwrap();
 
-    // Flood outbound queue with large chunks while simultaneously awaiting disconnect.
     let mut rx = client.take_event_receiver().expect("event receiver");
     let flood = tokio::spawn(async move {
         let big_pcm = vec![123_i16; 16_000];
@@ -178,7 +177,6 @@ async fn half_open_watchdog_fires_under_saturated_outbound_audio_traffic() {
 /// [TC-AI-019] [Lifecycle]
 #[tokio::test]
 async fn dropping_client_or_event_receiver_closes_remote_websocket_promptly() {
-    // 1. Dropping AiLiveClient closes remote WebSocket promptly
     let (notify_drop, wait_drop) = tokio::sync::oneshot::channel::<()>();
     let url1 = spawn_mock_ws_server(move |mut ws, _| async move {
         let _setup = ws.next().await;
@@ -208,7 +206,6 @@ async fn dropping_client_or_event_receiver_closes_remote_websocket_promptly() {
         .expect("dropping AiLiveClient must close remote websocket promptly")
         .expect("server observed close");
 
-    // 2. Dropping taken event receiver closes remote WebSocket promptly even while client lives
     let (notify_rx_drop, wait_rx_drop) = tokio::sync::oneshot::channel::<()>();
     let url2 = spawn_mock_ws_server(move |mut ws, _| async move {
         let _setup = ws.next().await;
@@ -239,7 +236,6 @@ async fn dropping_client_or_event_receiver_closes_remote_websocket_promptly() {
         .expect("dropping event receiver must close remote websocket promptly")
         .expect("server observed close");
 
-    // 3. Explicit close_connection closes remote WebSocket promptly
     let (notify_close, wait_close) = tokio::sync::oneshot::channel::<()>();
     let url3 = spawn_mock_ws_server(move |mut ws, _| async move {
         let _setup = ws.next().await;

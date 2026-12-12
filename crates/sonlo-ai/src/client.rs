@@ -21,7 +21,7 @@ use sonlo_core::types::SessionUsageMetrics;
 use crate::protocol::{
     build_activity_end, build_activity_start, build_audio_stream_end, build_pcm16_audio_chunk,
     build_setup_message_with_options, parse_server_message, SourceLanguageSetupOptions,
-    DEFAULT_LIVE_TRANSLATE_MODEL,
+    TranslationPipeline, DEFAULT_LIVE_TRANSLATE_MODEL,
 };
 
 pub const DEFAULT_LIVE_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -155,6 +155,10 @@ impl AiProviderKind {
 pub enum AiError {
     #[error("unsupported AI provider '{0}' (expected one of: gemini, microsoft, openai, custom)")]
     UnsupportedProvider(String),
+    #[error(
+        "unsupported translation pipeline '{0}' (expected one of: live-prompt, live-translate)"
+    )]
+    UnsupportedPipeline(String),
     #[error("invalid endpoint URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
     #[error("invalid endpoint URL policy: {0}")]
@@ -203,6 +207,8 @@ impl SourceLangDeliveryMode {
 
 #[derive(Clone)]
 pub struct AiClientConfig {
+    pub pipeline: TranslationPipeline,
+    pub system_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model: String,
     pub endpoint_url: String,
@@ -243,6 +249,8 @@ fn redact_endpoint_url(raw: &str) -> String {
 impl std::fmt::Debug for AiClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiClientConfig")
+            .field("pipeline", &self.pipeline)
+            .field("system_prompt", &self.system_prompt)
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redact_endpoint_url(&self.endpoint_url))
@@ -261,12 +269,31 @@ impl std::fmt::Debug for AiClientConfig {
 }
 
 impl AiClientConfig {
+    pub fn for_pipeline(
+        _pipeline: TranslationPipeline,
+        target_language: impl Into<String>,
+        endpointing_mode: EndpointingMode,
+    ) -> Self {
+        Self::production(target_language, endpointing_mode)
+    }
+
+    pub fn local_mock_for_pipeline(
+        _pipeline: TranslationPipeline,
+        endpoint_url: impl Into<String>,
+        target_language: impl Into<String>,
+        endpointing_mode: EndpointingMode,
+    ) -> Self {
+        Self::local_mock(endpoint_url, target_language, endpointing_mode)
+    }
+
     pub fn production(
         target_language: impl Into<String>,
         endpointing_mode: EndpointingMode,
     ) -> Self {
         Self {
             provider: AiProviderKind::default(),
+            pipeline: TranslationPipeline::LiveTranslate,
+            system_prompt: None,
             model: DEFAULT_LIVE_TRANSLATE_MODEL.to_string(),
             endpoint_url: DEFAULT_LIVE_WS_URL.to_string(),
             target_language: target_language.into(),
@@ -286,6 +313,8 @@ impl AiClientConfig {
     ) -> Self {
         Self {
             provider: AiProviderKind::CustomLiveWs,
+            pipeline: TranslationPipeline::LiveTranslate,
+            system_prompt: None,
             model: DEFAULT_LIVE_TRANSLATE_MODEL.to_string(),
             endpoint_url: endpoint_url.into(),
             target_language: target_language.into(),

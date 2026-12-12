@@ -75,6 +75,10 @@ pub struct FfiPreflightReport {
 /// API keys are passed separately as `Zeroizing<String>` to prevent accidental serialization or logging.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiSessionConfig {
+    #[serde(default)]
+    pub pipeline: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
     pub provider: String,
     pub model: Option<String>,
     pub endpoint_url: Option<String>,
@@ -90,6 +94,8 @@ impl fmt::Debug for FfiSessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
         f.debug_struct("FfiSessionConfig")
+            .field("pipeline", &self.pipeline)
+            .field("system_prompt", &self.system_prompt)
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redacted_endpoint)

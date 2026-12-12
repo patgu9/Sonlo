@@ -116,6 +116,11 @@ pub fn normalize_language_code(code: &str) -> Option<&'static str> {
         .map(|(c, _)| *c)
 }
 
+/// Returns the display name of a supported BCP-47 language code.
+pub fn language_display_name(_code: &str) -> Option<&'static str> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

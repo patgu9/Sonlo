@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use sonlo_ai::client::{resolve_provider_endpoint_url, AiProviderKind};
 use sonlo_ai::credentials::resolve_setting;
-use sonlo_ai::protocol::DEFAULT_LIVE_TRANSLATE_MODEL;
+use sonlo_ai::{TranslationPipeline, DEFAULT_LIVE_TRANSLATE_MODEL};
 use sonlo_audio::capture::AecConfig;
 pub use sonlo_runtime::PttInputMode;
 use sonlo_runtime::{
@@ -26,6 +26,8 @@ use crate::terminal::{
 
 #[derive(Clone)]
 pub struct PttCliOptions {
+    pub pipeline: TranslationPipeline,
+    pub system_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model: Option<String>,
     pub endpoint_url: Option<String>,
@@ -48,6 +50,8 @@ impl fmt::Debug for PttCliOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
         f.debug_struct("PttCliOptions")
+            .field("pipeline", &self.pipeline)
+            .field("system_prompt", &self.system_prompt)
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redacted_endpoint)
@@ -348,6 +352,8 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     };
 
     let session_cfg = SessionConfig {
+        pipeline: opts.pipeline,
+        system_prompt: opts.system_prompt,
         provider: opts.provider,
         model_id,
         endpoint_url,
@@ -390,6 +396,8 @@ mod tests {
     #[test]
     fn ptt_cli_options_debug_redacts_endpoint_url() {
         let opts = PttCliOptions {
+            pipeline: TranslationPipeline::LiveTranslate,
+            system_prompt: None,
             provider: AiProviderKind::CustomLiveWs,
             model: Some("live-model".into()),
             endpoint_url: Some(

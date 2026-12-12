@@ -280,6 +280,8 @@ impl NativeAppEngine {
         };
 
         let session_cfg = SessionConfig {
+            pipeline: sonlo_ai::TranslationPipeline::LiveTranslate,
+            system_prompt: None,
             provider,
             model_id: config
                 .model

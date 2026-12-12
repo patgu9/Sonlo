@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use sonlo_ai::client::{AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode};
+use sonlo_ai::TranslationPipeline;
 use sonlo_audio::capture::{AecConfig, PhysicalMicCapture};
 use sonlo_audio::cutoff::OrderedTurnAudioQueue;
 use sonlo_audio::devices::{enumerate_cpal_input_devices, qualify_input_devices};
@@ -91,6 +92,8 @@ pub enum SessionInputSource {
 /// Runtime configuration for [`run_session`].
 #[derive(Clone)]
 pub struct SessionConfig {
+    pub pipeline: TranslationPipeline,
+    pub system_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub endpoint_url: String,
@@ -111,6 +114,8 @@ pub struct SessionConfig {
 impl fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionConfig")
+            .field("pipeline", &self.pipeline)
+            .field("system_prompt", &self.system_prompt)
             .field("provider", &self.provider)
             .field("model_id", &self.model_id)
             .field("endpoint_url", &"<configured>")
@@ -146,6 +151,7 @@ pub enum SessionCommand {
 /// Startup metadata emitted once the initial live connection completes setup.
 #[derive(Debug, Clone)]
 pub struct SessionStartupInfo {
+    pub pipeline: TranslationPipeline,
     pub provider: AiProviderKind,
     pub credential_source: String,
     pub model_id: String,
@@ -406,6 +412,7 @@ impl fmt::Debug for SessionEvent {
 /// Structured summary produced when [`run_session`] finishes cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReport {
+    pub pipeline: String,
     pub mock_local: bool,
     pub provider: String,
     pub credential_source: String,
@@ -857,6 +864,7 @@ where
     let mut input_mode = config.mode;
     let telemetry = mic_capture.as_ref().map(PhysicalMicCapture::telemetry);
     on_event(SessionEvent::StartupReady(SessionStartupInfo {
+        pipeline: config.pipeline,
         provider: config.provider,
         credential_source: config.credential_source.clone(),
         model_id: config.model_id.clone(),
@@ -1961,6 +1969,7 @@ where
     });
 
     Ok(SessionReport {
+        pipeline: String::new(),
         mock_local: config.mock_local,
         provider: if config.mock_local {
             "local-mock".into()

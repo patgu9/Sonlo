@@ -1,6 +1,9 @@
 //! Sonlo AI live bidirectional WebSocket protocol builders & parsers (TR2 / TR1).
 
+use std::fmt;
 use std::time::Duration;
+
+use crate::client::AiError;
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -10,6 +13,73 @@ use sonlo_core::types::ModalityTokenCount;
 
 /// Default wire model identifier used by Sonlo AI live translation sessions.
 pub const DEFAULT_LIVE_TRANSLATE_MODEL: &str = "models/gemini-4-live-translate";
+
+pub const DEFAULT_LIVE_PROMPT_MODEL: &str = "models/gemini-4-live";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TranslationPipeline {
+    LiveTranslate,
+    #[default]
+    LivePrompt,
+}
+
+impl TranslationPipeline {
+    pub const ALL: &'static [Self] = &[Self::LiveTranslate, Self::LivePrompt];
+
+    pub fn as_str(self) -> &'static str {
+        ""
+    }
+
+    pub fn display_name(self) -> &'static str {
+        ""
+    }
+
+    pub fn parse(name: &str) -> Result<Self, AiError> {
+        Err(AiError::UnsupportedPipeline(name.to_string()))
+    }
+
+    pub fn default_model(self) -> &'static str {
+        DEFAULT_LIVE_TRANSLATE_MODEL
+    }
+
+    pub fn default_endpointing_mode(self) -> EndpointingMode {
+        EndpointingMode::AutomaticWithStreamEnd
+    }
+
+    pub fn requires_tail_silence_flush(self) -> bool {
+        true
+    }
+}
+
+pub fn build_live_prompt_system_instruction(
+    _target_language_code: &str,
+    _source_language_code: Option<&str>,
+) -> String {
+    String::new()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SetupMessageRequest<'a> {
+    pub pipeline: TranslationPipeline,
+    pub model_id: &'a str,
+    pub target_language_code: &'a str,
+    pub endpointing_mode: EndpointingMode,
+    pub enable_session_resumption: bool,
+    pub resumption_handle: Option<&'a str>,
+    pub source_opts: SourceLanguageSetupOptions<'a>,
+    pub custom_system_instruction: Option<&'a str>,
+}
+
+impl fmt::Debug for SetupMessageRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupMessageRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn build_setup_message_from_request(_req: &SetupMessageRequest<'_>) -> Value {
+    Value::Null
+}
 
 /// Builds the `setup` JSON payload strictly following tech-design.md §4.3 & TR2:
 /// - Model: `DEFAULT_LIVE_TRANSLATE_MODEL`

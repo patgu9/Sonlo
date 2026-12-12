@@ -19,6 +19,8 @@ pub use credentials::{
     LEGACY_GENERIC_API_KEY_ENV,
 };
 pub use protocol::{
-    build_setup_message, build_setup_message_for_model, build_setup_message_with_options,
-    normalize_source_language_hint, SourceLanguageSetupOptions, DEFAULT_LIVE_TRANSLATE_MODEL,
+    build_live_prompt_system_instruction, build_setup_message, build_setup_message_for_model,
+    build_setup_message_from_request, build_setup_message_with_options,
+    normalize_source_language_hint, SetupMessageRequest, SourceLanguageSetupOptions,
+    TranslationPipeline, DEFAULT_LIVE_PROMPT_MODEL, DEFAULT_LIVE_TRANSLATE_MODEL,
 };

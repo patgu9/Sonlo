@@ -201,6 +201,8 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
 
     let sink = Arc::new(RecordingSink::new());
     let cfg = FfiSessionConfig {
+        pipeline: None,
+        system_prompt: None,
         provider: "custom".into(),
         model: Some("mock-live-model".into()),
         endpoint_url: Some(url),
@@ -346,6 +348,8 @@ async fn spawn_rejecting_ws_server() -> String {
 
 fn mock_ffi_config(url: String) -> FfiSessionConfig {
     FfiSessionConfig {
+        pipeline: None,
+        system_prompt: None,
         provider: "custom".into(),
         model: Some("mock-live-model".into()),
         endpoint_url: Some(url),
@@ -585,6 +589,8 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
 #[test]
 fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {
+        pipeline: None,
+        system_prompt: None,
         provider: "custom".into(),
         model: Some("live-model".into()),
         endpoint_url: Some("wss://proxy.example.invalid/ws?api_key=super-secret-token-9876".into()),

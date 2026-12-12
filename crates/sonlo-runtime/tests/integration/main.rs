@@ -136,6 +136,8 @@ fn mock_session_config(
 ) -> SessionConfig {
     SessionConfig {
         provider: AiProviderKind::CustomLiveWs,
+        pipeline: sonlo_ai::TranslationPipeline::LiveTranslate,
+        system_prompt: None,
         model_id: "mock-live-model".into(),
         endpoint_url,
         api_key: Zeroizing::new("mock-local-key".into()),

@@ -27,6 +27,15 @@ enum Commands {
     /// P0-1: Endpointing mode comparison (activityStart/End vs audioStreamEnd), voiceprint & echo.
     #[command(name = "p0-1")]
     P01 {
+        /// Translator pipeline (honors `SONLO_AI_PIPELINE`, defaults to live-prompt).
+        #[arg(long, value_name = "live-prompt|live-translate")]
+        pipeline: Option<String>,
+        /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
+        #[arg(long, value_name = "TEXT")]
+        system_prompt: Option<String>,
+        /// Live AI model identifier (honors `SONLO_AI_MODEL`).
+        #[arg(long)]
+        model: Option<String>,
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
         #[arg(long)]
         provider: Option<String>,
@@ -120,6 +129,12 @@ enum Commands {
     /// Full-chain interactive & signal-driven Push-to-Talk simulator (Spacebar / SIGUSR1 / SIGUSR2).
     #[command(name = "ptt")]
     Ptt {
+        /// Translator pipeline (honors `SONLO_AI_PIPELINE`, defaults to live-prompt).
+        #[arg(long, value_name = "live-prompt|live-translate")]
+        pipeline: Option<String>,
+        /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
+        #[arg(long, value_name = "TEXT")]
+        system_prompt: Option<String>,
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
         #[arg(long)]
         provider: Option<String>,
@@ -202,6 +217,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let report = match cli.command {
         Commands::P01 {
+            pipeline: _,
+            system_prompt: _,
+            model: _,
             provider,
             target_lang,
             wav_in,
@@ -275,6 +293,8 @@ async fn main() -> Result<()> {
         Commands::Devices => probes::run_devices()?,
         Commands::Providers { env_file } => probes::run_providers(env_file.as_ref())?,
         Commands::Ptt {
+            pipeline: _,
+            system_prompt: _,
             provider,
             model,
             endpoint_url,
@@ -319,6 +339,8 @@ async fn main() -> Result<()> {
                 advanced_ducking: !no_advanced_ducking,
             };
             ptt::run_ptt_simulation(ptt::PttCliOptions {
+                pipeline: sonlo_ai::TranslationPipeline::LiveTranslate,
+                system_prompt: None,
                 provider: provider_kind,
                 model,
                 endpoint_url,

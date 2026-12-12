@@ -255,6 +255,7 @@ impl CallbackUnderrunPuller {
         } else {
             if boundary_underrun {
                 underruns.fetch_add(1, Ordering::Relaxed);
+                self.state.recovery_gap = Some(0);
             }
             if was_primed {
                 self.start_fade_out();

@@ -980,6 +980,44 @@ mod tests {
         );
     }
 
+    /// [TC-AI-046] An unmatched opener stays literal without hiding the next tag.
+    #[test]
+    fn live_prompt_unclosed_opener_preserves_text_and_expands_next_tag() {
+        let params = LivePromptParams {
+            target_language_code: "en",
+            source_language_code: None,
+            terms_prompt: None,
+        };
+        for (template, expected) in [
+            (
+                "Keep {{literal and translate into {{to}}.",
+                "Keep {{literal and translate into English (en).",
+            ),
+            ("{{ {{to}} }}", "{{ English (en) }}"),
+            ("Keep {{raw and {{to}}", "Keep {{raw and English (en)"),
+        ] {
+            assert_eq!(render_live_prompt_template(template, &params), expected);
+        }
+    }
+
+    /// [TC-AI-047] An empty rendered override retains the interpreter and source hint.
+    #[test]
+    fn live_prompt_setup_empty_render_uses_default_instruction() {
+        let request = SetupMessageRequest {
+            custom_system_instruction: Some("{{terms_prompt}}"),
+            terms_prompt: None,
+            ..prompt_request()
+        };
+        let payload = build_setup_message_from_request(&request);
+        let text = payload["setup"]["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .expect("interpreter");
+        assert!(!text.is_empty());
+        assert!(text.contains("real-time speech interpreter and transcriber"));
+        assert!(text.contains("English (United Kingdom) (en-GB)"));
+        assert!(text.contains("The speaker is speaking Mandarin Chinese (zh-CN)."));
+    }
+
     /// [TC-AI-045] Tokens in a value cannot consume the glossary or change the source.
     #[test]
     fn live_prompt_unknown_language_tokens_remain_literal_and_terms_append() {

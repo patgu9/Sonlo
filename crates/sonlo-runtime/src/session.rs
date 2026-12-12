@@ -559,7 +559,6 @@ impl TurnSession {
         self.conn_gen = Some(conn_gen);
         self.connected_at = Some(connected_at);
         self.client = Some(client);
-        // Buffered chunks already passed speech detection and were recorded on capture.
         while let Some(chunk) = self.pending_uplink.pop_front() {
             if !self.send_or_buffer_pcm16(chunk, false).await {
                 return false;

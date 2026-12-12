@@ -184,7 +184,6 @@ async fn live_prompt_silent_tap_reuses_socket_and_ends_next_speech_immediately()
         }
         _ => {}
     });
-    // Only complete the original handshake. A replacement cannot carry the second press.
     let peer = async {
         let (stream, _) = listener.accept().await.expect("first socket");
         let mut ws = tokio_tungstenite::accept_async(stream)

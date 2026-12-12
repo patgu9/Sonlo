@@ -20,7 +20,6 @@ use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
 
 use crate::common::spawn_mock_ws_server;
 
-/// Loopback peer accepts promptless connections so an unsafe fallback is observable.
 async fn prompt_handshake(
     reject_instruction: bool,
     source: Option<&str>,

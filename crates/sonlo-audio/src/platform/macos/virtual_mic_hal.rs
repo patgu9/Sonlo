@@ -1,5 +1,5 @@
 //! macOS `CoreAudio` HAL virtual microphone driver inspection, loopback verification, and
-//! hidden writer `IOProc` streaming (`P0-4` / `TR24`).
+//! hidden writer `IOProc` streaming.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -615,7 +615,6 @@ pub(crate) fn run_loopback(
         .play()
         .map_err(|e| SonloError::Audio(format!("virtual mic stream play failed: {e}")))?;
 
-    // Open and start the hidden write endpoint directly via CoreAudio AudioDeviceID (TR24).
     let writer_ctx = Box::new(WriterCtx {
         samples: write_samples,
         cursor: AtomicUsize::new(0),
@@ -1043,7 +1042,7 @@ mod tests {
         }
     }
 
-    /// [TC-AUD-055] [HAL `IOProc` Paced Playback Both Layouts]
+    /// [TC-AUD-055]
     #[test]
     fn stream_writer_io_proc_eliminates_paced_stutter_across_both_buffer_layouts() {
         for non_interleaved in [false, true] {
@@ -1111,7 +1110,7 @@ mod tests {
         }
     }
 
-    /// [TC-AUD-056] [HAL `IOProc` Flush Epoch Cutoff]
+    /// [TC-AUD-056]
     #[test]
     fn stream_writer_io_proc_flush_epoch_cutoff_clears_state_without_replay() {
         let (mut prod, mut ctx) = test_ctx(16_384);

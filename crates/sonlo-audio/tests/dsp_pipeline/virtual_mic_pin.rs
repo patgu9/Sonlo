@@ -8,7 +8,7 @@ fn fourcc(code: [u8; 4]) -> u32 {
     u32::from_be_bytes(code)
 }
 
-/// [TC-AUD-043] [Virtual Mic Sink-Only Pin]
+/// [TC-AUD-043]
 #[test]
 fn streaming_virtual_mic_sink_only_resamples_pauses_and_flushes_cleanly() {
     let manifest = load_device_manifest().expect("device manifest loads");
@@ -66,7 +66,7 @@ fn streaming_virtual_mic_sink_only_resamples_pauses_and_flushes_cleanly() {
     assert_eq!(final_stats.loopback_peak, 0.0);
 }
 
-/// [TC-AUD-044] [Jitter Gate 48k Pin]
+/// [TC-AUD-044]
 #[test]
 fn jitter_playback_gate_48k_pins_onset_rebuffer_draining_and_reset() {
     let mut gate = JitterPlaybackGate::for_sample_rate(48_000);
@@ -107,7 +107,7 @@ fn jitter_playback_gate_48k_pins_onset_rebuffer_draining_and_reset() {
     assert!(gate.is_primed());
 }
 
-/// [TC-AUD-045] [Resampler & PCM16 Math Pin]
+/// [TC-AUD-045]
 #[test]
 fn linear_resampler_and_pcm16_conversion_pin_exact_boundary_outputs() {
     assert!(pcm16_to_f32(&[]).is_empty());
@@ -139,7 +139,7 @@ fn linear_resampler_and_pcm16_conversion_pin_exact_boundary_outputs() {
     }
 }
 
-/// [TC-AUD-046] [Output Route Classification Pin]
+/// [TC-AUD-046]
 #[test]
 fn classify_output_route_pins_macos_fourcc_and_fallback_name_keywords() {
     use OutputRouteKind::{BuiltInSpeaker, ExternalSpeaker, Headphones, Unknown, Virtual};

@@ -1,5 +1,4 @@
-//! Rolling 300 ms pre-roll buffer, impulse-rejecting speech onset detector, and sample-watermark
-//! release serializer (P0-5 / TR7 / TR23).
+//! Rolling 300 ms pre-roll with impulse rejection and a sample limit at release.
 
 use std::collections::VecDeque;
 
@@ -23,10 +22,10 @@ impl PreRollConfig {
         Self {
             sample_rate: 16_000,
             preroll_ms: 300,
-            chunk_ms: 40, // 40 ms (640 samples @ 16 kHz), aligned with 20 ms tick & resampler block
+            chunk_ms: 40, // Align chunks with the 20 ms tick and resampler blocks.
             frame_ms: 10,
             speech_rms_threshold: 0.015,
-            min_active_frames: 3, // 30 ms consecutive activity -> rejects 2-4 ms keyclicks, preserves 55 ms "Yes"!
+            min_active_frames: 3,
             noise_floor_multiplier: 3.5,
         }
     }
@@ -103,8 +102,7 @@ impl RollingPreRollEngine {
         matches!(self.state, PressState::Streaming { .. })
     }
 
-    /// Starts a fresh PTT press. Strictly isolates audio so pre-press ambient frames never enter
-    /// the rolling pre-roll buffer (TR7 / TR23).
+    /// Starts a new press with no audio from before the press.
     pub fn begin_press(&mut self, press_id: u64) {
         self.state = PressState::Buffering { press_id };
         self.preroll_ring.clear();
@@ -171,14 +169,13 @@ impl RollingPreRollEngine {
     }
 
     /// Serializes release at `release_cap_seq`, running a final detector check on any partial frame
-    /// and flushing trailing partial (`< chunk_ms`) PCM samples if speech was confirmed (TR7 / TR23).
+    /// and flushing any partial PCM chunk if speech was confirmed.
     pub fn finish_press(&mut self, release_cap_seq: u64) -> FinishPressResult {
         let press_id = match self.state {
             PressState::Idle => 0,
             PressState::Buffering { press_id } | PressState::Streaming { press_id } => press_id,
         };
 
-        // Final detector pass on any trailing partial frame before declaring silent discard
         if matches!(self.state, PressState::Buffering { .. }) && !self.detector_accum.is_empty() {
             if self.evaluate_detector_frame() {
                 self.state = PressState::Streaming { press_id };
@@ -232,16 +229,13 @@ impl RollingPreRollEngine {
             .iter()
             .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
 
-        // Reject sharp sub-frame impulses (mechanical keyclicks have very high crest factor
-        // concentrated in <= 2 ms, whereas voiced/fricative speech sustains across multiple frames).
+        // A short key click can have a high peak relative to its frame RMS.
         let crest = if rms > 1e-6 { peak / rms } else { 0.0 };
         let dynamic_thresh = self
             .cfg
             .speech_rms_threshold
             .max(self.noise_floor_rms * self.cfg.noise_floor_multiplier);
 
-        // An isolated huge-crest click (> 4.5x crest with short duration) does not count as speech
-        // unless sustained across `min_active_frames` consecutive 10 ms frames.
         let is_active = rms >= dynamic_thresh && crest < 8.0;
 
         if is_active {
@@ -249,7 +243,6 @@ impl RollingPreRollEngine {
             self.consecutive_active_frames >= self.cfg.min_active_frames
         } else {
             self.consecutive_active_frames = 0;
-            // Slowly adapt ambient noise floor on quiet frames
             if rms < self.cfg.speech_rms_threshold {
                 self.noise_floor_rms = self.noise_floor_rms * 0.92 + rms * 0.08;
             }

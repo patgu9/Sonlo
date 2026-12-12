@@ -1,4 +1,4 @@
-//! Virtual microphone driver verification (`P0-4` / `TR24`), loopback self-test,
+//! Virtual microphone driver verification, loopback self-test,
 //! test-mode speaker monitoring, and continuous streaming output pipeline.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -142,13 +142,11 @@ pub struct StreamingPipelineStats {
     pub loopback_peak: f32,
 }
 
-/// Real-time continuous streaming output pipeline for interactive CLI PTT simulation and Phase 1:
-/// - Streams 24 kHz translated PCM (or 48 kHz passthrough PCM) into hidden `Sonlo Virtual Mic Writer`
-///   via a stateful anti-aliased `StreamingMonoResampler` and 120 ms `JitterPlaybackGate` pre-buffer
-/// - Optionally captures loopback audio from visible read-only `Sonlo Virtual Mic` and monitors it
-///   live on the default speakers (`monitor_speakers = true`) via lock-free SPSC rings + background
-///   anti-aliased resampler pump thread (zero mutex locks / zero resampling in RT callbacks)
-/// - Supports instant safety cutoff (`flush_barge_in`) and zero-cutoff tail draining.
+/// Streams 24 kHz translated PCM or 48 kHz passthrough PCM to the hidden virtual mic writer
+/// with stateful resampling and a 120 ms jitter pre-buffer. Playback can drain or stop
+/// immediately via `flush_barge_in`.
+/// Optional speaker monitoring reads the visible microphone through lock-free SPSC rings.
+/// A background thread resamples the monitor audio to keep locks and resampling out of callbacks.
 pub struct StreamingVirtualMicPipeline {
     route: String,
     output_sample_rate: u32,
@@ -178,8 +176,7 @@ impl Drop for StreamingVirtualMicPipeline {
     }
 }
 
-// `cpal::Stream` is `!Send` on some platforms, so we keep `StreamingVirtualMicPipeline`
-// owned by the CLI main thread / dedicated audio thread; `push_*` can be called via handle.
+// Keep the pipeline on its owning thread because `cpal::Stream` can be `!Send`.
 impl StreamingVirtualMicPipeline {
     pub fn start(
         manifest: &DeviceManifest,
@@ -458,7 +455,6 @@ impl StreamingVirtualMicPipeline {
             });
         }
 
-        // Fallback when virtual mic driver is unavailable: direct speakers if monitor_speakers=true.
         if monitor_speakers {
             if let Some(spk) = platform::with_cpal_host(|host| host.default_output_device())? {
                 let spk_cfg = spk
@@ -565,8 +561,7 @@ impl StreamingVirtualMicPipeline {
         if samples.is_empty() {
             return;
         }
-        // Capture flush epoch BEFORE resampling so any concurrent `flush_barge_in` invalidates
-        // this in-flight resampled chunk before it can be pushed into `out_prod`.
+        // Read the epoch before resampling so a concurrent cutoff invalidates this chunk.
         let epoch = self.flush_epoch.load(Ordering::Acquire);
         let resampled = if src_rate == self.output_sample_rate {
             samples.to_vec()
@@ -589,8 +584,7 @@ impl StreamingVirtualMicPipeline {
                 if self.flush_epoch.load(Ordering::Acquire) != epoch {
                     return;
                 }
-                // Active audio is streaming: keep jitter gate armed for cold starts (does not
-                // pause already-primed playback).
+                // Leaving drain mode restores the startup threshold without pausing primed playback.
                 self.turn_draining.store(false, Ordering::Release);
                 self.pushed_samples
                     .fetch_add(resampled.len(), Ordering::Relaxed);
@@ -611,8 +605,7 @@ impl StreamingVirtualMicPipeline {
         self.turn_draining.store(true, Ordering::Release);
     }
 
-    /// Flushes residual resampler tail at turn boundary and appends a short silence separator
-    /// (in ms) into the FIFO output buffer so sequential turns sound natural and crisp.
+    /// Flushes the resampler tail and queues `pause_ms` of silence between turns.
     pub fn finish_turn_boundary(&self, pause_ms: u32) {
         let epoch = self.flush_epoch.load(Ordering::Acquire);
         let mut flushed = Vec::new();
@@ -637,7 +630,6 @@ impl StreamingVirtualMicPipeline {
                         let _ = guard.try_push(0.0);
                     }
                 }
-                // Release jitter pre-buffer immediately in case this was a short utterance (<120 ms).
                 self.turn_draining.store(true, Ordering::Release);
             }
         } else if self.flush_epoch.load(Ordering::Acquire) == epoch {
@@ -648,10 +640,9 @@ impl StreamingVirtualMicPipeline {
         }
     }
 
-    /// Instant safety cutoff (TR19): bumps monotonic `flush_epoch` while serialized against
-    /// `out_prod` so EVERY output consumer (HAL writer, speaker monitor, direct speaker fallback)
-    /// independently discards queued audio and no in-flight `push_f32_mono` / `finish_turn_boundary`
-    /// can race stale samples into the ring after the cutoff.
+    /// Advances `flush_epoch` under the output producer lock. Each output consumer
+    /// discards queued audio independently. In-flight pushes and turn boundaries check
+    /// the epoch under the same lock before queuing samples.
     pub fn flush_barge_in(&self) {
         if let Ok(mut rs_guard) = self.out_resampler.lock() {
             if let Some(rs) = rs_guard.as_mut() {
@@ -669,7 +660,7 @@ impl StreamingVirtualMicPipeline {
         self.flush_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Non-blocking query of remaining queued samples across HAL writer and speaker monitor.
+    /// Counts queued output and monitor samples. Reading the output queue takes its producer lock.
     pub fn pending_output_samples(&self) -> usize {
         let out_rem = self
             .out_prod
@@ -680,12 +671,12 @@ impl StreamingVirtualMicPipeline {
         out_rem + mon_rem
     }
 
-    /// Non-blocking check whether both virtual mic writer and speaker monitor rings are empty.
+    /// Checks both queues for pending samples via `pending_output_samples`.
     pub fn is_drained(&self) -> bool {
         self.pending_output_samples() == 0
     }
 
-    /// Waits for output and speaker monitor ring buffers to drain completely before stopping a turn.
+    /// Waits up to `max_wait` for both queues to drain before the hardware playback margin.
     pub fn wait_for_drain(&self, max_wait: Duration) {
         self.mark_turn_draining();
         let start = std::time::Instant::now();

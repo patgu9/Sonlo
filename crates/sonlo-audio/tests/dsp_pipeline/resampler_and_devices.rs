@@ -7,7 +7,7 @@ use sonlo_audio::devices::{
 use sonlo_audio::manifest::load_device_manifest;
 use sonlo_audio::resampler::StreamingMonoResampler;
 
-/// [TC-AUD-013] [Anti-Aliasing Resampler]
+/// [TC-AUD-013]
 #[test]
 fn resampler_48k_to_16k_attenuates_aliasing_and_preserves_odd_callback_continuity() {
     let n_48k = 48_000 / 2;
@@ -49,7 +49,7 @@ fn resampler_48k_to_16k_attenuates_aliasing_and_preserves_odd_callback_continuit
     );
 }
 
-/// [TC-AUD-014] [TR11] [TR24] [TR27] [F1-AC1] [F1-AC2]
+/// [TC-AUD-014]
 #[test]
 fn device_manifest_excludes_self_mirror_and_aggregate_loopback_and_picks_ch0() {
     let manifest = load_device_manifest().expect("mock-manifest or generated manifest loads");

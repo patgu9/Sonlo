@@ -1,5 +1,4 @@
-//! Audio device qualification, Aggregate Device recursive anti-loopback check,
-//! deterministic channel-0 extraction, input enumeration (TR11 / P0-5), and output routes.
+//! Input enumeration, recursive loopback detection, channel-zero extraction, and output routing.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -146,8 +145,7 @@ fn contains_sonlo_recursive(
     false
 }
 
-/// Filters eligible physical microphones, excluding Sonlo main/mirror/box/model devices AND
-/// recursively blocking any Aggregate Device containing a Sonlo sub-device (TR11).
+/// Excludes Sonlo devices and any aggregate that contains one, even through nested aggregates.
 pub fn qualify_input_devices(
     devices: &[AudioDeviceInfo],
     manifest: &DeviceManifest,
@@ -189,7 +187,7 @@ pub fn qualify_input_devices(
     }
 }
 
-/// Deterministic channel-0 mono extraction (avoids out-of-phase stereo cancellation, TR11).
+/// Uses only channel zero to avoid cancellation when stereo channels are out of phase.
 pub fn extract_channel_zero(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
         return interleaved.to_vec();
@@ -197,10 +195,8 @@ pub fn extract_channel_zero(interleaved: &[f32], channels: usize) -> Vec<f32> {
     interleaved.iter().step_by(channels).copied().collect()
 }
 
-/// Enumerates system input devices:
-/// - On macOS: queries `CoreAudio` HAL directly so real device UIDs, Aggregate Device transport
-///   type, and sub-device UID trees are populated for TR11 recursive loopback protection.
-/// - On other platforms: falls back to `cpal`.
+/// Enumerates inputs through the macOS Core Audio HAL to obtain device UIDs, transport
+/// types, and aggregate membership for loopback checks. Other platforms use `cpal`.
 pub fn enumerate_cpal_input_devices() -> Vec<AudioDeviceInfo> {
     crate::platform::enumerate_input_devices()
 }
@@ -232,12 +228,11 @@ mod tests {
         }
     }
 
-    /// [TC-AUD-004] [TR11] [F1-AC2]
+    /// [TC-AUD-004]
     #[test]
     fn qualify_devices_blocks_self_default_nested_and_cyclic_aggregates_and_extracts_ch0() {
         let manifest = test_manifest();
 
-        // 1. Default input points directly to Sonlo Virtual Mic -> DefaultPointsToSelfVirtualMic
         let direct_self = vec![
             AudioDeviceInfo {
                 uid: "BuiltInMic".into(),
@@ -263,7 +258,6 @@ mod tests {
             })
         );
 
-        // 2. Two-level nested Aggregate Device + cyclic Aggregate Device terminate safely
         let nested_and_cyclic = vec![
             AudioDeviceInfo {
                 uid: "OuterAgg".into(),
@@ -301,14 +295,12 @@ mod tests {
                 device_uid: "OuterAgg".into(),
             })
         );
-        // OuterAgg and InnerAgg excluded; clean cyclic pair terminates without stack overflow
         assert!(!q2
             .physical_mics
             .iter()
             .any(|d| d.uid == "OuterAgg" || d.uid == "InnerAgg"));
         assert_eq!(q2.physical_mics.len(), 2);
 
-        // 3. extract_channel_zero across mono (1ch), stereo (2ch), and quad (4ch)
         assert_eq!(extract_channel_zero(&[0.1, 0.2], 1), vec![0.1, 0.2]);
         assert_eq!(
             extract_channel_zero(&[0.5, -0.5, 0.3, -0.3], 2),

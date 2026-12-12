@@ -3,7 +3,7 @@ use std::time::Duration;
 use sonlo_audio::cutoff::{DownlinkPipeline, OrderedTurnAudioQueue, TailEndCheck, TailState};
 use sonlo_audio::virtual_mic::JitterPlaybackGate;
 
-/// [TC-AUD-010] [TR3] [TR20]
+/// [TC-AUD-010]
 #[test]
 fn upstream_first_barge_in_discards_inflight_and_queued_old_chunks_and_resets_dsp() {
     let mut pipe = DownlinkPipeline::new(24_000, 48_000, 2048);
@@ -39,7 +39,7 @@ fn upstream_first_barge_in_discards_inflight_and_queued_old_chunks_and_resets_ds
     );
 }
 
-/// [TC-AUD-010] [TR20]
+/// [TC-AUD-010]
 #[test]
 fn tail_render_confirmation_and_dual_timeout_guards() {
     let mut pipe = DownlinkPipeline::new(24_000, 48_000, 8192);
@@ -106,7 +106,7 @@ fn tail_render_confirmation_and_dual_timeout_guards() {
     );
 }
 
-/// [TC-AUD-011] [F3-AC4] [TR20]
+/// [TC-AUD-011]
 #[test]
 fn ordered_turn_queue_preserves_fifo_supports_cancel_turn_and_out_of_order_completion() {
     let mut q = OrderedTurnAudioQueue::new();
@@ -128,7 +128,6 @@ fn ordered_turn_queue_preserves_fifo_supports_cancel_turn_and_out_of_order_compl
     assert!(q.mark_turn_complete(2).is_empty());
     assert!(q.is_empty());
 
-    // cancel_turn on head unblocks buffered next turn immediately; cancel_turn on non-head leaves head untouched.
     q.enqueue_turn(10);
     q.enqueue_turn(11);
     q.enqueue_turn(12);
@@ -143,7 +142,6 @@ fn ordered_turn_queue_preserves_fifo_supports_cancel_turn_and_out_of_order_compl
     q.clear_all();
     assert!(q.is_empty());
 
-    // Out-of-order completion: Turn 6 finishes before Turn 5
     q.enqueue_turn(5);
     q.enqueue_turn(6);
     assert_eq!(q.push_audio(5, vec![500]), vec![vec![500]]);
@@ -154,7 +152,7 @@ fn ordered_turn_queue_preserves_fifo_supports_cancel_turn_and_out_of_order_compl
     assert!(q.is_empty());
 }
 
-/// [TC-AUD-011] [TR20]
+/// [TC-AUD-011]
 #[test]
 fn jitter_playback_gate_absorbs_onset_jitter_and_flushes_short_draining_utterance() {
     let mut gate = JitterPlaybackGate::with_thresholds(5760, 3840);
@@ -175,34 +173,30 @@ fn jitter_playback_gate_absorbs_onset_jitter_and_flushes_short_draining_utteranc
     assert_eq!(gate.should_play(1200, true), (true, false));
 }
 
-/// [TC-AUD-019] [TR20]
+/// [TC-AUD-019]
 #[test]
 fn ordered_turn_queue_ignores_late_chunks_and_caps_buffered_samples() {
     let mut q = OrderedTurnAudioQueue::with_max_buffered_samples_per_turn(10);
 
-    // 1. Out-of-order completion on an unseen turn records it finished so late audio cannot deadlock queue
     assert!(q.mark_turn_complete(99).is_empty());
     assert!(q.push_audio(99, vec![1, 2, 3]).is_empty());
     assert!(q.is_empty());
 
-    // Subsequent turn 100 is not blocked by late turn 99 chunk
     q.enqueue_turn(100);
     assert_eq!(q.push_audio(100, vec![42, 43]), vec![vec![42, 43]]);
     assert!(q.mark_turn_complete(100).is_empty());
 
-    // 2. Late chunk for already-completed turn 100 or cancelled turn 101 is ignored
     assert!(q.push_audio(100, vec![99]).is_empty());
     q.enqueue_turn(101);
     assert!(q.cancel_turn(101).is_empty());
     assert!(q.push_audio(101, vec![88]).is_empty());
     assert!(q.is_empty());
 
-    // 3. Per-turn sample cap prevents unbounded memory growth on waiting turns
     q.enqueue_turn(200);
     q.enqueue_turn(201);
     assert!(q.push_audio(201, vec![1; 6]).is_empty());
-    assert!(q.push_audio(201, vec![2; 8]).is_empty()); // only 4 samples fit (cap = 10)
-    assert!(q.push_audio(201, vec![3; 5]).is_empty()); // dropped (cap reached)
+    assert!(q.push_audio(201, vec![2; 8]).is_empty());
+    assert!(q.push_audio(201, vec![3; 5]).is_empty());
     let released = q.mark_turn_complete(200);
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].0, 201);
@@ -210,14 +204,12 @@ fn ordered_turn_queue_ignores_late_chunks_and_caps_buffered_samples() {
     assert_eq!(total_samples, 10);
 }
 
-/// [TC-AUD-020] [TR20]
+/// [TC-AUD-020]
 #[test]
 fn downlink_pipeline_split_overflow_idle_flush_and_invalid_rates() {
-    // 1. Split producer/consumer across threads (verifies Send + lock-free SPSC)
     let pipe = DownlinkPipeline::new(24_000, 48_000, 64);
     let (mut prod, mut cons) = pipe.split();
 
-    // Idle flush emits nothing
     assert_eq!(prod.mark_turn_complete_and_flush(1), 0);
     assert!(!cons.has_pending_samples());
 
@@ -244,7 +236,6 @@ fn downlink_pipeline_split_overflow_idle_flush_and_invalid_rates() {
     assert!(total_read > 0);
     assert!(rendered_seq > 0);
 
-    // 2. Ring overflow: next_sample_seq advances ONLY for frames actually enqueued so TailState finishes
     let mut small = DownlinkPipeline::new(24_000, 48_000, 16);
     let huge: Vec<i16> = (0..24_000).map(|_| 2_000_i16).collect();
     assert!(small.push_model_audio(1, &huge));
@@ -255,7 +246,6 @@ fn downlink_pipeline_split_overflow_idle_flush_and_invalid_rates() {
     }
     assert_eq!(small.rendered_sample_seq(), final_seq);
 
-    // 3. Invalid rates degrade safely without panic or OOM
     let mut zero_rate = DownlinkPipeline::new(0, 48_000, 16);
     assert!(!zero_rate.push_model_audio(1, &[100; 480]));
     assert_eq!(zero_rate.mark_turn_complete_and_flush(1), 0);

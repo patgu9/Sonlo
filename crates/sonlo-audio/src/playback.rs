@@ -397,7 +397,7 @@ mod tests {
     use ringbuf::traits::{Observer, Producer, Split};
     use ringbuf::HeapRb;
 
-    /// [TC-AUD-002] [Audio Math Helpers]
+    /// [TC-AUD-002]
     #[test]
     fn pcm16_to_f32_and_linear_resampler_handle_boundaries() {
         let converted = pcm16_to_f32(&[i16::MIN, 0, i16::MAX]);
@@ -419,7 +419,7 @@ mod tests {
         assert!((upsampled[2] - 1.0).abs() < 1e-6);
     }
 
-    /// [TC-AUD-026] [TR20]
+    /// [TC-AUD-026]
     #[test]
     fn callback_underrun_puller_detects_mid_callback_underrun_and_fades_smoothly() {
         let rb = HeapRb::<f32>::new(512);

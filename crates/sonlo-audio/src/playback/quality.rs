@@ -526,7 +526,7 @@ fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
 fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
     let fade_budget = fade_samples_for_rate(DST_RATE); // 144 frames = 3 ms
 
-    // Case 1: Shortage fits 3 ms budget (exact fade_budget frames) + full next callback buffered -> fast resume.
+    // Case 1: Regular callback (480 <= 20ms) shortage > 3ms recovers immediately on full next callback.
     {
         let rb = HeapRb::<f32>::new(16_384);
         let (mut prod, mut cons) = rb.split();
@@ -534,7 +534,7 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         let underruns = AtomicUsize::new(0);
         let mut out = Vec::new();
 
-        let total = CALLBACK_FRAMES * 13 - fade_budget;
+        let total = CALLBACK_FRAMES * 13 - (fade_budget + 56); // 200 missing frames > 3ms
         for _ in 0..total {
             assert!(prod.try_push(0.7).is_ok());
         }
@@ -547,7 +547,6 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
             "gate must stay unprimed after mid-callback underrun"
         );
 
-        // Immediately next callback has full callback (480 < 3840) buffered -> permits resume.
         for _ in 0..CALLBACK_FRAMES {
             assert!(prod.try_push(-0.7).is_ok());
         }
@@ -555,7 +554,7 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
         assert!(
             harness.is_primed(),
-            "shortage within 3 ms must resume when full next callback is buffered"
+            "single-callback shortage within callback + fade budget must resume on full callback"
         );
         assert_eq!(cons.occupied_len(), 0);
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
@@ -564,14 +563,15 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
             "resumed callback must actually play incoming audio"
         );
         let step = max_step(&out[1..]);
-        println!("[recovery_fit_budget] max_step={step:.6}");
+        println!("[recovery_over_3ms_within_budget] max_step={step:.6}");
         assert!(
             step < 0.05,
             "fast resume across polarity inversion must crossfade smoothly (< 0.05), got {step:.6}"
         );
     }
 
-    // Case 2: Shortage fits 3 ms budget, but immediately next callback has < full callback (479) -> usual 80 ms rebuffer.
+    // Case 2: Regular callback just inside (gap == 480 + 144 = 624): next partial is NOT consumed,
+    // then full callback within cumulative budget fast-resumes smoothly.
     {
         let rb = HeapRb::<f32>::new(16_384);
         let (mut prod, mut cons) = rb.split();
@@ -579,7 +579,56 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         let underruns = AtomicUsize::new(0);
         let mut out = Vec::new();
 
-        let total = CALLBACK_FRAMES * 13 - 32;
+        let total = CALLBACK_FRAMES * 13 - fade_budget; // 144 missing frames
+        for _ in 0..total {
+            assert!(prod.try_push(0.7).is_ok());
+        }
+        for _ in 0..13 {
+            harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+        }
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        assert!(!harness.is_primed());
+
+        // Next callback has 479 (< 480) -> must NOT resume or consume; cumulative gap reaches 624.
+        for _ in 0..(CALLBACK_FRAMES - 1) {
+            assert!(prod.try_push(-0.7).is_ok());
+        }
+        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+        assert!(
+            !harness.is_primed(),
+            "partial next callback must not fast-resume"
+        );
+        assert_eq!(cons.occupied_len(), CALLBACK_FRAMES - 1);
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+
+        // One more sample completes a full callback right at cumulative gap == 624 -> fast-resumes.
+        assert!(prod.try_push(-0.7).is_ok());
+        let before = out.len();
+        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+        assert!(
+            harness.is_primed(),
+            "cumulative missing == callback + fade_samples must still fast-resume on full callback"
+        );
+        assert_eq!(cons.occupied_len(), 0);
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        assert!(out[before..].iter().any(|&s| s < -0.5));
+        let step = max_step(&out[1..]);
+        println!("[recovery_regular_just_inside] max_step={step:.6}");
+        assert!(
+            step < 0.05,
+            "resume crossfade must stay < 0.05, got {step:.6}"
+        );
+    }
+
+    // Case 3: Regular callback just beyond (gap == 480 + 145 = 625) -> expires into 80ms fallback.
+    {
+        let rb = HeapRb::<f32>::new(16_384);
+        let (mut prod, mut cons) = rb.split();
+        let mut harness = PullerHarness::new(DST_RATE);
+        let underruns = AtomicUsize::new(0);
+        let mut out = Vec::new();
+
+        let total = CALLBACK_FRAMES * 13 - (fade_budget + 1); // 145 missing frames
         for _ in 0..total {
             assert!(prod.try_push(0.6).is_ok());
         }
@@ -589,27 +638,25 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
         assert!(!harness.is_primed());
 
-        // Next callback has 479 (< 480) -> must NOT resume.
+        // Next callback partial (479 < 480) -> unconsumed, cumulative gap becomes 145 + 480 = 625.
         for _ in 0..(CALLBACK_FRAMES - 1) {
             assert!(prod.try_push(0.6).is_ok());
         }
         harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        assert!(
-            !harness.is_primed(),
-            "partial next callback must not fast-resume"
-        );
+        assert!(!harness.is_primed());
         assert_eq!(cons.occupied_len(), CALLBACK_FRAMES - 1);
 
-        // Second callback after underrun now has 960 (< 3840) -> window already expired, must still wait for 80 ms!
+        // Full callback (960 < 3840) after window expiry -> must wait for 80ms rebuffer.
         for _ in 0..481 {
             assert!(prod.try_push(0.6).is_ok());
         }
         harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
         assert!(
             !harness.is_primed(),
-            "fast-resume applies only to the immediately next callback"
+            "cumulative gap beyond callback + fade_samples must require 80ms rebuffer"
         );
         assert_eq!(cons.occupied_len(), 960);
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
 
         // Reaching 80 ms (3840) resumes normally.
         for _ in 0..(3_840 - 960) {
@@ -620,34 +667,97 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
     }
 
-    // Case 3: Shortage exceeds 3 ms budget (fade_budget + 1) -> even full next callback must wait for 80 ms rebuffer.
+    // Case 4: Oversized callback (> 20ms, 1024@48k, budget == 2048): just inside vs just beyond.
     {
+        const OVERSIZED_FRAMES: usize = 1024;
+        // Just inside: 1023 missing + 1024 partial wait = 2047 <= 2048 -> resumes on 2nd 20ms packet.
         let rb = HeapRb::<f32>::new(16_384);
         let (mut prod, mut cons) = rb.split();
         let mut harness = PullerHarness::new(DST_RATE);
         let underruns = AtomicUsize::new(0);
         let mut out = Vec::new();
 
-        let total = CALLBACK_FRAMES * 13 - (fade_budget + 1);
+        let total = OVERSIZED_FRAMES * 6 + 1; // 6145 -> 6 full callbacks + 1 sample (1023 missing)
         for _ in 0..total {
             assert!(prod.try_push(0.6).is_ok());
         }
-        for _ in 0..13 {
-            harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
+        for _ in 0..7 {
+            harness.render_callback(&mut cons, false, OVERSIZED_FRAMES, &underruns, &mut out);
         }
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
         assert!(!harness.is_primed());
 
+        // One 20ms packet (960 < 1024) -> partial, must NOT consume; cumulative gap = 2047.
         for _ in 0..960 {
             assert!(prod.try_push(0.6).is_ok());
         }
-        harness.render_callback(&mut cons, false, CALLBACK_FRAMES, &underruns, &mut out);
-        assert!(
-            !harness.is_primed(),
-            "shortage > 3 ms must require full 80 ms rebuffer even when next callback is buffered"
-        );
+        harness.render_callback(&mut cons, false, OVERSIZED_FRAMES, &underruns, &mut out);
+        assert!(!harness.is_primed());
         assert_eq!(cons.occupied_len(), 960);
+
+        // Second 20ms packet (1920 >= 1024, < 3840) -> resumes within 2-callback oversized budget.
+        for _ in 0..960 {
+            assert!(prod.try_push(0.6).is_ok());
+        }
+        harness.render_callback(&mut cons, false, OVERSIZED_FRAMES, &underruns, &mut out);
+        assert!(
+            harness.is_primed(),
+            "oversized callback within 2-callback budget must resume once 2 packets fill a callback"
+        );
+        assert_eq!(cons.occupied_len(), 1920 - OVERSIZED_FRAMES);
         assert_eq!(underruns.load(Ordering::Relaxed), 1);
+        assert!(max_step(&out[1..]) < 0.05);
+
+        // Just beyond: 1 missing + 2 partial waits (2049 > 2048) -> falls back to 80ms rebuffer.
+        let rb2 = HeapRb::<f32>::new(16_384);
+        let (mut prod2, mut cons2) = rb2.split();
+        let mut harness2 = PullerHarness::new(DST_RATE);
+        let underruns2 = AtomicUsize::new(0);
+        let mut out2 = Vec::new();
+
+        for _ in 0..(OVERSIZED_FRAMES * 7 - 1) {
+            assert!(prod2.try_push(0.6).is_ok());
+        }
+        for _ in 0..7 {
+            harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
+        }
+        assert_eq!(underruns2.load(Ordering::Relaxed), 1);
+        assert!(!harness2.is_primed());
+
+        for _ in 0..960 {
+            assert!(prod2.try_push(0.6).is_ok());
+        }
+        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
+        assert!(!harness2.is_primed());
+        assert_eq!(cons2.occupied_len(), 960);
+
+        for _ in 0..63 {
+            assert!(prod2.try_push(0.6).is_ok());
+        }
+        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
+        assert!(!harness2.is_primed());
+        assert_eq!(cons2.occupied_len(), 1023);
+
+        for _ in 0..897 {
+            assert!(prod2.try_push(0.6).is_ok());
+        }
+        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
+        assert!(
+            !harness2.is_primed(),
+            "oversized callback beyond 2-callback budget must require 80ms rebuffer"
+        );
+        assert_eq!(cons2.occupied_len(), 1920);
+        assert_eq!(underruns2.load(Ordering::Relaxed), 1);
+
+        for _ in 0..(3_840 - 1920) {
+            assert!(prod2.try_push(0.6).is_ok());
+        }
+        harness2.render_callback(&mut cons2, false, OVERSIZED_FRAMES, &underruns2, &mut out2);
+        assert!(
+            harness2.is_primed(),
+            "80ms fallback must resume oversized callback"
+        );
+        assert_eq!(underruns2.load(Ordering::Relaxed), 1);
     }
 }
 

@@ -706,3 +706,329 @@ fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
         failures.join("\n")
     );
 }
+
+/// [TC-AUD-058] [Playback Quality: Slow-Tail Jitter Rebuffer]
+#[test]
+fn slow_tail_20ms_jitter_rebuffers_once_instead_of_repeating_fast_resume_stutters() {
+    let mut schedule = Vec::new();
+    let mut t = 0usize;
+    for _ in 0..6 {
+        schedule.push((t, 20));
+        t += 20;
+    }
+    for _ in 0..20 {
+        schedule.push((t, 20));
+        t += 20;
+    }
+    t += 118;
+    for _ in 0..30 {
+        schedule.push((t, 20));
+        t += 22;
+    }
+
+    let report_480 = run_scenario("slow_tail_480f", DST_RATE, 480, &schedule);
+    let report_512 = run_scenario("slow_tail_512f", DST_RATE, 512, &schedule);
+
+    let energy_ratio_480 = report_480.rendered_energy / report_480.pushed_energy.max(1e-9);
+    assert_eq!(
+        report_480.remaining_in_ring, 0,
+        "480f: all pushed samples must drain"
+    );
+    assert!(
+        report_480.underruns <= 3,
+        "480f: slow-tail jitter must rebuffer cleanly instead of repeating fast-resume stutters (<= 3 underruns), got {}",
+        report_480.underruns
+    );
+    assert!(
+        report_480.internal_multi_frame_gaps <= 3,
+        "480f: internal multi-frame gaps must stay <= 3, got {}",
+        report_480.internal_multi_frame_gaps
+    );
+    assert!(
+        report_480.max_adjacent_step < 0.05,
+        "480f: max adjacent step must stay < 0.05, got {:.6} at frame {}",
+        report_480.max_adjacent_step,
+        report_480.max_adjacent_step_idx
+    );
+    assert!(
+        energy_ratio_480 >= 0.95,
+        "480f: rendered energy ratio must be >= 0.95, got {energy_ratio_480:.4}"
+    );
+
+    let energy_ratio_512 = report_512.rendered_energy / report_512.pushed_energy.max(1e-9);
+    assert_eq!(
+        report_512.remaining_in_ring, 0,
+        "512f: all pushed samples must drain"
+    );
+    assert!(
+        report_512.underruns <= 9,
+        "512f: slow-tail jitter must rebuffer cleanly instead of repeating fast-resume stutters (<= 9 underruns), got {}",
+        report_512.underruns
+    );
+    assert!(
+        report_512.max_adjacent_step < 0.05,
+        "512f: max adjacent step must stay < 0.05, got {:.6} at frame {}",
+        report_512.max_adjacent_step,
+        report_512.max_adjacent_step_idx
+    );
+    assert!(
+        energy_ratio_512 >= 0.95,
+        "512f: rendered energy ratio must be >= 0.95, got {energy_ratio_512:.4}"
+    );
+}
+
+/// [TC-AUD-059] [Playback Quality: Gemini 250ms Chunks]
+#[test]
+fn gemini_250ms_chunks_stream_without_resampler_alternation_underruns() {
+    let schedule: Vec<_> = (0..8).map(|step| (step * 250, 250)).collect();
+    let fade_budget = fade_samples_for_rate(DST_RATE);
+
+    let report_480 = run_scenario("gemini_250ms_480f", DST_RATE, 480, &schedule);
+    let report_512 = run_scenario("gemini_250ms_512f", DST_RATE, 512, &schedule);
+
+    let energy_ratio_480 = report_480.rendered_energy / report_480.pushed_energy.max(1e-9);
+    assert_eq!(
+        report_480.remaining_in_ring, 0,
+        "480f: all pushed samples must drain"
+    );
+    assert!(
+        report_480.underruns <= 1,
+        "480f: 250ms chunks must avoid odd/even resampler alternation underruns (<= 1), got {}",
+        report_480.underruns
+    );
+    assert!(
+        report_480.max_internal_near_zero_frames < fade_budget,
+        "480f: internal near-zero gap must stay < {fade_budget} frames, got {} frames ({:.2} ms)",
+        report_480.max_internal_near_zero_frames,
+        report_480.max_internal_near_zero_frames as f64 * 1000.0 / f64::from(DST_RATE)
+    );
+    assert!(
+        report_480.max_adjacent_step < 0.05,
+        "480f: max adjacent step must stay < 0.05, got {:.6} at frame {}",
+        report_480.max_adjacent_step,
+        report_480.max_adjacent_step_idx
+    );
+    assert!(
+        energy_ratio_480 >= 0.95,
+        "480f: rendered energy ratio must be >= 0.95, got {energy_ratio_480:.4}"
+    );
+
+    let energy_ratio_512 = report_512.rendered_energy / report_512.pushed_energy.max(1e-9);
+    assert_eq!(
+        report_512.remaining_in_ring, 0,
+        "512f: all pushed samples must drain"
+    );
+    assert!(
+        report_512.max_internal_near_zero_frames < 512,
+        "512f: internal near-zero gap must stay within 1 callback (< 512 frames), got {} frames ({:.2} ms)",
+        report_512.max_internal_near_zero_frames,
+        report_512.max_internal_near_zero_frames as f64 * 1000.0 / f64::from(DST_RATE)
+    );
+    assert!(
+        report_512.max_adjacent_step < 0.05,
+        "512f: max adjacent step must stay < 0.05, got {:.6} at frame {}",
+        report_512.max_adjacent_step,
+        report_512.max_adjacent_step_idx
+    );
+    assert!(
+        energy_ratio_512 >= 0.95,
+        "512f: rendered energy ratio must be >= 0.95, got {energy_ratio_512:.4}"
+    );
+}
+
+/// [TC-AUD-060] [Playback Quality: Cumulative Fast-Resume Budget]
+#[test]
+fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
+    const FRAMES: usize = 512;
+    let mut h = PullerHarness::new(DST_RATE, 32_768);
+
+    // (a) 1st underrun with 400-frame shortage (<= 656 budget) fast-resumes on full 512-frame callback.
+    h.push_dc(13 * FRAMES - 400, 0.6);
+    h.render_n(13, false, FRAMES);
+    assert_eq!(h.underruns(), 1);
+    assert!(!h.is_primed());
+
+    h.push_dc(FRAMES, 0.6);
+    h.render(false, FRAMES);
+    assert!(
+        h.is_primed(),
+        "1st 400-frame shortage (<= 656 budget) must fast-resume on full callback"
+    );
+    assert_eq!(h.buffered(), 0);
+
+    // (b) ~250ms (< 400ms cooldown) later, 2nd underrun with 300-frame shortage (400 + 300 = 700 > 656)
+    // must NOT fast-resume on a single 512-frame callback; must hold until full 80ms (3,840-sample) rebuffer.
+    h.push_dc(24 * FRAMES - 300, 0.6);
+    h.render_n(24, false, FRAMES);
+    assert_eq!(h.underruns(), 2);
+    assert!(!h.is_primed());
+
+    h.push_dc(FRAMES, 0.6);
+    h.render(false, FRAMES);
+    assert!(
+        !h.is_primed(),
+        "cumulative shortage 400+300=700 > 656 within 400ms window must not fast-resume"
+    );
+    assert_eq!(h.buffered(), FRAMES);
+
+    h.push_dc(3_840 - FRAMES - 1, 0.6);
+    h.render(false, FRAMES);
+    assert!(
+        !h.is_primed(),
+        "must remain unprimed below full 80ms (3,840-sample) rebuffer threshold"
+    );
+    assert_eq!(h.buffered(), 3_839);
+
+    h.push_dc(1, 0.6);
+    h.render(false, FRAMES);
+    assert!(
+        h.is_primed(),
+        "full 80ms (3,840-sample) rebuffer must resume playback"
+    );
+    assert_eq!(h.buffered(), 3_840 - FRAMES);
+
+    // (c) Immediately after full 80ms rebuffer completes, budget resets to 0 so a 400-frame shortage fast-resumes again.
+    h.push_dc(368, 0.6);
+    h.render_n(8, false, FRAMES);
+    assert_eq!(h.underruns(), 3);
+    assert!(!h.is_primed());
+
+    h.push_dc(FRAMES, 0.6);
+    h.render(false, FRAMES);
+    assert!(
+        h.is_primed(),
+        "full 80ms rebuffer must reset cumulative budget so 400-frame shortage fast-resumes"
+    );
+    assert_eq!(h.buffered(), 0);
+
+    // (d) After >= 400ms (19,200+ samples) of healthy continuous playback following a 400-frame fast-resume,
+    // budget resets to 0 so another 400-frame shortage fast-resumes again.
+    h.push_dc(38 * FRAMES - 400, 0.6);
+    h.render_n(38, false, FRAMES);
+    assert_eq!(h.underruns(), 4);
+    assert!(!h.is_primed());
+
+    h.push_dc(FRAMES, 0.6);
+    h.render(false, FRAMES);
+    assert!(
+        h.is_primed(),
+        ">= 400ms healthy streak must reset cumulative budget so 400-frame shortage fast-resumes"
+    );
+    assert_eq!(h.buffered(), 0);
+}
+
+/// [TC-AUD-061] [Playback Quality: Monitor Puller Jitter Cushion]
+#[test]
+fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
+    const FRAMES: usize = 512;
+    let (mut prod, mut cons) = HeapRb::<f32>::new(32_768).split();
+    let mut puller = CallbackUnderrunPuller::for_monitor(DST_RATE);
+    let underruns = AtomicUsize::new(0);
+
+    let mut sample_idx = 0usize;
+    let mut pushed_signal = Vec::new();
+    let mut push_sine = |count: usize, prod: &mut ringbuf::HeapProd<f32>, log: &mut Vec<f32>| {
+        for _ in 0..count {
+            let phase =
+                2.0 * std::f64::consts::PI * SINE_HZ * (sample_idx as f64) / f64::from(DST_RATE);
+            let v = (phase.sin() * 0.7) as f32;
+            sample_idx += 1;
+            log.push(v);
+            assert!(prod.try_push(v).is_ok(), "ring overflow in monitor test");
+        }
+    };
+
+    let mut output = Vec::new();
+    let render_cb = |puller: &mut CallbackUnderrunPuller,
+                     cons: &mut ringbuf::HeapCons<f32>,
+                     out: &mut Vec<f32>| {
+        puller.begin(cons.occupied_len(), false, FRAMES, &underruns);
+        for _ in 0..FRAMES {
+            out.push(puller.next_sample(cons, &underruns));
+        }
+    };
+
+    // Steady 512-frame bursts to prime the 40ms monitor cushion and enter steady playback.
+    for _ in 0..8 {
+        push_sine(FRAMES, &mut prod, &mut pushed_signal);
+        render_cb(&mut puller, &mut cons, &mut output);
+    }
+    assert!(
+        puller.is_primed(),
+        "monitor puller must prime within 40ms of steady bursts"
+    );
+
+    // 25ms pump pause (2 empty arrival cycles) followed by catch-up burst, then steady bursts.
+    render_cb(&mut puller, &mut cons, &mut output);
+    render_cb(&mut puller, &mut cons, &mut output);
+    push_sine(3 * FRAMES, &mut prod, &mut pushed_signal);
+    render_cb(&mut puller, &mut cons, &mut output);
+    for _ in 0..5 {
+        push_sine(FRAMES, &mut prod, &mut pushed_signal);
+        render_cb(&mut puller, &mut cons, &mut output);
+    }
+
+    assert_eq!(
+        underruns.load(Ordering::Relaxed),
+        0,
+        "25ms pump pause must be absorbed with 0 monitor underruns"
+    );
+    let active_start = output
+        .iter()
+        .position(|&s| s.abs() > 1e-6)
+        .expect("monitor puller must have emitted active signal");
+    // Align to callback start because sample 0 of sin(0) is 0.0.
+    let aligned_start = (active_start / FRAMES) * FRAMES;
+    let played = &output[aligned_start..];
+    assert!(
+        played.len() >= 10 * FRAMES,
+        "expected at least 10 callbacks of active monitor audio, got {}",
+        played.len()
+    );
+    assert_eq!(
+        played,
+        &pushed_signal[..played.len()],
+        "monitor puller must preserve signal sample-for-sample with zero inserted gaps"
+    );
+
+    // Extreme >60ms stall: verify smooth fade-out (< 0.05 max step) and clean 30ms rebuffer.
+    let stall_start = output.len();
+    for _ in 0..7 {
+        render_cb(&mut puller, &mut cons, &mut output);
+    }
+    assert_eq!(
+        underruns.load(Ordering::Relaxed),
+        1,
+        "extreme >60ms stall must count underrun once"
+    );
+    assert!(
+        !puller.is_primed(),
+        "monitor puller must unprime on extreme stall"
+    );
+    assert_eq!(
+        *output.last().expect("non-empty output"),
+        0.0,
+        "extreme stall must fade to silence"
+    );
+
+    // Partial refill below 30ms (1,440 samples) must hold rebuffer.
+    push_sine(2 * FRAMES, &mut prod, &mut pushed_signal);
+    render_cb(&mut puller, &mut cons, &mut output);
+    assert!(
+        !puller.is_primed(),
+        "monitor puller must hold until 30ms rebuffer cushion accumulates"
+    );
+
+    // Reaching >= 30ms rebuffer cushion resumes smoothly without click.
+    push_sine(FRAMES, &mut prod, &mut pushed_signal);
+    render_cb(&mut puller, &mut cons, &mut output);
+    assert!(
+        puller.is_primed(),
+        "monitor puller must resume cleanly once 30ms rebuffer cushion is ready"
+    );
+    let stall_step = max_step(&output[stall_start.saturating_sub(1)..]);
+    assert!(
+        stall_step < 0.05,
+        "extreme stall fade-out and rebuffer resume must stay smooth (< 0.05), got {stall_step:.6}"
+    );
+}

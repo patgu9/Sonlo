@@ -48,95 +48,135 @@ fn cli_p0_1_pipeline_selection_reports_model_and_both_modes() {
     }
 }
 
-/// [TC-CLI-026] Check shared CLI prompt precedence on the wire without exposing text in reports.
-#[tokio::test]
-async fn cli_pipeline_prompt_flags_override_env_and_dotenv_on_wire() {
+fn prompt_probe_command(file: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
+    cmd.args([
+        "p0-1",
+        "--provider",
+        "custom",
+        "--pipeline",
+        "live-prompt",
+        "--model",
+        "custom-model",
+        "--env-file",
+    ])
+    .arg(file)
+    .env("SONLO_CUSTOM_API_KEY", "mock")
+    .env_remove("SONLO_AI_SYSTEM_PROMPT")
+    .env_remove("SONLO_AI_TERMS_PROMPT");
+    cmd
+}
+
+async fn check_probe_prompt(mut cmd: Command, expected: &str) -> serde_json::Value {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use tokio_tungstenite::tungstenite::Message;
 
-    let tmp = TempDirGuard::new("pipeline_prompt");
-    let file = tmp.join(".env");
-    std::fs::write(&file, "SONLO_AI_SYSTEM_PROMPT=file-text\n").expect("prompt file");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let url = format!("ws://{}/ws", listener.local_addr().expect("address"));
+    cmd.env("SONLO_AI_ENDPOINT_URL", &url);
+    let child = tokio::task::spawn_blocking(move || cmd.output().expect("run probe"));
+    let peer = async {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.expect("connect");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade");
+            let first = ws.next().await.expect("setup").expect("frame");
+            let payload: Value =
+                serde_json::from_str(first.to_text().expect("text")).expect("json");
+            captured.push(payload);
+            ws.send(Message::Text(
+                json!({"setupComplete":{}}).to_string().into(),
+            ))
+            .await
+            .expect("ready");
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let msg: Value = serde_json::from_str(&text).expect("input");
+                let ri = &msg["realtimeInput"];
+                if ri.get("activityEnd").is_some() || ri.get("audioStreamEnd").is_some() {
+                    ws.send(Message::Text(
+                        json!({"serverContent":{"turnComplete":true}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .expect("finish");
+                    break;
+                }
+            }
+        }
+        captured
+    };
+    let setups = tokio::time::timeout(std::time::Duration::from_secs(12), peer)
+        .await
+        .expect("probe deadline");
+    let output = child.await.expect("probe task");
+    assert!(output.status.success());
+    for payload in setups {
+        let setup = &payload["setup"];
+        assert_eq!(setup["systemInstruction"]["parts"][0]["text"], expected);
+        assert_eq!(setup["model"], "custom-model");
+    }
+    let report: Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(report["model"], "custom-model");
+    assert!(!report.to_string().contains(expected));
+    for mode in report["modes"].as_array().expect("modes") {
+        assert_eq!(mode["uplink_pcm_ms"], 600);
+    }
+    report
+}
+
+/// [TC-CLI-026] Check shared CLI prompt precedence on the wire without exposing text in reports.
+#[tokio::test]
+async fn cli_pipeline_prompt_flags_override_env_and_dotenv_on_wire() {
+    let tmp = TempDirGuard::new("pipeline_prompt");
+    let file = tmp.join(".env");
+    std::fs::write(&file, "SONLO_AI_SYSTEM_PROMPT=file-text\n").expect("prompt file");
     for (env, flag, expected) in [
         (None, None, "file-text"),
         (Some("env-text"), None, "env-text"),
         (Some("env-text"), Some("flag-text"), "flag-text"),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
-        cmd.args([
-            "p0-1",
-            "--provider",
-            "custom",
-            "--pipeline",
-            "live-prompt",
-            "--model",
-            "custom-model",
-            "--env-file",
-        ])
-        .arg(&file)
-        .env("SONLO_AI_ENDPOINT_URL", &url)
-        .env("SONLO_CUSTOM_API_KEY", "mock")
-        .env_remove("SONLO_AI_SYSTEM_PROMPT");
+        let mut cmd = prompt_probe_command(&file);
         if let Some(text) = env {
             cmd.env("SONLO_AI_SYSTEM_PROMPT", text);
         }
         if let Some(text) = flag {
             cmd.args(["--system-prompt", text]);
         }
-        let child = tokio::task::spawn_blocking(move || cmd.output().expect("run probe"));
-        let peer = async {
-            let mut captured = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().await.expect("connect");
-                let mut ws = tokio_tungstenite::accept_async(stream)
-                    .await
-                    .expect("upgrade");
-                let first = ws.next().await.expect("setup").expect("frame");
-                let payload: Value =
-                    serde_json::from_str(first.to_text().expect("text")).expect("json");
-                captured.push(payload);
-                ws.send(Message::Text(
-                    json!({"setupComplete":{}}).to_string().into(),
-                ))
-                .await
-                .expect("ready");
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
-                    let msg: Value = serde_json::from_str(&text).expect("input");
-                    let ri = &msg["realtimeInput"];
-                    if ri.get("activityEnd").is_some() || ri.get("audioStreamEnd").is_some() {
-                        ws.send(Message::Text(
-                            json!({"serverContent":{"turnComplete":true}})
-                                .to_string()
-                                .into(),
-                        ))
-                        .await
-                        .expect("finish");
-                        break;
-                    }
-                }
-            }
-            captured
-        };
-        let setups = tokio::time::timeout(std::time::Duration::from_secs(12), peer)
-            .await
-            .expect("probe deadline");
-        let output = child.await.expect("probe task");
-        assert!(output.status.success());
-        for payload in setups {
-            let setup = &payload["setup"];
-            assert_eq!(setup["systemInstruction"]["parts"][0]["text"], expected);
-            assert_eq!(setup["model"], "custom-model");
+        check_probe_prompt(cmd, expected).await;
+    }
+}
+
+/// [TC-CLI-027] Both endpointing modes use flag, environment, then file terminology.
+#[tokio::test]
+async fn cli_live_prompt_terms_follow_precedence_without_report_leaks() {
+    let tmp = TempDirGuard::new("pipeline_terms");
+    let file = tmp.join(".env");
+    std::fs::write(
+        &file,
+        "SONLO_AI_SYSTEM_PROMPT=private-template {{to}} / {{terms_prompt}}\nSONLO_AI_TERMS_PROMPT=file-terms\n",
+    ).expect("prompt file");
+    for (env, flag, expected) in [
+        (None, None, "file-terms"),
+        (Some("env-terms"), None, "env-terms"),
+        (Some("env-terms"), Some("cli-terms"), "cli-terms"),
+    ] {
+        let mut cmd = prompt_probe_command(&file);
+        if let Some(text) = env {
+            cmd.env("SONLO_AI_TERMS_PROMPT", text);
         }
-        let report: Value = serde_json::from_slice(&output.stdout).expect("report");
-        assert_eq!(report["model"], "custom-model");
-        assert!(!report.to_string().contains(expected));
-        for mode in report["modes"].as_array().expect("modes") {
-            assert_eq!(mode["uplink_pcm_ms"], 600);
+        if let Some(text) = flag {
+            cmd.args(["--terms-prompt", text]);
+        }
+        let rendered = format!("private-template English (en) / {expected}");
+        let report = check_probe_prompt(cmd, &rendered).await.to_string();
+        for secret in ["private-template", "file-terms", "env-terms", "cli-terms"] {
+            assert!(!report.contains(secret));
         }
     }
 }

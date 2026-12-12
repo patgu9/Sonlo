@@ -24,6 +24,7 @@ use sonlo_audio::virtual_mic::{
     inspect_virtual_mic_driver, pcm16_to_f32, StreamingPipelineStats, StreamingVirtualMicPipeline,
 };
 use sonlo_audio::wav::{read_pcm16_wav, write_pcm16_wav};
+use sonlo_core::languages::normalize_language_code;
 use sonlo_core::state_machine::{
     CoreAction, CoreEvent, CoreStateMachine, ModelConfigInput, PreflightInput,
 };
@@ -94,6 +95,7 @@ pub enum SessionInputSource {
 pub struct SessionConfig {
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
+    pub terms_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub endpoint_url: String,
@@ -115,7 +117,14 @@ impl fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionConfig")
             .field("pipeline", &self.pipeline)
-            .field("system_prompt", &self.system_prompt)
+            .field(
+                "system_prompt",
+                &self.system_prompt.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "terms_prompt",
+                &self.terms_prompt.as_ref().map(|_| "<redacted>"),
+            )
             .field("provider", &self.provider)
             .field("model_id", &self.model_id)
             .field("endpoint_url", &"<configured>")
@@ -817,17 +826,19 @@ where
     };
 
     let session_start = Instant::now();
-    let mut current_lang = config.target_lang.clone();
     let mut state_transitions = vec![sm.state().canonical_label().to_string()];
 
     let _ = sm.start_session(
         pf.clone(),
         ModelConfigInput {
             has_api_key: true,
-            target_language: Some(current_lang.clone()),
+            target_language: Some(config.target_lang.clone()),
         },
         session_start.elapsed(),
     )?;
+    let mut current_lang = normalize_language_code(&config.target_lang)
+        .unwrap_or_else(|| config.target_lang.trim())
+        .to_owned();
     state_transitions.push(sm.state().canonical_label().to_string());
 
     let needs_tail_silence_flush =
@@ -838,6 +849,7 @@ where
         endpoint_url: config.endpoint_url.clone(),
         source_language: config.source_lang.clone(),
         system_prompt: config.system_prompt.clone(),
+        terms_prompt: config.terms_prompt.clone(),
         ..AiClientConfig::for_pipeline(
             config.pipeline,
             lang,
@@ -1082,8 +1094,17 @@ where
                         state_transitions.push(sm.state().canonical_label().to_string());
                         on_event(SessionEvent::ScreenLockForcedRelease { state: sm.state() });
                     }
-                    SessionCommand::SetTargetLanguage(requested_lang) => {
+                    SessionCommand::SetTargetLanguage(_) | SessionCommand::CycleLanguage => {
                         if sm.state() == TransportState::Ready && draining_turns.is_empty() && final_hw_drain.is_none() {
+                            let requested_lang = if let SessionCommand::SetTargetLanguage(lang) = cmd {
+                                lang
+                            } else {
+                                let next_idx = lang_cycle
+                                    .iter()
+                                    .position(|&lang| lang == current_lang)
+                                    .map_or(0, |i| (i + 1) % lang_cycle.len());
+                                lang_cycle[next_idx].to_owned()
+                            };
                             match sm.set_target_language(&requested_lang, session_start.elapsed()) {
                                 Ok((new_lang_ver, lang_actions)) => {
                                     if lang_actions.is_empty() && new_lang_ver == lang_ver {
@@ -1130,63 +1151,6 @@ where
                                             lang_ver,
                                         });
                                     }
-                                }
-                                Err(err) => {
-                                    on_event(SessionEvent::LanguageSwitchRejected {
-                                        busy: false,
-                                        reason: err.to_string(),
-                                    });
-                                }
-                            }
-                        } else {
-                            on_event(SessionEvent::LanguageSwitchRejected {
-                                busy: true,
-                                reason: "session is currently translating or draining tail".into(),
-                            });
-                        }
-                    }
-                    SessionCommand::CycleLanguage => {
-                        if sm.state() == TransportState::Ready && draining_turns.is_empty() && final_hw_drain.is_none() {
-                            let next_idx = lang_cycle
-                                .iter()
-                                .position(|&l| l == current_lang)
-                                .map_or(0, |i| (i + 1) % lang_cycle.len());
-                            let next_lang = lang_cycle[next_idx].to_string();
-                            match sm.set_target_language(&next_lang, session_start.elapsed()) {
-                                Ok((new_lang_ver, lang_actions)) => {
-                                    current_lang = next_lang;
-                                    lang_ver = new_lang_ver;
-                                    if let Some((cg, old_c, _)) = ready_client.take() {
-                                        accumulate_conn_usage(&old_c);
-                                        old_c.close_connection(cg);
-                                    }
-                                    preconnect_failures = 0;
-                                    next_preconnect_at = None;
-                                    let standby_cg = lang_actions
-                                        .iter()
-                                        .find_map(|a| match a {
-                                            CoreAction::PrewarmStandby { conn_gen, .. } => {
-                                                Some(*conn_gen)
-                                            }
-                                            _ => None,
-                                        })
-                                        .or_else(|| sm.standby_conn_gen())
-                                        .unwrap_or_else(|| {
-                                            next_conn_gen += 1;
-                                            next_conn_gen
-                                        });
-                                    next_conn_gen = next_conn_gen.max(standby_cg);
-                                    preconnect_rx = Some(spawn_preconnect_task(
-                                        standby_cg,
-                                        current_lang.clone(),
-                                        lang_ver,
-                                        config.api_key.clone(),
-                                        make_client_cfg(&current_lang),
-                                    ));
-                                    on_event(SessionEvent::LanguageSwitching {
-                                        target_lang: current_lang.clone(),
-                                        lang_ver,
-                                    });
                                 }
                                 Err(err) => {
                                     on_event(SessionEvent::LanguageSwitchRejected {

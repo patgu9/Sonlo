@@ -209,6 +209,7 @@ impl SourceLangDeliveryMode {
 pub struct AiClientConfig {
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
+    pub terms_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model: String,
     pub endpoint_url: String,
@@ -250,7 +251,14 @@ impl std::fmt::Debug for AiClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiClientConfig")
             .field("pipeline", &self.pipeline)
-            .field("system_prompt", &self.system_prompt)
+            .field(
+                "system_prompt",
+                &self.system_prompt.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "terms_prompt",
+                &self.terms_prompt.as_ref().map(|_| "<redacted>"),
+            )
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redact_endpoint_url(&self.endpoint_url))
@@ -302,6 +310,7 @@ impl AiClientConfig {
             provider: AiProviderKind::default(),
             pipeline,
             system_prompt: None,
+            terms_prompt: None,
             model: pipeline.default_model().to_string(),
             endpoint_url: DEFAULT_LIVE_WS_URL.to_string(),
             target_language: target_language.into(),
@@ -640,6 +649,7 @@ impl AiLiveClient {
             resumption_handle: cfg.resumption_handle.as_deref().map(String::as_str),
             source_opts,
             custom_system_instruction: cfg.system_prompt.as_deref(),
+            terms_prompt: cfg.terms_prompt.as_deref(),
         });
         let setup_frame = Message::Text(setup_json.to_string().into());
         match deadline {

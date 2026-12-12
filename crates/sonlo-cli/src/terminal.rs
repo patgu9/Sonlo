@@ -178,7 +178,7 @@ pub fn spawn_tty_keyboard_reader(tx_cmd: mpsc::Sender<SessionCommand>, stop_flag
 #[cfg(unix)]
 pub fn signal_controls_hint(pid: u32) -> String {
     format!(
-        "  Unix 信号     : kill -USR1 {pid} (按下说话) | kill -USR2 {pid} (松开结束) | kill -HUP {pid} (模拟锁屏) | Ctrl+C 退出"
+        "  Unix 信号     : kill -USR1 {pid} (按下说话) | kill -USR2 {pid} (松开结束) | kill -HUP {pid} (模拟锁屏) | kill -ALRM {pid} (切换语言) | Ctrl+C 退出"
     )
 }
 

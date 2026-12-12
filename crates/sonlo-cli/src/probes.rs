@@ -169,6 +169,7 @@ pub async fn run_p0_1(
             endpoint_url: endpoint_url.clone(),
             model: translation.model_id.clone(),
             system_prompt: translation.system_prompt.clone(),
+            terms_prompt: translation.terms_prompt.clone(),
             ..AiClientConfig::for_pipeline(pipeline, target_lang, mode)
         };
         let conn_gen = (idx + 1) as u64;

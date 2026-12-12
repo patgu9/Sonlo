@@ -3,6 +3,14 @@ use crate::common::{run_ptt_signal_turns, TempDirGuard};
 
 #[cfg(unix)]
 fn read_ptt_report_at_idle(command: &mut std::process::Command) -> (serde_json::Value, String) {
+    read_ptt_report(command, false)
+}
+
+#[cfg(unix)]
+fn read_ptt_report(
+    command: &mut std::process::Command,
+    cycle_language: bool,
+) -> (serde_json::Value, String) {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     use std::time::Duration;
@@ -14,6 +22,7 @@ fn read_ptt_report_at_idle(command: &mut std::process::Command) -> (serde_json::
         .spawn()
         .expect("spawn sonlo-cli ptt");
     let stderr = child.stderr.take().expect("stderr pipe");
+    let (switched_tx, switched_rx) = std::sync::mpsc::sync_channel(1);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
         let mut log = String::new();
@@ -22,13 +31,21 @@ fn read_ptt_report_at_idle(command: &mut std::process::Command) -> (serde_json::
             if line.contains("已就绪（静音） — 等待") {
                 let _ = ready_tx.try_send(());
             }
+            if line.contains("目标语言 ja 已就绪") {
+                let _ = switched_tx.try_send(());
+            }
             log.push_str(&line);
             log.push('\n');
         }
         log
     });
 
-    let ready = ready_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    let mut ready = ready_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    if ready && cycle_language {
+        // SAFETY: the signal targets the child we just spawned, after it registered its handlers.
+        let status = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGALRM) };
+        ready = status == 0 && switched_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    }
     if ready {
         // SAFETY: send SIGTERM to our own child process to get its shutdown report.
         let status = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
@@ -97,6 +114,79 @@ fn cli_ptt_pipeline_flags_override_env_dotenv_and_defaults() {
     assert_eq!(flags["model"], "cli-model");
     assert!(hud.contains("live-translate"));
     assert!(!hud.contains("flag-private") && !flags.to_string().contains("flag-private"));
+}
+
+/// [TC-CLI-028] SIGALRM renders the next language on a new socket without logging the prompt.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_live_prompt_sigalrm_cycles_language_and_keeps_terms_private() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("ws://{}/ws", listener.local_addr().expect("address"));
+    let peer = tokio::spawn(async move {
+        let mut setups = Vec::new();
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.expect("connect");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade");
+            let frame = ws.next().await.expect("setup").expect("frame");
+            let payload: Value =
+                serde_json::from_str(frame.to_text().expect("text")).expect("json");
+            setups.push(payload["setup"]["systemInstruction"]["parts"][0]["text"].clone());
+            ws.send(Message::Text(
+                json!({"setupComplete":{}}).to_string().into(),
+            ))
+            .await
+            .expect("ready");
+            sockets.push(ws);
+        }
+        (setups, sockets)
+    });
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
+    cmd.args([
+        "ptt",
+        "--provider",
+        "custom",
+        "--endpoint-url",
+        &url,
+        "--pipeline",
+        "live-prompt",
+        "--target-lang",
+        "en",
+        "--system-prompt",
+        "private-template {{to}} / {{terms_prompt}}",
+        "--terms-prompt",
+        "private-terms",
+        "--monitor-speakers",
+        "--input-wav",
+    ])
+    .arg(crate::common::tts_fixture("02_zh_short_confirm_hao.wav"))
+    .env("SONLO_CUSTOM_API_KEY", "mock");
+    let (report, hud) = read_ptt_report(&mut cmd, true);
+    let (setups, _sockets) = tokio::time::timeout(std::time::Duration::from_secs(5), peer)
+        .await
+        .expect("setup deadline")
+        .expect("peer");
+    assert_eq!(
+        setups,
+        [
+            "private-template English (en) / private-terms",
+            "private-template Japanese (ja) / private-terms",
+        ]
+    );
+    assert_eq!(report["target_lang"], "ja");
+    assert!(hud.contains("kill -ALRM ") && hud.contains("(切换语言)"));
+    for secret in ["private-template", "private-terms"] {
+        assert!(!hud.contains(secret) && !report.to_string().contains(secret));
+    }
 }
 
 /// [TC-CLI-024] Unknown pipeline names fail before PTT startup.

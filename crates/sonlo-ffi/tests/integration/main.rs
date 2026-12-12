@@ -203,6 +203,7 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
     let cfg = FfiSessionConfig {
         pipeline: None,
         system_prompt: None,
+        terms_prompt: None,
         provider: "custom".into(),
         model: Some("mock-live-model".into()),
         endpoint_url: Some(url),
@@ -350,6 +351,7 @@ fn mock_ffi_config(url: String) -> FfiSessionConfig {
     FfiSessionConfig {
         pipeline: None,
         system_prompt: None,
+        terms_prompt: None,
         provider: "custom".into(),
         model: Some("mock-live-model".into()),
         endpoint_url: Some(url),
@@ -381,6 +383,20 @@ async fn capture_ffi_setup(options: Value) -> Value {
             sink.clone(),
         )
         .expect("start");
+    let (_ws, setup) = accept_ffi_setup(&listener).await;
+    assert!(sink.wait_for(Duration::from_secs(5), |events| events
+        .iter()
+        .any(|ev| matches!(ev, FfiAppEvent::SessionReady { .. }))));
+    engine.stop_session().expect("stop");
+    setup
+}
+
+async fn accept_ffi_setup(
+    listener: &TcpListener,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    Value,
+) {
     let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .expect("connection deadline")
@@ -395,11 +411,56 @@ async fn capture_ffi_setup(options: Value) -> Value {
     ))
     .await
     .expect("ready");
-    assert!(sink.wait_for(Duration::from_secs(5), |events| events
-        .iter()
-        .any(|ev| matches!(ev, FfiAppEvent::SessionReady { .. }))));
+    (ws, payload["setup"].clone())
+}
+
+/// [TC-FFI-010] Native language changes render the original custom prompt on a fresh socket.
+#[tokio::test]
+async fn ffi_live_prompt_language_change_retains_terms_on_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let config = serde_json::from_value(json!({
+        "provider":"custom", "endpoint_url":format!("ws://{}/ws", listener.local_addr().expect("address")),
+        "pipeline":"live-prompt", "target_lang":"EN", "system_prompt":"Into {{to}}. {{terms_prompt}}",
+        "terms_prompt":"Keep Sonlo", "aec_mode":"auto", "mock_local":true, "monitor_speakers":false
+    })).expect("config");
+    let engine = NativeAppEngine::new().expect("engine");
+    let sink = Arc::new(RecordingSink::new());
+    engine
+        .start_session(config, Zeroizing::new("mock".into()), sink.clone())
+        .expect("start");
+    let (_first_ws, first) = accept_ffi_setup(&listener).await;
+    assert!(
+        sink.wait_for(Duration::from_secs(5), |events| events.iter().any(
+            |ev| matches!(ev, FfiAppEvent::SessionReady { target_lang, .. } if target_lang == "en")
+        ))
+    );
+    engine.set_target_language("ja").expect("switch");
+    let (_second_ws, second) = accept_ffi_setup(&listener).await;
+    assert!(sink.wait_for(Duration::from_secs(5), |events| events.iter().any(
+        |ev| matches!(ev, FfiAppEvent::LanguageChanged { target_lang, ready: true } if target_lang == "ja")
+    )));
     engine.stop_session().expect("stop");
-    payload["setup"].clone()
+    assert_eq!(
+        first["systemInstruction"]["parts"][0]["text"],
+        "Into English (en). Keep Sonlo"
+    );
+    assert_eq!(
+        second["systemInstruction"]["parts"][0]["text"],
+        "Into Japanese (ja). Keep Sonlo"
+    );
+}
+
+/// [TC-FFI-011] Native launch diagnostics reveal only whether a prompt was configured.
+#[test]
+fn ffi_live_prompt_debug_redacts_terms_and_template() {
+    let mut config = mock_ffi_config("ws://localhost".into());
+    config.endpoint_url = None;
+    assert!(!format!("{config:?}").contains("<redacted>"));
+    config.system_prompt = Some("private-template".into());
+    config.terms_prompt = Some("private-terms".into());
+    let debug = format!("{config:?}");
+    assert!(debug.contains("terms_prompt: Some(\"<redacted>\")"));
+    assert!(!debug.contains("private-"));
 }
 
 /// [TC-FFI-007] Missing or blank pipeline names select the interpreter.
@@ -680,6 +741,7 @@ fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {
         pipeline: None,
         system_prompt: None,
+        terms_prompt: None,
         provider: "custom".into(),
         model: Some("live-model".into()),
         endpoint_url: Some("wss://proxy.example.invalid/ws?api_key=super-secret-token-9876".into()),

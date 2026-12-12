@@ -52,7 +52,7 @@ pub(crate) struct VoiceProcessingIo {
 }
 
 impl VoiceProcessingIo {
-    fn new() -> Result<Self, SonloError> {
+    pub(crate) fn new() -> Result<Self, SonloError> {
         let description = AudioComponentDescription {
             componentType: kAudioUnitType_Output,
             componentSubType: kAudioUnitSubType_VoiceProcessingIO,
@@ -148,22 +148,7 @@ impl VoiceProcessingIo {
             "set output render format",
         )?;
 
-        capture.set_global(
-            kAUVoiceIOProperty_BypassVoiceProcessing,
-            &0u32,
-            "enable voice processing",
-        )?;
-        capture.set_global(
-            kAUVoiceIOProperty_VoiceProcessingEnableAGC,
-            &u32::from(aec.agc_enabled),
-            "configure AGC",
-        )?;
-        let ducking_configured = capture.configure_ducking(aec);
-        capture.set_global(
-            kAUVoiceIOProperty_MuteOutput,
-            &1u32,
-            "mute idle voice processing",
-        )?;
+        let ducking_configured = capture.configure_voice_processing(aec)?;
 
         let max_frames = capture.maximum_frames_per_slice()?.max(MIN_SCRATCH_FRAMES);
         let state = Arc::new(CaptureState::default());
@@ -205,7 +190,7 @@ impl VoiceProcessingIo {
 
         Ok((
             StartedCapture {
-                backend: CaptureBackend::VoiceProcessingIo(capture),
+                backend: CaptureBackend::VoiceProcessingIo { _unit: capture },
                 state,
                 sample_rate,
                 ducking_configured,
@@ -247,6 +232,29 @@ impl VoiceProcessingIo {
         )
     }
 
+    pub(crate) fn configure_voice_processing(&self, aec: AecConfig) -> Result<bool, SonloError> {
+        self.set_global(
+            kAUVoiceIOProperty_BypassVoiceProcessing,
+            &0u32,
+            "enable voice processing",
+        )?;
+        self.set_global(
+            kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+            &u32::from(aec.agc_enabled),
+            "configure AGC",
+        )?;
+        let ducking_configured = self.configure_ducking(aec);
+        // Keep VPIO uplink unmuted across startup and idle states: setting MuteOutput = 1 makes
+        // macOS engage process-wide kAudioHardwarePropertyProcessInputMute, silencing in-process
+        // virtual mic readback. Idle gating is enforced lock-free via CaptureState::active.
+        self.set_global(
+            kAUVoiceIOProperty_MuteOutput,
+            &0u32,
+            "keep voice processing uplink unmuted",
+        )?;
+        Ok(ducking_configured)
+    }
+
     fn configure_ducking(&self, aec: AecConfig) -> bool {
         let config = AUVoiceIOOtherAudioDuckingConfiguration {
             mEnableAdvancedDucking: u8::from(aec.advanced_ducking),
@@ -286,14 +294,23 @@ impl VoiceProcessingIo {
         Ok(frames)
     }
 
-    pub(crate) fn set_muted(&self, muted: bool) {
-        if let Err(error) = self.set_global(
-            kAUVoiceIOProperty_MuteOutput,
-            &u32::from(muted),
-            "change voice processing mute",
-        ) {
-            tracing::warn!(%error, muted, "VoiceProcessingIO mute change failed");
-        }
+    #[cfg(test)]
+    pub(crate) fn mute_output_property(&self) -> Result<u32, SonloError> {
+        let mut muted = u32::MAX;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: The unit is live, and muted and size point to writable UInt32 storage.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                self.unit,
+                kAUVoiceIOProperty_MuteOutput,
+                kAudioUnitScope_Global,
+                OUTPUT_BUS,
+                ptr::from_mut(&mut muted).cast(),
+                ptr::from_mut(&mut size),
+            )
+        };
+        check_status("query voice processing mute output", status)?;
+        Ok(muted)
     }
 }
 
@@ -341,6 +358,17 @@ fn capture_byte_size(frames: u32, scratch_frames: usize) -> Option<u32> {
     frames.checked_mul(BYTES_PER_FRAME)
 }
 
+fn publish_captured_frames(
+    state: &CaptureState,
+    producer: &mut ringbuf::HeapProd<f32>,
+    samples: &[f32],
+) {
+    if state.active.load(Ordering::Acquire) {
+        let pushed = producer.push_slice(samples);
+        state.record_dropped_frames(samples.len() - pushed);
+    }
+}
+
 unsafe extern "C" fn vpio_input_callback(
     ref_con: *mut c_void,
     io_action_flags: *mut AudioUnitRenderActionFlags,
@@ -385,11 +413,8 @@ unsafe extern "C" fn vpio_input_callback(
         ctx.state.render_errors.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    if ctx.state.active.load(Ordering::Acquire) {
-        let count = frames as usize;
-        let pushed = ctx.producer.push_slice(&ctx.scratch[..count]);
-        ctx.state.record_dropped_frames(count - pushed);
-    }
+    let count = frames as usize;
+    publish_captured_frames(&ctx.state, &mut ctx.producer, &ctx.scratch[..count]);
     0
 }
 
@@ -444,6 +469,8 @@ unsafe fn zero_output_buffers(io_data: *mut AudioBufferList) {
 
 #[cfg(test)]
 mod tests {
+    use ringbuf::traits::Consumer;
+
     use super::*;
 
     /// [TC-AUD-037] VPIO accepts a full scratch buffer and drops larger frames.
@@ -498,5 +525,39 @@ mod tests {
         }
         assert_eq!(first, [0; 4]);
         assert_eq!(last, [0, 0, 0, 0, 0, 2, 2]);
+    }
+
+    /// [TC-AUD-059] VPIO callback frame publisher enforces active gating and tracks ring drops.
+    #[test]
+    fn vpio_publish_captured_frames_gates_samples_and_records_overflow() {
+        let state = CaptureState::default();
+        let (mut producer, mut consumer) = ringbuf::HeapRb::<f32>::new(4).split();
+
+        publish_captured_frames(&state, &mut producer, &[0.25, 0.5]);
+        assert_eq!(consumer.try_pop(), None);
+        assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 0);
+
+        state.active.store(true, Ordering::Release);
+        publish_captured_frames(&state, &mut producer, &[0.125, 0.25, 0.5]);
+        let mut received = Vec::new();
+        while let Some(sample) = consumer.try_pop() {
+            received.push(sample);
+        }
+        assert_eq!(received, vec![0.125, 0.25, 0.5]);
+        assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 0);
+
+        state.active.store(false, Ordering::Release);
+        publish_captured_frames(&state, &mut producer, &[0.75, -0.75]);
+        assert_eq!(consumer.try_pop(), None);
+        assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 0);
+
+        state.active.store(true, Ordering::Release);
+        publish_captured_frames(&state, &mut producer, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 2);
+        let mut overflow_received = Vec::new();
+        while let Some(sample) = consumer.try_pop() {
+            overflow_received.push(sample);
+        }
+        assert_eq!(overflow_received, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }

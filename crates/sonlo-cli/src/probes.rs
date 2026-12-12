@@ -115,15 +115,16 @@ pub struct ProbeAuthOptions<'a> {
     pub mock_local: bool,
 }
 
-/// P0-1: Endpointing mode comparison (`ManualActivity` vs `AutomaticWithStreamEnd`), minimal setup,
-/// voiceprint preservation (no `speechConfig`), `echoTargetLanguage = true`, dual transcription.
+/// P0-1 compares both endpointing modes with the selected pipeline and model.
 pub async fn run_p0_1(
     auth: ProbeAuthOptions<'_>,
+    translation: &crate::TranslationOptions,
     target_lang: &str,
     wav_in: Option<&PathBuf>,
     wav_out: Option<&PathBuf>,
     monitor_speakers: bool,
 ) -> Result<Value> {
+    let pipeline = translation.pipeline;
     let ProbeAuthOptions {
         provider,
         api_key_file,
@@ -166,7 +167,9 @@ pub async fn run_p0_1(
                 provider
             },
             endpoint_url: endpoint_url.clone(),
-            ..AiClientConfig::production(target_lang, mode)
+            model: translation.model_id.clone(),
+            system_prompt: translation.system_prompt.clone(),
+            ..AiClientConfig::for_pipeline(pipeline, target_lang, mode)
         };
         let conn_gen = (idx + 1) as u64;
         let t_connect = Instant::now();
@@ -244,10 +247,9 @@ pub async fn run_p0_1(
 
         client.start_turn(1).await?;
 
-        // Build full uplink stream: speech + (in live mode) 2.5 s trailing silence to flush
-        // the live model's simultaneous lookahead buffer without cutting off the last word.
+        // Only the native translation model needs a trailing lookahead flush.
         let mut full_uplink = pcm_16k.clone();
-        if !mock_local {
+        if !mock_local && pipeline.requires_tail_silence_flush() {
             full_uplink.extend(std::iter::repeat_n(0i16, 16_000 * 5 / 2)); // 2.5 s silence
         }
 
@@ -358,6 +360,8 @@ pub async fn run_p0_1(
 
     Ok(json!({
         "probe": "P0-1",
+        "pipeline": pipeline.as_str(),
+        "model": translation.model_id,
         "mock_local": mock_local,
         "provider": if mock_local { "local-mock" } else { provider.as_str() },
         "credential_source": credential_source,

@@ -46,6 +46,77 @@ fn read_ptt_report_at_idle(command: &mut std::process::Command) -> (serde_json::
     (report, hud)
 }
 
+/// [TC-CLI-023] PTT selects the right pipeline, model, and HUD without exposing prompts.
+#[cfg(unix)]
+#[test]
+fn cli_ptt_pipeline_flags_override_env_dotenv_and_defaults() {
+    let tmp = TempDirGuard::new("ptt_pipeline");
+    let dotenv = tmp.join(".env");
+    let command = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
+        cmd.args(["ptt", "--mock-local", "--provider", "gemini", "--env-file"])
+            .arg(&dotenv)
+            .env_remove("SONLO_AI_PIPELINE")
+            .env_remove("SONLO_AI_MODEL")
+            .env_remove("SONLO_AI_SYSTEM_PROMPT");
+        cmd
+    };
+    std::fs::write(&dotenv, "").expect("empty dotenv");
+    let (defaults, hud) = read_ptt_report_at_idle(&mut command());
+    assert_eq!(defaults["pipeline"], "live-prompt");
+    assert_eq!(defaults["model"], "models/gemini-4-live");
+    assert!(hud.contains("翻译链路") && hud.contains("live-prompt"));
+    std::fs::write(
+        &dotenv,
+        "SONLO_AI_PIPELINE=live-translate\nSONLO_AI_SYSTEM_PROMPT=file-private\n",
+    )
+    .expect("dotenv");
+    let (from_file, _) = read_ptt_report_at_idle(&mut command());
+    assert_eq!(from_file["pipeline"], "live-translate");
+    assert_eq!(from_file["model"], "models/gemini-4-live-translate");
+    let from_env = || {
+        let mut cmd = command();
+        cmd.env("SONLO_AI_PIPELINE", "live-prompt")
+            .env("SONLO_AI_SYSTEM_PROMPT", "env-private")
+            .env("SONLO_AI_MODEL", "env-model");
+        cmd
+    };
+    let (env, hud) = read_ptt_report_at_idle(&mut from_env());
+    assert_eq!(env["pipeline"], "live-prompt");
+    assert_eq!(env["model"], "env-model");
+    assert!(!hud.contains("env-private"));
+    let (flags, hud) = read_ptt_report_at_idle(from_env().args([
+        "--pipeline",
+        "live-translate",
+        "--model",
+        "cli-model",
+        "--system-prompt",
+        "flag-private",
+    ]));
+    assert_eq!(flags["pipeline"], "live-translate");
+    assert_eq!(flags["model"], "cli-model");
+    assert!(hud.contains("live-translate"));
+    assert!(!hud.contains("flag-private") && !flags.to_string().contains("flag-private"));
+}
+
+/// [TC-CLI-024] Unknown pipeline names fail before PTT startup.
+#[test]
+fn cli_ptt_pipeline_invalid_value_is_rejected() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sonlo-cli"))
+        .args([
+            "ptt",
+            "--mock-local",
+            "--pipeline",
+            "unknown",
+            "--auto-exit-after-turns",
+            "0",
+        ])
+        .output()
+        .expect("ptt");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
 /// [TC-CLI-020] [AEC configuration]
 #[cfg(unix)]
 #[test]
@@ -308,6 +379,7 @@ fn cli_ptt_mock_local_single_turn_pins_complete_json_report_schema() {
         "probe",
         "mock_local",
         "provider",
+        "pipeline",
         "credential_source",
         "model",
         "source_lang",
@@ -333,6 +405,7 @@ fn cli_ptt_mock_local_single_turn_pins_complete_json_report_schema() {
     assert_eq!(report["mock_local"], true);
     assert_eq!(report["provider"], "local-mock");
     assert!(report["credential_source"].is_string());
+    assert!(report["pipeline"].is_string());
     assert!(report["model"].is_string());
     assert!(report["source_lang"].is_null());
     assert!(report["source_lang_mode"].is_string());

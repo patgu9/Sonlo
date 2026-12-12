@@ -201,6 +201,8 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
 
     let sink = Arc::new(RecordingSink::new());
     let cfg = FfiSessionConfig {
+        pipeline: None,
+        system_prompt: None,
         provider: "custom".into(),
         model: Some("mock-live-model".into()),
         endpoint_url: Some(url),
@@ -346,6 +348,8 @@ async fn spawn_rejecting_ws_server() -> String {
 
 fn mock_ffi_config(url: String) -> FfiSessionConfig {
     FfiSessionConfig {
+        pipeline: None,
+        system_prompt: None,
         provider: "custom".into(),
         model: Some("mock-live-model".into()),
         endpoint_url: Some(url),
@@ -356,6 +360,95 @@ fn mock_ffi_config(url: String) -> FfiSessionConfig {
         monitor_speakers: false,
         mock_local: true,
     }
+}
+
+async fn capture_ffi_setup(options: Value) -> Value {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let url = format!("ws://{}/ws", listener.local_addr().expect("address"));
+    let mut raw = json!({
+        "provider":"custom", "endpoint_url":url, "target_lang":"en",
+        "aec_mode":"auto", "mock_local":true, "monitor_speakers":false
+    });
+    for (name, value) in options.as_object().expect("options") {
+        raw[name] = value.clone();
+    }
+    let engine = NativeAppEngine::new().expect("engine");
+    let sink = Arc::new(RecordingSink::new());
+    engine
+        .start_session(
+            serde_json::from_value(raw).expect("session config"),
+            Zeroizing::new("mock".into()),
+            sink.clone(),
+        )
+        .expect("start");
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("connection deadline")
+        .expect("connect");
+    let mut ws = tokio_tungstenite::accept_async(stream)
+        .await
+        .expect("upgrade");
+    let frame = ws.next().await.expect("frame").expect("setup");
+    let payload: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+    ws.send(Message::Text(
+        json!({"setupComplete":{}}).to_string().into(),
+    ))
+    .await
+    .expect("ready");
+    assert!(sink.wait_for(Duration::from_secs(5), |events| events
+        .iter()
+        .any(|ev| matches!(ev, FfiAppEvent::SessionReady { .. }))));
+    engine.stop_session().expect("stop");
+    payload["setup"].clone()
+}
+
+/// [TC-FFI-007] Missing or blank pipeline names select the interpreter.
+#[tokio::test]
+async fn ffi_pipeline_missing_or_blank_defaults_to_live_prompt() {
+    for options in [json!({}), json!({"pipeline":"  ", "model":"  "})] {
+        let setup = capture_ffi_setup(options).await;
+        assert_eq!(setup["model"], "models/gemini-4-live");
+        assert_eq!(
+            setup["generationConfig"],
+            json!({"responseModalities":["AUDIO"]})
+        );
+        assert!(setup["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("English (en)")));
+    }
+}
+
+/// [TC-FFI-008] Native callers can select the translation model or supply a custom prompt.
+#[tokio::test]
+async fn ffi_pipeline_explicit_options_reach_wire_setup() {
+    let translate = capture_ffi_setup(json!({"pipeline":"live-translate","model":""})).await;
+    assert_eq!(translate["model"], "models/gemini-4-live-translate");
+    assert_eq!(
+        translate["generationConfig"]["translationConfig"],
+        json!({"targetLanguageCode":"en","echoTargetLanguage":true})
+    );
+    assert!(translate.get("realtimeInputConfig").is_none());
+    assert!(translate.get("systemInstruction").is_none());
+    let prompt = capture_ffi_setup(json!({"pipeline":"live-prompt","model":"custom-model","system_prompt":" Interpret literally. "})).await;
+    assert_eq!(prompt["model"], "custom-model");
+    assert_eq!(
+        prompt["systemInstruction"]["parts"][0]["text"],
+        "Interpret literally."
+    );
+}
+
+/// [TC-FFI-009] Reject invalid pipeline names before starting a session thread.
+#[test]
+fn ffi_pipeline_invalid_name_returns_invalid_config() {
+    let engine = NativeAppEngine::new().expect("engine");
+    let mut config = mock_ffi_config("ws://127.0.0.1:1/ws".into());
+    config.pipeline = Some("not-a-pipeline".into());
+    let result = engine.start_session(
+        config,
+        Zeroizing::new("mock".into()),
+        Arc::new(RecordingSink::new()),
+    );
+    assert!(matches!(result, Err(FfiError::InvalidConfig(_))));
 }
 
 struct RestartOnErrorStopSink {
@@ -585,6 +678,8 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
 #[test]
 fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {
+        pipeline: None,
+        system_prompt: None,
         provider: "custom".into(),
         model: Some("live-model".into()),
         endpoint_url: Some("wss://proxy.example.invalid/ws?api_key=super-secret-token-9876".into()),

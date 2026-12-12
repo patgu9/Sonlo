@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use sonlo_ai::client::{AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode};
+use sonlo_ai::TranslationPipeline;
 use sonlo_audio::capture::{AecConfig, PhysicalMicCapture};
 use sonlo_audio::cutoff::OrderedTurnAudioQueue;
 use sonlo_audio::devices::{enumerate_cpal_input_devices, qualify_input_devices};
@@ -26,7 +27,7 @@ use sonlo_audio::wav::{read_pcm16_wav, write_pcm16_wav};
 use sonlo_core::state_machine::{
     CoreAction, CoreEvent, CoreStateMachine, ModelConfigInput, PreflightInput,
 };
-use sonlo_core::traits::{EndpointingMode, RealtimeTranslator, TranslatorEvent};
+use sonlo_core::traits::{RealtimeTranslator, TranslatorEvent};
 use sonlo_core::transcript::merge_transcription_fragment;
 use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState};
 
@@ -91,6 +92,8 @@ pub enum SessionInputSource {
 /// Runtime configuration for [`run_session`].
 #[derive(Clone)]
 pub struct SessionConfig {
+    pub pipeline: TranslationPipeline,
+    pub system_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub endpoint_url: String,
@@ -111,6 +114,8 @@ pub struct SessionConfig {
 impl fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionConfig")
+            .field("pipeline", &self.pipeline)
+            .field("system_prompt", &self.system_prompt)
             .field("provider", &self.provider)
             .field("model_id", &self.model_id)
             .field("endpoint_url", &"<configured>")
@@ -146,6 +151,7 @@ pub enum SessionCommand {
 /// Startup metadata emitted once the initial live connection completes setup.
 #[derive(Debug, Clone)]
 pub struct SessionStartupInfo {
+    pub pipeline: TranslationPipeline,
     pub provider: AiProviderKind,
     pub credential_source: String,
     pub model_id: String,
@@ -406,6 +412,7 @@ impl fmt::Debug for SessionEvent {
 /// Structured summary produced when [`run_session`] finishes cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReport {
+    pub pipeline: String,
     pub mock_local: bool,
     pub provider: String,
     pub credential_source: String,
@@ -428,12 +435,13 @@ pub struct SessionReport {
 }
 
 impl SessionReport {
-    /// Serializes this report into the exact 20-key CLI `P0-PTT-E2E` JSON contract.
+    /// Serializes this report into the exact 21-key CLI `P0-PTT-E2E` JSON contract.
     pub fn to_ptt_e2e_json(&self) -> Value {
         json!({
             "probe": "P0-PTT-E2E",
             "mock_local": self.mock_local,
             "provider": self.provider,
+            "pipeline": self.pipeline,
             "credential_source": self.credential_source,
             "model": self.model,
             "source_lang": self.source_lang,
@@ -475,6 +483,7 @@ struct TurnSession {
     connected_at: Option<Instant>,
     client: Option<AiLiveClient>,
     pending_uplink: VecDeque<Vec<i16>>,
+    turn_started: bool,
     sent_any_audio: bool,
     started_at: Instant,
     first_audio_latency_ms: Option<u64>,
@@ -502,6 +511,7 @@ impl TurnSession {
             connected_at: None,
             client: None,
             pending_uplink: VecDeque::new(),
+            turn_started: false,
             sent_any_audio: false,
             started_at: Instant::now(),
             first_audio_latency_ms: None,
@@ -546,28 +556,25 @@ impl TurnSession {
                 }
             });
         }
-        let mut healthy =
-            tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, client.start_turn(self.turn_gen))
-                .await
-                .is_ok_and(|res| res.is_ok());
-        while healthy {
-            let Some(chunk) = self.pending_uplink.pop_front() else {
-                break;
-            };
-            match tokio::time::timeout(
-                OUTBOUND_SEND_TIMEOUT,
-                client.send_pcm16_chunk(self.turn_gen, &chunk),
-            )
-            .await
-            {
-                Ok(Ok(())) => self.sent_any_audio = true,
-                _ => healthy = false,
-            }
-        }
         self.conn_gen = Some(conn_gen);
         self.connected_at = Some(connected_at);
         self.client = Some(client);
-        healthy
+        while let Some(chunk) = self.pending_uplink.pop_front() {
+            if !self.send_or_buffer_pcm16(chunk, false).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn end_turn(&mut self) {
+        if let Some(client) = &self.client {
+            self.tail_end_turn_sent = true;
+            self.tail_end_turn_sent_at = Some(Instant::now());
+            self.consecutive_silent_samples_24k = 0;
+            let _ =
+                tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, client.end_turn(self.turn_gen)).await;
+        }
     }
 
     async fn send_or_buffer_pcm16(&mut self, pcm16: Vec<i16>, record_dump: bool) -> bool {
@@ -578,6 +585,17 @@ impl TurnSession {
             self.dump_in_16k.extend_from_slice(&pcm16);
         }
         if let Some(ref client) = self.client {
+            // A silent press must leave the socket reusable, with no open activity.
+            if !self.turn_started {
+                if !matches!(
+                    tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, client.start_turn(self.turn_gen))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    return false;
+                }
+                self.turn_started = true;
+            }
             match tokio::time::timeout(
                 OUTBOUND_SEND_TIMEOUT,
                 client.send_pcm16_chunk(self.turn_gen, &pcm16),
@@ -812,12 +830,19 @@ where
     )?;
     state_transitions.push(sm.state().canonical_label().to_string());
 
+    let needs_tail_silence_flush =
+        !config.mock_local && config.pipeline.requires_tail_silence_flush();
     let make_client_cfg = |lang: &str| AiClientConfig {
         provider: config.provider,
         model: config.model_id.clone(),
         endpoint_url: config.endpoint_url.clone(),
         source_language: config.source_lang.clone(),
-        ..AiClientConfig::production(lang, EndpointingMode::AutomaticWithStreamEnd)
+        system_prompt: config.system_prompt.clone(),
+        ..AiClientConfig::for_pipeline(
+            config.pipeline,
+            lang,
+            config.pipeline.default_endpointing_mode(),
+        )
     };
 
     let mut next_conn_gen = sm.active_conn_gen().unwrap_or(1);
@@ -857,6 +882,7 @@ where
     let mut input_mode = config.mode;
     let telemetry = mic_capture.as_ref().map(PhysicalMicCapture::telemetry);
     on_event(SessionEvent::StartupReady(SessionStartupInfo {
+        pipeline: config.pipeline,
         provider: config.provider,
         credential_source: config.credential_source.clone(),
         model_id: config.model_id.clone(),
@@ -1218,16 +1244,9 @@ where
                             let ok = t
                                 .attach_client(ready.conn_gen, ready.connected_at, ready.client, &tx_srv)
                                 .await;
-                            if ok && config.mock_local && !t.tail_end_turn_sent {
-                                t.tail_end_turn_sent = true;
-                                t.tail_end_turn_sent_at = Some(Instant::now());
-                                if let Some(ref c) = t.client {
-                                    let _ = tokio::time::timeout(
-                                        OUTBOUND_SEND_TIMEOUT,
-                                        c.end_turn(t.turn_gen),
-                                    )
-                                    .await;
-                                }
+                            if ok && !needs_tail_silence_flush && !t.tail_end_turn_sent {
+                                t.tail_silence_chunks_remaining = 0;
+                                t.end_turn().await;
                             }
                         } else {
                             ready_client = Some((ready.conn_gen, ready.client, ready.connected_at));
@@ -1597,7 +1616,7 @@ where
                 let mut completed_indices: Vec<usize> = Vec::new();
                 for (idx, turn) in draining_turns.iter_mut().enumerate() {
                     if let Some(ref client) = turn.client {
-                        let model_still_speaking = !config.mock_local
+                        let model_still_speaking = needs_tail_silence_flush
                             && !turn.tail_end_turn_sent
                             && turn.tail_silence_chunks_sent < LIVE_TAIL_MAX_FLUSH_CHUNKS
                             && turn.last_audible_audio_at.is_some_and(|t| {
@@ -1615,14 +1634,7 @@ where
                                 turn.tail_silence_chunks_remaining.saturating_sub(1);
                             turn.tail_silence_chunks_sent += 1;
                         } else if !turn.tail_end_turn_sent {
-                            turn.tail_end_turn_sent = true;
-                            turn.tail_end_turn_sent_at = Some(Instant::now());
-                            turn.consecutive_silent_samples_24k = 0;
-                            let _ = tokio::time::timeout(
-                                OUTBOUND_SEND_TIMEOUT,
-                                client.end_turn(turn.turn_gen),
-                            )
-                            .await;
+                            turn.end_turn().await;
                         }
                     }
 
@@ -1636,10 +1648,10 @@ where
                     let idle_timed_out = !config.mock_local
                         && turn.tail_end_turn_sent
                         && turn.tail_end_turn_sent_at.is_some_and(|t_end| {
-                            let anchor = turn
-                                .last_audible_audio_at
-                                .map_or(t_end, |t_aud| t_aud.max(t_end));
-                            anchor.elapsed() >= Duration::from_secs(3)
+                            match turn.last_audible_audio_at {
+                                Some(last) => last.max(t_end).elapsed() >= Duration::from_secs(3),
+                                None => t_end.elapsed() >= Duration::from_secs(8),
+                            }
                         });
                     let absolute_timed_out = turn.tail_entered_at.is_some_and(|t| {
                         t.elapsed() >= Duration::from_secs(if config.mock_local { 3 } else { 15 })
@@ -1864,7 +1876,7 @@ where
                             output_pipeline.push_pcm24k_mono(&ch);
                         }
                     }
-                    if !discarded.sent_any_audio {
+                    if !discarded.sent_any_audio && !discarded.turn_started {
                         if let (Some(cg), Some(client)) = (discarded.conn_gen, discarded.client) {
                             let original_ts = discarded.connected_at.unwrap_or_else(Instant::now);
                             if ready_client.is_none()
@@ -1899,22 +1911,11 @@ where
 
                 if let Some(mut turn) = active_turn.take() {
                     turn.tail_entered_at = Some(Instant::now());
-                    if config.mock_local {
-                        turn.tail_silence_chunks_remaining = 0;
-                        if let Some(ref c) = turn.client {
-                            turn.tail_end_turn_sent = true;
-                            turn.tail_end_turn_sent_at = Some(Instant::now());
-                            let _ = tokio::time::timeout(
-                                OUTBOUND_SEND_TIMEOUT,
-                                c.end_turn(turn.turn_gen),
-                            )
-                            .await;
-                        } else {
-                            turn.tail_end_turn_sent = false;
-                        }
-                    } else {
+                    if needs_tail_silence_flush {
                         turn.tail_silence_chunks_remaining = LIVE_TAIL_FLUSH_CHUNKS;
-                        turn.tail_end_turn_sent = false;
+                    } else {
+                        turn.tail_silence_chunks_remaining = 0;
+                        turn.end_turn().await;
                     }
                     let tg = turn.turn_gen;
                     draining_turns.push_back(turn);
@@ -1961,6 +1962,7 @@ where
     });
 
     Ok(SessionReport {
+        pipeline: config.pipeline.as_str().to_string(),
         mock_local: config.mock_local,
         provider: if config.mock_local {
             "local-mock".into()

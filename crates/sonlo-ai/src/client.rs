@@ -20,8 +20,8 @@ use sonlo_core::types::SessionUsageMetrics;
 
 use crate::protocol::{
     build_activity_end, build_activity_start, build_audio_stream_end, build_pcm16_audio_chunk,
-    build_setup_message_with_options, parse_server_message, SourceLanguageSetupOptions,
-    DEFAULT_LIVE_TRANSLATE_MODEL,
+    build_setup_message_from_request, parse_server_message, SetupMessageRequest,
+    SourceLanguageSetupOptions, TranslationPipeline,
 };
 
 pub const DEFAULT_LIVE_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -155,6 +155,10 @@ impl AiProviderKind {
 pub enum AiError {
     #[error("unsupported AI provider '{0}' (expected one of: gemini, microsoft, openai, custom)")]
     UnsupportedProvider(String),
+    #[error(
+        "unsupported translation pipeline '{0}' (expected one of: live-prompt, live-translate)"
+    )]
+    UnsupportedPipeline(String),
     #[error("invalid endpoint URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
     #[error("invalid endpoint URL policy: {0}")]
@@ -203,6 +207,8 @@ impl SourceLangDeliveryMode {
 
 #[derive(Clone)]
 pub struct AiClientConfig {
+    pub pipeline: TranslationPipeline,
+    pub system_prompt: Option<String>,
     pub provider: AiProviderKind,
     pub model: String,
     pub endpoint_url: String,
@@ -243,6 +249,8 @@ fn redact_endpoint_url(raw: &str) -> String {
 impl std::fmt::Debug for AiClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiClientConfig")
+            .field("pipeline", &self.pipeline)
+            .field("system_prompt", &self.system_prompt)
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("endpoint_url", &redact_endpoint_url(&self.endpoint_url))
@@ -265,9 +273,36 @@ impl AiClientConfig {
         target_language: impl Into<String>,
         endpointing_mode: EndpointingMode,
     ) -> Self {
+        Self::for_pipeline(
+            TranslationPipeline::LiveTranslate,
+            target_language,
+            endpointing_mode,
+        )
+    }
+
+    pub fn local_mock(
+        endpoint_url: impl Into<String>,
+        target_language: impl Into<String>,
+        endpointing_mode: EndpointingMode,
+    ) -> Self {
+        Self::local_mock_for_pipeline(
+            TranslationPipeline::LiveTranslate,
+            endpoint_url,
+            target_language,
+            endpointing_mode,
+        )
+    }
+
+    pub fn for_pipeline(
+        pipeline: TranslationPipeline,
+        target_language: impl Into<String>,
+        endpointing_mode: EndpointingMode,
+    ) -> Self {
         Self {
             provider: AiProviderKind::default(),
-            model: DEFAULT_LIVE_TRANSLATE_MODEL.to_string(),
+            pipeline,
+            system_prompt: None,
+            model: pipeline.default_model().to_string(),
             endpoint_url: DEFAULT_LIVE_WS_URL.to_string(),
             target_language: target_language.into(),
             source_language: None,
@@ -279,22 +314,16 @@ impl AiClientConfig {
         }
     }
 
-    pub fn local_mock(
+    pub fn local_mock_for_pipeline(
+        pipeline: TranslationPipeline,
         endpoint_url: impl Into<String>,
         target_language: impl Into<String>,
         endpointing_mode: EndpointingMode,
     ) -> Self {
         Self {
             provider: AiProviderKind::CustomLiveWs,
-            model: DEFAULT_LIVE_TRANSLATE_MODEL.to_string(),
             endpoint_url: endpoint_url.into(),
-            target_language: target_language.into(),
-            source_language: None,
-            endpointing_mode,
-            enable_session_resumption: false,
-            resumption_handle: None,
-            ping_interval: Duration::from_secs(5),
-            pong_timeout: Duration::from_secs(3),
+            ..Self::for_pipeline(pipeline, target_language, endpointing_mode)
         }
     }
 }
@@ -450,9 +479,8 @@ impl Drop for AiLiveClient {
 }
 
 impl AiLiveClient {
-    /// Connects and waits for `SetupComplete`, automatically degrading optional source-language
-    /// `setup` fields (`languageCodes` -> `systemInstruction` -> minimal) if the remote endpoint
-    /// rejects an unsupported proto field with WebSocket close code `1007`.
+    /// Waits for setup, retrying unsupported source-language hints after a 1007 rejection.
+    /// Only native translation can safely fall back to a setup without instructions.
     pub async fn connect_ready(
         conn_gen: u64,
         lang_ver: u64,
@@ -467,18 +495,25 @@ impl AiLiveClient {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let attempts: Vec<(SourceLangDeliveryMode, bool, bool)> = if src.is_some() {
-            vec![
+        let attempts = if src.is_some() {
+            let mut modes = vec![
                 (
                     SourceLangDeliveryMode::LanguageCodesAndSystemInstruction,
                     true,
                     true,
                 ),
                 (SourceLangDeliveryMode::SystemInstructionOnly, false, true),
-                (SourceLangDeliveryMode::MinimalAutoFallback, false, false),
-            ]
+            ];
+            if cfg.pipeline == TranslationPipeline::LiveTranslate {
+                modes.push((SourceLangDeliveryMode::MinimalAutoFallback, false, false));
+            }
+            modes
         } else {
-            vec![(SourceLangDeliveryMode::AutoDetect, false, false)]
+            vec![(
+                SourceLangDeliveryMode::AutoDetect,
+                false,
+                cfg.pipeline == TranslationPipeline::LivePrompt,
+            )]
         };
 
         let deadline = tokio::time::Instant::now() + setup_timeout;
@@ -592,18 +627,20 @@ impl AiLiveClient {
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let model_id = if cfg.model.trim().is_empty() {
-            DEFAULT_LIVE_TRANSLATE_MODEL
+            cfg.pipeline.default_model()
         } else {
             cfg.model.as_str()
         };
-        let setup_json = build_setup_message_with_options(
+        let setup_json = build_setup_message_from_request(&SetupMessageRequest {
+            pipeline: cfg.pipeline,
             model_id,
-            &cfg.target_language,
-            cfg.endpointing_mode,
-            cfg.enable_session_resumption,
-            cfg.resumption_handle.as_deref().map(String::as_str),
+            target_language_code: &cfg.target_language,
+            endpointing_mode: cfg.endpointing_mode,
+            enable_session_resumption: cfg.enable_session_resumption,
+            resumption_handle: cfg.resumption_handle.as_deref().map(String::as_str),
             source_opts,
-        );
+            custom_system_instruction: cfg.system_prompt.as_deref(),
+        });
         let setup_frame = Message::Text(setup_json.to_string().into());
         match deadline {
             Some(dl) => tokio::time::timeout_at(dl, ws_sink.send(setup_frame))

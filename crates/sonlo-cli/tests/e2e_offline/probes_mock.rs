@@ -11,6 +11,136 @@ fn cli_p0_1_mock_local_verifies_both_endpointing_modes() {
     assert_eq!(report["modes"].as_array().unwrap().len(), 2);
 }
 
+/// [TC-CLI-025] Both pipelines retain the P0-1 endpointing comparison.
+#[test]
+fn cli_p0_1_pipeline_selection_reports_model_and_both_modes() {
+    let tmp = TempDirGuard::new("p01_pipeline");
+    let file = tmp.join(".env");
+    std::fs::write(&file, "").expect("empty dotenv");
+    for (flags, name, model) in [
+        (&[][..], "live-prompt", "models/gemini-4-live"),
+        (
+            &["--pipeline", "live-prompt"][..],
+            "live-prompt",
+            "models/gemini-4-live",
+        ),
+        (
+            &["--pipeline", "live-translate"][..],
+            "live-translate",
+            "models/gemini-4-live-translate",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sonlo-cli"))
+            .args(["p0-1", "--mock-local", "--env-file"])
+            .arg(&file)
+            .args(flags)
+            .env_remove("SONLO_AI_MODEL")
+            .env_remove("SONLO_AI_PIPELINE")
+            .output()
+            .expect("probe");
+        assert!(out.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("report");
+        assert_eq!(report["pipeline"], name);
+        assert_eq!(report["model"], model);
+        assert_eq!(report["modes"][0]["mode"], "ManualActivity");
+        assert_eq!(report["modes"][1]["mode"], "AutomaticWithStreamEnd");
+        assert_eq!(report["passed"], true);
+    }
+}
+
+/// [TC-CLI-026] Check shared CLI prompt precedence on the wire without exposing text in reports.
+#[tokio::test]
+async fn cli_pipeline_prompt_flags_override_env_and_dotenv_on_wire() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let tmp = TempDirGuard::new("pipeline_prompt");
+    let file = tmp.join(".env");
+    std::fs::write(&file, "SONLO_AI_SYSTEM_PROMPT=file-text\n").expect("prompt file");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("ws://{}/ws", listener.local_addr().expect("address"));
+    for (env, flag, expected) in [
+        (None, None, "file-text"),
+        (Some("env-text"), None, "env-text"),
+        (Some("env-text"), Some("flag-text"), "flag-text"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
+        cmd.args([
+            "p0-1",
+            "--provider",
+            "custom",
+            "--pipeline",
+            "live-prompt",
+            "--model",
+            "custom-model",
+            "--env-file",
+        ])
+        .arg(&file)
+        .env("SONLO_AI_ENDPOINT_URL", &url)
+        .env("SONLO_CUSTOM_API_KEY", "mock")
+        .env_remove("SONLO_AI_SYSTEM_PROMPT");
+        if let Some(text) = env {
+            cmd.env("SONLO_AI_SYSTEM_PROMPT", text);
+        }
+        if let Some(text) = flag {
+            cmd.args(["--system-prompt", text]);
+        }
+        let child = tokio::task::spawn_blocking(move || cmd.output().expect("run probe"));
+        let peer = async {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("connect");
+                let mut ws = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("upgrade");
+                let first = ws.next().await.expect("setup").expect("frame");
+                let payload: Value =
+                    serde_json::from_str(first.to_text().expect("text")).expect("json");
+                captured.push(payload);
+                ws.send(Message::Text(
+                    json!({"setupComplete":{}}).to_string().into(),
+                ))
+                .await
+                .expect("ready");
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let msg: Value = serde_json::from_str(&text).expect("input");
+                    let ri = &msg["realtimeInput"];
+                    if ri.get("activityEnd").is_some() || ri.get("audioStreamEnd").is_some() {
+                        ws.send(Message::Text(
+                            json!({"serverContent":{"turnComplete":true}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .expect("finish");
+                        break;
+                    }
+                }
+            }
+            captured
+        };
+        let setups = tokio::time::timeout(std::time::Duration::from_secs(12), peer)
+            .await
+            .expect("probe deadline");
+        let output = child.await.expect("probe task");
+        assert!(output.status.success());
+        for payload in setups {
+            let setup = &payload["setup"];
+            assert_eq!(setup["systemInstruction"]["parts"][0]["text"], expected);
+            assert_eq!(setup["model"], "custom-model");
+        }
+        let report: Value = serde_json::from_slice(&output.stdout).expect("report");
+        assert_eq!(report["model"], "custom-model");
+        assert!(!report.to_string().contains(expected));
+        for mode in report["modes"].as_array().expect("modes") {
+            assert_eq!(mode["uplink_pcm_ms"], 600);
+        }
+    }
+}
+
 /// [TC-CLI-002] [P0-2]
 #[test]
 fn cli_p0_2_mock_local_verifies_reconnect_and_fault_injections() {

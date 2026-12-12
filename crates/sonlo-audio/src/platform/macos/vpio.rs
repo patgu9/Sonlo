@@ -52,7 +52,7 @@ pub(crate) struct VoiceProcessingIo {
 }
 
 impl VoiceProcessingIo {
-    fn new() -> Result<Self, SonloError> {
+    pub(crate) fn new() -> Result<Self, SonloError> {
         let description = AudioComponentDescription {
             componentType: kAudioUnitType_Output,
             componentSubType: kAudioUnitSubType_VoiceProcessingIO,
@@ -148,22 +148,7 @@ impl VoiceProcessingIo {
             "set output render format",
         )?;
 
-        capture.set_global(
-            kAUVoiceIOProperty_BypassVoiceProcessing,
-            &0u32,
-            "enable voice processing",
-        )?;
-        capture.set_global(
-            kAUVoiceIOProperty_VoiceProcessingEnableAGC,
-            &u32::from(aec.agc_enabled),
-            "configure AGC",
-        )?;
-        let ducking_configured = capture.configure_ducking(aec);
-        capture.set_global(
-            kAUVoiceIOProperty_MuteOutput,
-            &1u32,
-            "mute idle voice processing",
-        )?;
+        let ducking_configured = capture.configure_voice_processing(aec)?;
 
         let max_frames = capture.maximum_frames_per_slice()?.max(MIN_SCRATCH_FRAMES);
         let state = Arc::new(CaptureState::default());
@@ -245,6 +230,26 @@ impl VoiceProcessingIo {
             value,
             operation,
         )
+    }
+
+    pub(crate) fn configure_voice_processing(&self, aec: AecConfig) -> Result<bool, SonloError> {
+        self.set_global(
+            kAUVoiceIOProperty_BypassVoiceProcessing,
+            &0u32,
+            "enable voice processing",
+        )?;
+        self.set_global(
+            kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+            &u32::from(aec.agc_enabled),
+            "configure AGC",
+        )?;
+        let ducking_configured = self.configure_ducking(aec);
+        self.set_global(
+            kAUVoiceIOProperty_MuteOutput,
+            &1u32,
+            "mute idle voice processing",
+        )?;
+        Ok(ducking_configured)
     }
 
     fn configure_ducking(&self, aec: AecConfig) -> bool {

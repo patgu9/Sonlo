@@ -28,7 +28,7 @@ impl StreamingMonoResampler {
     /// When `src_rate == dst_rate`, operates as a zero-overhead passthrough.
     /// Zero rates or extreme ratios outside `[1/32, 32]` degrade safely to a no-op without OOM.
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
-        let chunk_size_in = ((src_rate as usize) / 100).clamp(160, 2048); // ~10 ms blocks
+        let chunk_size_in = ((src_rate as usize) / 100).clamp(160, 2048);
         let mut invalid_rates = if src_rate == 0 || dst_rate == 0 {
             true
         } else {

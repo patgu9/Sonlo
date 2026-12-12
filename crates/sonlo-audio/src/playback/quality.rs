@@ -842,7 +842,6 @@ fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
     const FRAMES: usize = 512;
     let mut h = PullerHarness::new(DST_RATE, 32_768);
 
-    // (a) 1st underrun with 400-frame shortage (<= 656 budget) fast-resumes on full 512-frame callback.
     h.push_dc(13 * FRAMES - 400, 0.6);
     h.render_n(13, false, FRAMES);
     assert_eq!(h.underruns(), 1);
@@ -856,8 +855,6 @@ fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
     );
     assert_eq!(h.buffered(), 0);
 
-    // (b) ~250ms (< 400ms cooldown) later, 2nd underrun with 300-frame shortage (400 + 300 = 700 > 656)
-    // must NOT fast-resume on a single 512-frame callback; must hold until full 80ms (3,840-sample) rebuffer.
     h.push_dc(24 * FRAMES - 300, 0.6);
     h.render_n(24, false, FRAMES);
     assert_eq!(h.underruns(), 2);
@@ -887,7 +884,6 @@ fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
     );
     assert_eq!(h.buffered(), 3_840 - FRAMES);
 
-    // (c) Immediately after full 80ms rebuffer completes, budget resets to 0 so a 400-frame shortage fast-resumes again.
     h.push_dc(368, 0.6);
     h.render_n(8, false, FRAMES);
     assert_eq!(h.underruns(), 3);
@@ -901,8 +897,6 @@ fn cumulative_fast_resume_budget_triggers_rebuffer_and_resets_after_recovery() {
     );
     assert_eq!(h.buffered(), 0);
 
-    // (d) After >= 400ms (19,200+ samples) of healthy continuous playback following a 400-frame fast-resume,
-    // budget resets to 0 so another 400-frame shortage fast-resumes again.
     h.push_dc(38 * FRAMES - 400, 0.6);
     h.render_n(38, false, FRAMES);
     assert_eq!(h.underruns(), 4);
@@ -948,7 +942,6 @@ fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
         }
     };
 
-    // Steady 512-frame bursts to prime the 40ms monitor cushion and enter steady playback.
     for _ in 0..8 {
         push_sine(FRAMES, &mut prod, &mut pushed_signal);
         render_cb(&mut puller, &mut cons, &mut output);
@@ -958,7 +951,6 @@ fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
         "monitor puller must prime within 40ms of steady bursts"
     );
 
-    // 25ms pump pause (2 empty arrival cycles) followed by catch-up burst, then steady bursts.
     render_cb(&mut puller, &mut cons, &mut output);
     render_cb(&mut puller, &mut cons, &mut output);
     push_sine(3 * FRAMES, &mut prod, &mut pushed_signal);
@@ -991,7 +983,6 @@ fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
         "monitor puller must preserve signal sample-for-sample with zero inserted gaps"
     );
 
-    // Extreme >60ms stall: verify smooth fade-out (< 0.05 max step) and clean 30ms rebuffer.
     let stall_start = output.len();
     for _ in 0..7 {
         render_cb(&mut puller, &mut cons, &mut output);
@@ -1011,7 +1002,6 @@ fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
         "extreme stall must fade to silence"
     );
 
-    // Partial refill below 30ms (1,440 samples) must hold rebuffer.
     push_sine(2 * FRAMES, &mut prod, &mut pushed_signal);
     render_cb(&mut puller, &mut cons, &mut output);
     assert!(
@@ -1019,7 +1009,6 @@ fn monitor_puller_absorbs_pump_scheduling_jitter_without_zero_insertions() {
         "monitor puller must hold until 30ms rebuffer cushion accumulates"
     );
 
-    // Reaching >= 30ms rebuffer cushion resumes smoothly without click.
     push_sine(FRAMES, &mut prod, &mut pushed_signal);
     render_cb(&mut puller, &mut cons, &mut output);
     assert!(

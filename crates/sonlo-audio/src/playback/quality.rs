@@ -83,10 +83,20 @@ fn generate_pcm24k_sine(start_sample: usize, count: usize) -> Vec<i16> {
 }
 
 fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> ScenarioReport {
-    let rb = HeapRb::<f32>::new((DST_RATE as usize) * 8);
+    let tuples: Vec<(usize, usize)> = schedule.iter().map(|p| (p.at_ms, p.duration_ms)).collect();
+    run_scheduled_scenario_with(label, DST_RATE, CALLBACK_FRAMES, &tuples)
+}
+
+fn run_scheduled_scenario_with(
+    label: &str,
+    dst_rate: u32,
+    callback_frames: usize,
+    schedule: &[(usize, usize)],
+) -> ScenarioReport {
+    let rb = HeapRb::<f32>::new((dst_rate as usize) * 8);
     let (mut prod, mut cons) = rb.split();
-    let mut resampler = StreamingMonoResampler::new(SRC_RATE, DST_RATE);
-    let mut harness = PullerHarness::new(DST_RATE);
+    let mut resampler = StreamingMonoResampler::new(SRC_RATE, dst_rate);
+    let mut harness = PullerHarness::new(dst_rate);
     let underruns = AtomicUsize::new(0);
 
     let mut src_cursor = 0usize;
@@ -96,15 +106,17 @@ fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> Scenario
     let mut next_pkt_idx = 0usize;
     let mut output = Vec::new();
 
-    let last_pkt_ms = schedule.last().map_or(0, |p| p.at_ms);
+    let last_pkt_ms = schedule.last().map_or(0, |&(at_ms, _)| at_ms);
     let mut quiet_callbacks_after_drain = 0usize;
-    let mut cb_idx = 0usize;
 
     loop {
-        let now_ms = cb_idx * 10;
-        while next_pkt_idx < schedule.len() && schedule[next_pkt_idx].at_ms <= now_ms {
-            let pkt = &schedule[next_pkt_idx];
-            let count = (SRC_RATE as usize * pkt.duration_ms) / 1000;
+        let output_frame = output.len();
+        while next_pkt_idx < schedule.len()
+            && (schedule[next_pkt_idx].0 as u64) * u64::from(dst_rate)
+                <= 1000 * (output_frame as u64)
+        {
+            let (_, duration_ms) = schedule[next_pkt_idx];
+            let count = (SRC_RATE as usize * duration_ms) / 1000;
             let pcm = generate_pcm24k_sine(src_cursor, count);
             src_cursor += count;
             let f32_in = pcm16_to_f32(&pcm);
@@ -130,7 +142,7 @@ fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> Scenario
         harness.render_callback(
             &mut cons,
             draining,
-            CALLBACK_FRAMES,
+            callback_frames,
             &underruns,
             &mut output,
         );
@@ -148,9 +160,8 @@ fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> Scenario
             quiet_callbacks_after_drain = 0;
         }
 
-        cb_idx += 1;
         assert!(
-            now_ms <= last_pkt_ms + 2000,
+            (output_frame as u64) * 1000 <= (last_pkt_ms as u64 + 2000) * u64::from(dst_rate),
             "{label}: scenario failed to drain within 2s after last packet"
         );
     }
@@ -167,7 +178,7 @@ fn run_scheduled_scenario(label: &str, schedule: &[ScheduledPacket]) -> Scenario
         report.active_duration_frames,
         report.duration_excess_frames,
         report.max_internal_near_zero_frames,
-        report.max_internal_near_zero_frames as f64 * 1000.0 / f64::from(DST_RATE),
+        report.max_internal_near_zero_frames as f64 * 1000.0 / f64::from(dst_rate),
         report.internal_multi_frame_gaps,
         report.max_adjacent_step,
         report.max_adjacent_step_idx,
@@ -705,5 +716,75 @@ fn cutoff_reset_clears_fade_and_recovery_state_without_replaying_old_audio() {
     assert!(
         new_turn.iter().all(|&s| (s - (-0.5)).abs() < 1e-6),
         "new turn after reset must start cleanly without old-turn crossfade residue"
+    );
+}
+
+/// [TC-AUD-055] [Playback Quality: Parametric Geometry Sweep]
+#[test]
+fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
+    let mut schedule = vec![(0usize, 160usize)];
+    for at_ms in (160..=580).step_by(20) {
+        schedule.push((at_ms, 20));
+    }
+
+    let mut failures = Vec::new();
+    for rate in [44_100u32, 48_000] {
+        let fade_budget = fade_samples_for_rate(rate);
+        let three_ms = (rate as usize * 3) / 1000;
+        let six_ms = (rate as usize * 6) / 1000;
+
+        for frames in [64usize, 128, 256, 441, 480, 512, 960, 1024] {
+            let label = format!("sweep_{rate}hz_{frames}f");
+            let report = run_scheduled_scenario_with(&label, rate, frames, &schedule);
+            let gap_limit = if (frames as u64) * 1000 <= 20 * u64::from(rate) {
+                frames + three_ms
+            } else {
+                frames * 2
+            };
+            let span_limit = report.pushed_samples + 2 * frames + six_ms;
+            let energy_ratio = report.rendered_energy / report.pushed_energy.max(1e-9);
+
+            if report.pushed_samples == 0
+                || report.active_duration_frames == 0
+                || report.last_active <= report.first_active
+                || !report.output.iter().all(|s| s.is_finite())
+            {
+                failures.push(format!("{label}: invalid or empty signal"));
+            }
+            if report.max_adjacent_step >= 0.05 {
+                failures.push(format!(
+                    "{label}: max_step {:.6} >= 0.05",
+                    report.max_adjacent_step
+                ));
+            }
+            if report.remaining_in_ring != 0
+                || report.active_duration_frames + fade_budget < report.pushed_samples
+                || energy_ratio < 0.95
+            {
+                failures.push(format!(
+                    "{label}: audio loss (remaining={}, active={}, pushed={}, energy_ratio={energy_ratio:.4})",
+                    report.remaining_in_ring, report.active_duration_frames, report.pushed_samples
+                ));
+            }
+            if report.max_internal_near_zero_frames >= gap_limit {
+                failures.push(format!(
+                    "{label}: internal gap {} >= limit {gap_limit}",
+                    report.max_internal_near_zero_frames
+                ));
+            }
+            if report.active_duration_frames > span_limit {
+                failures.push(format!(
+                    "{label}: active span {} > limit {span_limit}",
+                    report.active_duration_frames
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "geometry sweep failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

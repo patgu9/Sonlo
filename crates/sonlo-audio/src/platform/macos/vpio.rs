@@ -300,6 +300,25 @@ impl VoiceProcessingIo {
             tracing::warn!(%error, muted, "VoiceProcessingIO mute change failed");
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn mute_output_property(&self) -> Result<u32, SonloError> {
+        let mut muted = u32::MAX;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: The unit is live, and muted and size point to writable UInt32 storage.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                self.unit,
+                kAUVoiceIOProperty_MuteOutput,
+                kAudioUnitScope_Global,
+                OUTPUT_BUS,
+                ptr::from_mut(&mut muted).cast(),
+                ptr::from_mut(&mut size),
+            )
+        };
+        check_status("query voice processing mute output", status)?;
+        Ok(muted)
+    }
 }
 
 impl Drop for VoiceProcessingIo {

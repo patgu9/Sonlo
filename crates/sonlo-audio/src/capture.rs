@@ -654,4 +654,68 @@ mod tests {
             Err(SonloError::Audio(_))
         ));
     }
+
+    /// [TC-AUD-058] VPIO capture gate keeps MuteOutput disabled across startup and transitions.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vpio_capture_gate_keeps_mute_output_disabled_across_transitions() {
+        let unit = crate::platform::macos::vpio::VoiceProcessingIo::new()
+            .expect("VoiceProcessingIO component should instantiate");
+        let aec = AecConfig::default();
+        let ducking_configured = unit
+            .configure_voice_processing(aec)
+            .expect("VPIO voice processing configuration should succeed");
+        let state = Arc::new(CaptureState::default());
+        let capture = PhysicalMicCapture {
+            backend: CaptureBackend::VoiceProcessingIo(unit),
+            state,
+            telemetry: CaptureTelemetry {
+                requested_mode: aec.mode,
+                active_backend: CaptureBackendKind::VoiceProcessingIo,
+                device_name: "Test Mic".into(),
+                device_uid: "test-mic".into(),
+                sample_rate: 48_000,
+                aec_enabled: true,
+                agc_enabled: aec.agc_enabled,
+                ducking_configured,
+                advanced_ducking: ducking_configured && aec.advanced_ducking,
+                ducking_level: aec.ducking_level,
+                output_device_name: None,
+                output_route: OutputRouteKind::BuiltInSpeaker,
+                plan_reason: "test".into(),
+                fallback_reason: None,
+                bluetooth_mic_warning: false,
+            },
+        };
+        let mute_output = |capture: &PhysicalMicCapture| match &capture.backend {
+            CaptureBackend::VoiceProcessingIo(unit) => unit.mute_output_property(),
+            CaptureBackend::Cpal { .. } => unreachable!("expected VoiceProcessingIo backend"),
+        };
+
+        assert!(
+            !capture.state.active.load(Ordering::Acquire),
+            "capture gate must start closed after VPIO configuration"
+        );
+        assert_eq!(
+            mute_output(&capture),
+            Ok(0),
+            "VPIO MuteOutput must remain 0 after configure_voice_processing to avoid process-wide CoreAudio input mute"
+        );
+
+        capture.set_capture_active(true);
+        assert!(capture.state.active.load(Ordering::Acquire));
+        assert_eq!(
+            mute_output(&capture),
+            Ok(0),
+            "VPIO MuteOutput must remain 0 when capture gate opens"
+        );
+
+        capture.set_capture_active(false);
+        assert!(!capture.state.active.load(Ordering::Acquire));
+        assert_eq!(
+            mute_output(&capture),
+            Ok(0),
+            "VPIO MuteOutput must remain 0 when capture gate closes"
+        );
+    }
 }

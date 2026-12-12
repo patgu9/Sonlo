@@ -5,13 +5,14 @@ mod probes;
 mod ptt;
 mod terminal;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use sonlo_ai::{resolve_setting, TranslationPipeline};
 use sonlo_audio::capture::{AecConfig, AecDuckingLevel, AecMode};
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "sonlo-cli",
     version,
@@ -22,20 +23,57 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Args)]
+struct TranslationArgs {
+    /// Translator pipeline (honors `SONLO_AI_PIPELINE`, defaults to live-prompt).
+    #[arg(long, value_name = "live-prompt|live-translate")]
+    pipeline: Option<String>,
+    /// Live AI model identifier (honors `SONLO_AI_MODEL`).
+    #[arg(long)]
+    model: Option<String>,
+    /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
+    #[arg(long, value_name = "TEXT")]
+    system_prompt: Option<String>,
+}
+
+struct TranslationOptions {
+    pipeline: TranslationPipeline,
+    model_id: String,
+    system_prompt: Option<String>,
+}
+
+impl TranslationArgs {
+    fn resolve(self, env_file: Option<&Path>) -> Result<TranslationOptions> {
+        let pipeline = self
+            .pipeline
+            .or_else(|| resolve_setting("SONLO_AI_PIPELINE", env_file))
+            .as_deref()
+            .map(TranslationPipeline::parse)
+            .transpose()?
+            .unwrap_or_default();
+        let model_id = self
+            .model
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| resolve_setting("SONLO_AI_MODEL", env_file))
+            .unwrap_or_else(|| pipeline.default_model().to_string());
+        let system_prompt = self
+            .system_prompt
+            .or_else(|| resolve_setting("SONLO_AI_SYSTEM_PROMPT", env_file));
+        Ok(TranslationOptions {
+            pipeline,
+            model_id,
+            system_prompt,
+        })
+    }
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// P0-1: Endpointing mode comparison (activityStart/End vs audioStreamEnd), voiceprint & echo.
     #[command(name = "p0-1")]
     P01 {
-        /// Translator pipeline (honors `SONLO_AI_PIPELINE`, defaults to live-prompt).
-        #[arg(long, value_name = "live-prompt|live-translate")]
-        pipeline: Option<String>,
-        /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
-        #[arg(long, value_name = "TEXT")]
-        system_prompt: Option<String>,
-        /// Live AI model identifier (honors `SONLO_AI_MODEL`).
-        #[arg(long)]
-        model: Option<String>,
+        #[command(flatten)]
+        translation: TranslationArgs,
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
         #[arg(long)]
         provider: Option<String>,
@@ -129,18 +167,11 @@ enum Commands {
     /// Full-chain interactive & signal-driven Push-to-Talk simulator (Spacebar / SIGUSR1 / SIGUSR2).
     #[command(name = "ptt")]
     Ptt {
-        /// Translator pipeline (honors `SONLO_AI_PIPELINE`, defaults to live-prompt).
-        #[arg(long, value_name = "live-prompt|live-translate")]
-        pipeline: Option<String>,
-        /// Override the live-prompt interpreter instructions (honors `SONLO_AI_SYSTEM_PROMPT`).
-        #[arg(long, value_name = "TEXT")]
-        system_prompt: Option<String>,
+        #[command(flatten)]
+        translation: TranslationArgs,
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
         #[arg(long)]
         provider: Option<String>,
-        /// Live AI model identifier (also honors `SONLO_AI_MODEL`).
-        #[arg(long)]
-        model: Option<String>,
         /// Custom Live AI WebSocket endpoint URL (also honors `SONLO_AI_ENDPOINT_URL`).
         #[arg(long)]
         endpoint_url: Option<String>,
@@ -217,9 +248,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let report = match cli.command {
         Commands::P01 {
-            pipeline: _,
-            system_prompt: _,
-            model: _,
+            translation,
             provider,
             target_lang,
             wav_in,
@@ -237,6 +266,7 @@ async fn main() -> Result<()> {
                     env_file: env_file.as_ref(),
                     mock_local,
                 },
+                &translation.resolve(env_file.as_deref())?,
                 &target_lang,
                 wav_in.as_ref(),
                 wav_out.as_ref(),
@@ -293,10 +323,8 @@ async fn main() -> Result<()> {
         Commands::Devices => probes::run_devices()?,
         Commands::Providers { env_file } => probes::run_providers(env_file.as_ref())?,
         Commands::Ptt {
-            pipeline: _,
-            system_prompt: _,
+            translation,
             provider,
-            model,
             endpoint_url,
             target_lang,
             source_lang,
@@ -338,11 +366,12 @@ async fn main() -> Result<()> {
                 agc_enabled: !no_aec_agc,
                 advanced_ducking: !no_advanced_ducking,
             };
+            let translation = translation.resolve(env_file.as_deref())?;
             ptt::run_ptt_simulation(ptt::PttCliOptions {
-                pipeline: sonlo_ai::TranslationPipeline::LiveTranslate,
-                system_prompt: None,
+                pipeline: translation.pipeline,
+                system_prompt: translation.system_prompt,
                 provider: provider_kind,
-                model,
+                model: translation.model_id,
                 endpoint_url,
                 target_lang,
                 source_lang: resolved_source_lang,

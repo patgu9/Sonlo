@@ -117,8 +117,12 @@ pub fn normalize_language_code(code: &str) -> Option<&'static str> {
 }
 
 /// Returns the display name of a supported BCP-47 language code.
-pub fn language_display_name(_code: &str) -> Option<&'static str> {
-    None
+pub fn language_display_name(code: &str) -> Option<&'static str> {
+    let trimmed = code.trim();
+    SUPPORTED_LANGUAGES
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(trimmed))
+        .map(|(_, name)| *name)
 }
 
 #[cfg(test)]

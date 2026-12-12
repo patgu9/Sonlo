@@ -9,8 +9,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use sonlo_ai::client::{resolve_provider_endpoint_url, AiProviderKind};
-use sonlo_ai::credentials::resolve_setting;
-use sonlo_ai::{TranslationPipeline, DEFAULT_LIVE_TRANSLATE_MODEL};
+use sonlo_ai::TranslationPipeline;
 use sonlo_audio::capture::AecConfig;
 pub use sonlo_runtime::PttInputMode;
 use sonlo_runtime::{
@@ -29,7 +28,7 @@ pub struct PttCliOptions {
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
     pub provider: AiProviderKind,
-    pub model: Option<String>,
+    pub model: String,
     pub endpoint_url: Option<String>,
     pub target_lang: String,
     pub source_lang: Option<String>,
@@ -92,6 +91,11 @@ fn print_banner(pid: u32, info: &SessionStartupInfo) {
         },
         info.model_id,
         info.credential_source
+    ));
+    hud_log(&format!(
+        "  翻译链路      : {} ({})",
+        info.pipeline.display_name(),
+        info.pipeline.as_str()
     ));
     hud_log(&format!(
         "  输入语言提示  : {} ({})",
@@ -325,11 +329,6 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         opts.env_file.as_ref(),
         opts.mock_local,
     )?;
-    let model_id = opts
-        .model
-        .clone()
-        .or_else(|| resolve_setting("SONLO_AI_MODEL", opts.env_file.as_deref()))
-        .unwrap_or_else(|| DEFAULT_LIVE_TRANSLATE_MODEL.to_string());
     let endpoint_url = if opts.mock_local {
         spawn_local_mock(MockBehavior::NormalEchoAndTranscribe).await?
     } else {
@@ -355,7 +354,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         pipeline: opts.pipeline,
         system_prompt: opts.system_prompt,
         provider: opts.provider,
-        model_id,
+        model_id: opts.model,
         endpoint_url,
         api_key: resolved_key.key,
         credential_source: resolved_key.source.label(),
@@ -399,7 +398,7 @@ mod tests {
             pipeline: TranslationPipeline::LiveTranslate,
             system_prompt: None,
             provider: AiProviderKind::CustomLiveWs,
-            model: Some("live-model".into()),
+            model: "live-model".into(),
             endpoint_url: Some(
                 "wss://user:secret-pass@example.com/ws?key=AIzaSecretToken123".into(),
             ),

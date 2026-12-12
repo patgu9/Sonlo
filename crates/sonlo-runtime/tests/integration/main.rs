@@ -222,14 +222,15 @@ async fn live_prompt_silent_tap_reuses_socket_and_ends_next_speech_immediately()
         }
         (setup, frames)
     };
-    let (report, (payload, frames)) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(session, peer)
-    })
-    .await
-    .expect("speech on original socket");
+    let (report, (payload, frames)) =
+        Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session, peer)
+        }))
+        .await
+        .expect("speech on original socket");
     let report = report.expect("session");
     assert!(discarded);
-    assert!(frames.first() == Some(&json!({"activityStart":{}})));
+    assert_eq!(frames.first(), Some(&json!({"activityStart":{}})));
     assert_eq!(frames.last(), Some(&json!({"activityEnd":{}})));
     assert!(frames.len() >= 3);
     assert!(frames[1..frames.len() - 1]

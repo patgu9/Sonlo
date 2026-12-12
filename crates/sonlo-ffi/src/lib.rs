@@ -13,7 +13,7 @@ use std::thread::{JoinHandle, ThreadId};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use sonlo_ai::{resolve_provider_endpoint_url, AiProviderKind, DEFAULT_LIVE_TRANSLATE_MODEL};
+use sonlo_ai::{resolve_provider_endpoint_url, AiProviderKind, TranslationPipeline};
 use sonlo_audio::capture::{AecConfig, AecMode};
 use sonlo_audio::devices::{
     enumerate_cpal_input_devices, inspect_default_output_device, qualify_input_devices,
@@ -246,6 +246,15 @@ impl NativeAppEngine {
     ) -> Result<(), FfiError> {
         let provider = AiProviderKind::parse(&config.provider)
             .map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
+        let pipeline = config
+            .pipeline
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(TranslationPipeline::parse)
+            .transpose()
+            .map_err(|e| FfiError::InvalidConfig(e.to_string()))?
+            .unwrap_or_default();
         let aec_mode =
             AecMode::parse(&config.aec_mode).map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
         let normalized_lang = normalize_language_code(&config.target_lang)
@@ -280,12 +289,13 @@ impl NativeAppEngine {
         };
 
         let session_cfg = SessionConfig {
-            pipeline: sonlo_ai::TranslationPipeline::LiveTranslate,
-            system_prompt: None,
+            pipeline,
+            system_prompt: config.system_prompt,
             provider,
             model_id: config
                 .model
-                .unwrap_or_else(|| DEFAULT_LIVE_TRANSLATE_MODEL.to_string()),
+                .filter(|model| !model.trim().is_empty())
+                .unwrap_or_else(|| pipeline.default_model().to_string()),
             endpoint_url,
             api_key,
             credential_source: if config.mock_local {

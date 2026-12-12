@@ -150,7 +150,6 @@ async fn cli_live_prompt_sigalrm_cycles_language_and_keeps_terms_private() {
         (setups, sockets)
     });
 
-    // Use a fixture instead of the microphone. The peer only acknowledges setup, with no playback.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sonlo-cli"));
     cmd.args([
         "ptt",

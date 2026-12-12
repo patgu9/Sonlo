@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified lint, format, rustdoc, script, and license-isolation gate for Sonlo.
+# Unified lint, format, rustdoc, script, and GPL-3.0-only license compliance gate for Sonlo.
 # Usage:
 #   ./scripts/lint.sh         # Check mode (CI / pre-commit / verification gate)
 #   ./scripts/lint.sh --fix   # Auto-format Rust & Python, then run all checks
@@ -169,7 +169,7 @@ else
   echo "[lint]   note: ruff not found; skipping Python lint."
 fi
 
-echo "[lint] 7/8 Apache 2.0 vs GPLv3 license isolation..."
+echo "[lint] 7/8 GPL-3.0-only license compliance and driver boundary..."
 ./scripts/verify-licenses.sh
 
 echo "[lint] 8/8 Workspace architecture, crate boundaries, and test hygiene..."

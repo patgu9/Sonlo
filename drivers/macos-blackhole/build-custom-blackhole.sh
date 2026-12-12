@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep the GPLv3 Sonlo Virtual Mic HAL driver build isolated from the Apache-2.0 app.
+# Keep the GPLv3 Sonlo Virtual Mic HAL driver build isolated from crates/ and apps/.
 # Pins ExistentialAudio/BlackHole commit and emits generated/device-manifest.json.
 set -euo pipefail
 

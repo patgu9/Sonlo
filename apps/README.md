@@ -1,6 +1,6 @@
 # Sonlo Native Application Shells (`apps/`)
 
-This directory hosts thin, platform-native desktop shells for macOS and Windows. All shells are licensed under **Apache-2.0** and remain strictly isolated from copyleft virtual audio drivers under `drivers/`.
+This directory hosts thin, platform-native desktop shells for macOS and Windows. All shells are licensed under **GPL-3.0-only** and remain architecturally isolated from the out-of-process virtual audio drivers under `drivers/`.
 
 ## Layered Architecture
 

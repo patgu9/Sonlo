@@ -1,6 +1,6 @@
 # Sonlo macOS Native Shell (`apps/macos/`)
 
-Apache-2.0 native macOS desktop shell built with **SwiftUI + AppKit**, linked against `crates/sonlo-ffi` (via UniFFI XCFramework).
+GPL-3.0-only native macOS desktop shell built with **SwiftUI + AppKit**, linked against `crates/sonlo-ffi` (via UniFFI XCFramework).
 
 ## Planned Responsibilities
 

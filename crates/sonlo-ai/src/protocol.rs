@@ -147,6 +147,11 @@ pub fn render_live_prompt_template(template: &str, params: &LivePromptParams<'_>
             break;
         };
         rendered.push_str(prefix);
+        if key.contains("{{") {
+            rendered.push_str("{{");
+            remaining = rest;
+            continue;
+        }
         remaining = suffix;
         let value = match key.trim_ascii() {
             "to" => to.as_str(),
@@ -425,7 +430,7 @@ pub fn build_setup_message_from_request(req: &SetupMessageRequest<'_>) -> Value 
                 .custom_system_instruction
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            Some(if let Some(template) = custom {
+            let rendered = custom.map(|template| {
                 render_live_prompt_template(
                     template,
                     &LivePromptParams {
@@ -434,12 +439,14 @@ pub fn build_setup_message_from_request(req: &SetupMessageRequest<'_>) -> Value 
                         terms_prompt: req.terms_prompt,
                     },
                 )
-            } else {
-                build_live_prompt_system_instruction_with_terms(
+            });
+            Some(match rendered {
+                Some(text) if !text.is_empty() => text,
+                _ => build_live_prompt_system_instruction_with_terms(
                     req.target_language_code,
                     source.as_deref(),
                     req.terms_prompt,
-                )
+                ),
             })
         }
     };

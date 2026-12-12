@@ -7,9 +7,9 @@
 
 | Rule | Enforced by |
 | --- | --- |
-| Pass Rust formatting, host & Windows MSVC (`x86_64-pc-windows-msvc`) Clippy (`-D warnings`, default & `--no-default-features`), rustdoc, shell/Python lint, license isolation, and architecture checks. | `./scripts/lint.sh` |
+| Pass Rust formatting, host & Windows MSVC (`x86_64-pc-windows-msvc`) Clippy (`-D warnings`, default & `--no-default-features`), rustdoc, shell/Python lint, GPL-3.0-only license compliance, and architecture checks. | `./scripts/lint.sh` |
 | Pass locked workspace tests (`L0`–`L2`, excluding `#[ignore]` live tests) with default features and with `--no-default-features`. | `cargo test --workspace --locked`, `cargo test --workspace --no-default-features --locked` |
-| Keep Apache-2.0 workspace crates isolated from copyleft dependencies and drivers (`drivers/macos-blackhole/`). | `./scripts/verify-licenses.sh`, `python3 scripts/check-architecture.py --check metadata` |
+| Keep workspace crates unified under `GPL-3.0-only` with GPLv3-compatible dependencies and keep drivers isolated under `drivers/macos-blackhole/`. | `./scripts/verify-licenses.sh`, `python3 scripts/check-architecture.py --check metadata` |
 | Keep 6-crate dependencies strictly one-way (`sonlo-core` → `sonlo-audio`/`sonlo-ai` → `sonlo-runtime` → `sonlo-ffi`/`sonlo-cli`), inherit `[lints] workspace = true`, and `#![forbid(unsafe_code)]` in `sonlo-core`, `sonlo-ai`, `sonlo-runtime`, and `sonlo-ffi`. | `python3 scripts/check-architecture.py --check metadata` |
 | Define `AudioBackend` and `RealtimeTranslator` only in `crates/sonlo-core/src/traits.rs`, omit `"speechConfig"` in production, pass API keys as `Zeroizing<String>`/`&str`, and enforce synchronous `SessionCommand::ScreenLock` release & mute before teardown in `crates/sonlo-runtime/src/session.rs`. | `python3 scripts/check-architecture.py --check traits` |
 | Keep production lint suppressions within the expiring allowlist in `scripts/check-architecture.py` (`ALLOWED_PROD_SUPPRESSIONS`); fix underlying signatures instead of adding `#[allow]`. | `python3 scripts/check-architecture.py --check suppressions` |

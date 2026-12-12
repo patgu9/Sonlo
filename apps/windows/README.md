@@ -1,6 +1,6 @@
 # Sonlo Windows Native Shell (`apps/windows/`)
 
-Apache-2.0 native Windows 11 desktop shell built with **WinUI 3 (Windows App SDK / C#)**, linked against `crates/sonlo-ffi` (via UniFFI-cs / native DLL).
+GPL-3.0-only native Windows 11 desktop shell built with **WinUI 3 (Windows App SDK / C#)**, linked against `crates/sonlo-ffi` (via UniFFI-cs / native DLL).
 
 ## Planned Responsibilities
 

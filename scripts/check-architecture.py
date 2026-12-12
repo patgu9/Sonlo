@@ -2,7 +2,7 @@
 """Executable architecture, dependency-boundary, non-goal, and test-hygiene gate for Sonlo.
 
 Replaces unstructured prose rules with deterministic CI checks:
-  1. Workspace crate license == Apache-2.0 and `[lints] workspace = true`.
+  1. Workspace crate license == GPL-3.0-only and `[lints] workspace = true`.
   2. Strict unidirectional crate dependency boundaries (`sonlo-core`, `sonlo-audio`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`, `sonlo-cli`).
   3. `#![forbid(unsafe_code)]` in pure-Rust crates (`sonlo-core`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`).
   4. `AudioBackend` and `RealtimeTranslator` traits defined only in `crates/sonlo-core/src/traits.rs`.
@@ -162,6 +162,55 @@ def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
     return "".join(code)
 
 
+GPLV3_INCOMPATIBLE_LICENSE_RE = re.compile(
+    r"\b(?:GPL-2\.0-only|LGPL-2\.0-only|CDDL|EPL-1\.0|MS-PL|MPL-1\.1|OpenSSL|SSPL|BUSL)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_gplv3_incompatible_spdx(expr: str) -> bool:
+    tokens = re.findall(r"\(|\)|\bAND\b|\bOR\b|/|[^()/\s]+", expr)
+    if not tokens:
+        return False
+    pos = 0
+
+    def parse_or() -> bool:
+        nonlocal pos
+        result = parse_and()
+        while pos < len(tokens) and tokens[pos] in ("OR", "/"):
+            pos += 1
+            rhs = parse_and()
+            result = result and rhs
+        return result
+
+    def parse_and() -> bool:
+        nonlocal pos
+        result = parse_atom()
+        while pos < len(tokens) and tokens[pos] == "AND":
+            pos += 1
+            rhs = parse_atom()
+            result = result or rhs
+        return result
+
+    def parse_atom() -> bool:
+        nonlocal pos
+        if pos < len(tokens) and tokens[pos] == "(":
+            pos += 1
+            result = parse_or()
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            return result
+        atom_parts: list[str] = []
+        while pos < len(tokens) and tokens[pos] not in ("(", ")", "AND", "OR", "/"):
+            atom_parts.append(tokens[pos])
+            pos += 1
+        if not atom_parts:
+            return False
+        return bool(GPLV3_INCOMPATIBLE_LICENSE_RE.search(" ".join(atom_parts)))
+
+    return parse_or()
+
+
 def check_cargo_metadata(root: Path, errors: list[str]) -> None:
     proc = subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
@@ -175,26 +224,21 @@ def check_cargo_metadata(root: Path, errors: list[str]) -> None:
         return
     meta = json.loads(proc.stdout)
     workspace_ids = set(meta.get("workspace_members", []))
-    copyleft_re = re.compile(r"\b(?:A|L)?GPL\b", re.IGNORECASE)
 
     for pkg in meta.get("packages", []):
         name = pkg["name"]
         lic = (pkg.get("license") or "").strip()
 
         if pkg["id"] not in workspace_ids:
-            if lic:
-                or_branches = [branch.strip() for branch in re.split(r"\s+OR\s+|/", lic)]
-                if or_branches and all(copyleft_re.search(branch) for branch in or_branches):
-                    errors.append(
-                        f"Cargo.lock: transitive dependency `{name}` has copyleft-only license `{lic}` (TR9)."
-                    )
+            if lic and _is_gplv3_incompatible_spdx(lic):
+                errors.append(f"Cargo.lock: transitive dependency `{name}` has GPLv3-incompatible license `{lic}`.")
             continue
 
         manifest_path = Path(pkg["manifest_path"])
         rel_manifest = manifest_path.relative_to(root)
 
-        if lic != "Apache-2.0":
-            errors.append(f"{rel_manifest}: workspace crate `{name}` must declare Apache-2.0 license.")
+        if lic != "GPL-3.0-only":
+            errors.append(f"{rel_manifest}: workspace crate `{name}` must declare GPL-3.0-only license.")
 
         manifest_text = manifest_path.read_text(encoding="utf-8")
         if not re.search(r"(?m)^\[lints\]\s*\n\s*workspace\s*=\s*true\b", manifest_text):

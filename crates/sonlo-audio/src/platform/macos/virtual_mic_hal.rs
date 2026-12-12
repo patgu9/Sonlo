@@ -998,3 +998,296 @@ impl Drop for LiveHalWriter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::playback::pcm16_to_f32;
+
+    const SRC_RATE: u32 = 24_000;
+    const DST_RATE: u32 = 48_000;
+    const CALLBACK_FRAMES: usize = 480;
+    const SINE_HZ: f64 = 200.0;
+    const SINE_PEAK: f64 = 24_000.0;
+    const NEAR_ZERO_EPS: f32 = 1e-4;
+    const ACTIVE_EPS: f32 = 1e-3;
+
+    #[repr(C)]
+    struct TwoBufferList {
+        m_number_buffers: u32,
+        m_buffers: [AudioBuffer; 2],
+    }
+
+    fn make_test_ctx(
+        cons: ringbuf::HeapCons<f32>,
+        flush_epoch: Arc<AtomicU64>,
+        draining: Arc<AtomicBool>,
+        underruns: Arc<AtomicUsize>,
+    ) -> StreamWriterCtx {
+        let seen_flush_epoch = flush_epoch.load(Ordering::Acquire);
+        StreamWriterCtx {
+            cons,
+            flush_epoch,
+            seen_flush_epoch,
+            draining,
+            jitter_gate: JitterPlaybackGate::for_sample_rate(DST_RATE),
+            underruns,
+            fade_samples: fade_samples_for_rate(DST_RATE),
+            last_sample: 0.0,
+        }
+    }
+
+    fn invoke_interleaved_stereo_io_proc(ctx: &mut StreamWriterCtx, frames: usize) -> Vec<f32> {
+        let mut stereo = vec![0.0_f32; frames * 2];
+        let mut abl = AudioBufferList {
+            mNumberBuffers: 1,
+            mBuffers: [AudioBuffer {
+                mNumberChannels: 2,
+                mDataByteSize: (stereo.len() * std::mem::size_of::<f32>()) as u32,
+                mData: stereo.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        // SAFETY: `abl` is a properly aligned stack `AudioBufferList` backed by `stereo`, and
+        // `ctx` is an exclusively borrowed `StreamWriterCtx` live for the call duration.
+        let status = unsafe {
+            stream_writer_io_proc(
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::from_mut(&mut abl),
+                ptr::null(),
+                ptr::from_mut(ctx).cast::<c_void>(),
+            )
+        };
+        assert_eq!(status, 0);
+        let mut mono = Vec::with_capacity(frames);
+        for pair in stereo.chunks_exact(2) {
+            assert_eq!(pair[0], pair[1], "interleaved stereo channels must match");
+            mono.push(pair[0]);
+        }
+        mono
+    }
+
+    fn invoke_non_interleaved_stereo_io_proc(ctx: &mut StreamWriterCtx, frames: usize) -> Vec<f32> {
+        const {
+            assert!(
+                std::mem::offset_of!(TwoBufferList, m_buffers)
+                    == std::mem::offset_of!(AudioBufferList, mBuffers)
+            );
+            assert!(
+                std::mem::align_of::<TwoBufferList>() == std::mem::align_of::<AudioBufferList>()
+            );
+        }
+        let mut left = vec![0.0_f32; frames];
+        let mut right = vec![0.0_f32; frames];
+        let mut abl = TwoBufferList {
+            m_number_buffers: 2,
+            m_buffers: [
+                AudioBuffer {
+                    mNumberChannels: 1,
+                    mDataByteSize: (left.len() * std::mem::size_of::<f32>()) as u32,
+                    mData: left.as_mut_ptr().cast::<c_void>(),
+                },
+                AudioBuffer {
+                    mNumberChannels: 1,
+                    mDataByteSize: (right.len() * std::mem::size_of::<f32>()) as u32,
+                    mData: right.as_mut_ptr().cast::<c_void>(),
+                },
+            ],
+        };
+        // SAFETY: `TwoBufferList` has identical C layout and alignment to a 2-buffer
+        // `AudioBufferList`, backed by `left` and `right` for the duration of the call.
+        let status = unsafe {
+            stream_writer_io_proc(
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::from_mut(&mut abl).cast::<AudioBufferList>(),
+                ptr::null(),
+                ptr::from_mut(ctx).cast::<c_void>(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(left, right, "non-interleaved stereo channels must match");
+        left
+    }
+
+    fn run_paced_io_proc(non_interleaved: bool) {
+        let layout_name = if non_interleaved {
+            "hal_non_interleaved"
+        } else {
+            "hal_interleaved"
+        };
+        let rb = HeapRb::<f32>::new((DST_RATE as usize) * 8);
+        let (mut prod, cons) = rb.split();
+        let flush_epoch = Arc::new(AtomicU64::new(0));
+        let draining = Arc::new(AtomicBool::new(false));
+        let underruns = Arc::new(AtomicUsize::new(0));
+        let mut ctx = make_test_ctx(
+            cons,
+            Arc::clone(&flush_epoch),
+            Arc::clone(&draining),
+            Arc::clone(&underruns),
+        );
+        let mut resampler = StreamingMonoResampler::new(SRC_RATE, DST_RATE);
+
+        let mut schedule = vec![(0usize, 160usize)];
+        for step in 0..10 {
+            schedule.push((160 + step * 20, 20));
+        }
+
+        let mut src_cursor = 0usize;
+        let mut pushed_samples = 0usize;
+        let mut next_pkt_idx = 0usize;
+        let mut output = Vec::new();
+        let mut quiet_after_drain = 0usize;
+
+        for cb_idx in 0..200 {
+            let now_ms = cb_idx * 10;
+            while next_pkt_idx < schedule.len() && schedule[next_pkt_idx].0 <= now_ms {
+                let (_, dur_ms) = schedule[next_pkt_idx];
+                let count = (SRC_RATE as usize * dur_ms) / 1000;
+                let pcm: Vec<i16> = (0..count)
+                    .map(|i| {
+                        let phase =
+                            2.0 * std::f64::consts::PI * SINE_HZ * ((src_cursor + i) as f64)
+                                / f64::from(SRC_RATE);
+                        (phase.sin() * SINE_PEAK).round() as i16
+                    })
+                    .collect();
+                src_cursor += count;
+                for s in resampler.push(&pcm16_to_f32(&pcm)) {
+                    pushed_samples += 1;
+                    assert!(prod.try_push(s).is_ok());
+                }
+                next_pkt_idx += 1;
+                if next_pkt_idx == schedule.len() {
+                    for s in resampler.flush() {
+                        pushed_samples += 1;
+                        assert!(prod.try_push(s).is_ok());
+                    }
+                    draining.store(true, Ordering::Release);
+                }
+            }
+
+            let mono = if non_interleaved {
+                invoke_non_interleaved_stereo_io_proc(&mut ctx, CALLBACK_FRAMES)
+            } else {
+                invoke_interleaved_stereo_io_proc(&mut ctx, CALLBACK_FRAMES)
+            };
+            let cb_peak = mono.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            output.extend_from_slice(&mono);
+
+            if draining.load(Ordering::Acquire)
+                && ctx.cons.occupied_len() == 0
+                && cb_peak < NEAR_ZERO_EPS
+            {
+                quiet_after_drain += 1;
+                if quiet_after_drain >= 4 {
+                    break;
+                }
+            } else {
+                quiet_after_drain = 0;
+            }
+        }
+
+        let first_active = output
+            .iter()
+            .position(|s| s.abs() > ACTIVE_EPS)
+            .unwrap_or(0);
+        let last_active = output
+            .iter()
+            .rposition(|s| s.abs() > ACTIVE_EPS)
+            .unwrap_or(0);
+        let active_span = last_active.saturating_sub(first_active) + 1;
+        let duration_excess = active_span.saturating_sub(pushed_samples);
+        let mut max_near_zero = 0usize;
+        let mut run = 0usize;
+        for &s in &output[first_active..=last_active] {
+            if s.abs() < NEAR_ZERO_EPS {
+                run += 1;
+                max_near_zero = max_near_zero.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let max_step = output
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        let underrun_count = underruns.load(Ordering::Relaxed);
+        let fade_budget = fade_samples_for_rate(DST_RATE);
+
+        println!(
+            "[{layout_name}] pushed={pushed_samples} active_span={active_span} excess={duration_excess} max_near_zero={max_near_zero} ({:.2}ms) max_step={max_step:.6} underruns={underrun_count}",
+            max_near_zero as f64 * 1000.0 / f64::from(DST_RATE)
+        );
+
+        assert_eq!(ctx.cons.occupied_len(), 0);
+        assert!(underrun_count <= 1);
+        assert!(
+            max_near_zero < fade_budget,
+            "{layout_name}: internal silence must stay < 3 ms ({fade_budget} frames), got {max_near_zero}"
+        );
+        assert!(
+            duration_excess <= CALLBACK_FRAMES,
+            "{layout_name}: duration excess must be <= {CALLBACK_FRAMES}, got {duration_excess}"
+        );
+        assert!(
+            max_step < 0.05,
+            "{layout_name}: peak adjacent step must stay < 0.05, got {max_step:.6}"
+        );
+    }
+
+    /// [TC-AUD-055] [HAL IOProc Paced Playback Both Layouts]
+    #[test]
+    fn stream_writer_io_proc_eliminates_paced_stutter_across_both_buffer_layouts() {
+        run_paced_io_proc(false);
+        run_paced_io_proc(true);
+    }
+
+    /// [TC-AUD-056] [HAL IOProc Flush Epoch Cutoff]
+    #[test]
+    fn stream_writer_io_proc_flush_epoch_cutoff_clears_state_without_replay() {
+        let rb = HeapRb::<f32>::new(16_384);
+        let (mut prod, cons) = rb.split();
+        let flush_epoch = Arc::new(AtomicU64::new(0));
+        let draining = Arc::new(AtomicBool::new(false));
+        let underruns = Arc::new(AtomicUsize::new(0));
+        let mut ctx = make_test_ctx(
+            cons,
+            Arc::clone(&flush_epoch),
+            Arc::clone(&draining),
+            Arc::clone(&underruns),
+        );
+
+        // Trigger a single-frame mid-callback underrun on high-amplitude audio.
+        for _ in 0..(CALLBACK_FRAMES * 13 - 1) {
+            assert!(prod.try_push(0.85).is_ok());
+        }
+        for _ in 0..13 {
+            let _ = invoke_interleaved_stereo_io_proc(&mut ctx, CALLBACK_FRAMES);
+        }
+        assert_eq!(underruns.load(Ordering::Relaxed), 1);
+
+        // Bump flush_epoch (barge-in cutoff) and verify immediate silence without replaying old fade.
+        flush_epoch.fetch_add(1, Ordering::AcqRel);
+        let after_flush = invoke_non_interleaved_stereo_io_proc(&mut ctx, CALLBACK_FRAMES);
+        assert!(
+            after_flush.iter().all(|&s| s == 0.0),
+            "flush_epoch cutoff must emit pure silence without old-turn fade residue"
+        );
+
+        // Partial new turn (< 120 ms) must not fast-resume after flush_epoch cutoff.
+        for _ in 0..960 {
+            assert!(prod.try_push(-0.4).is_ok());
+        }
+        let partial = invoke_interleaved_stereo_io_proc(&mut ctx, CALLBACK_FRAMES);
+        assert!(
+            partial.iter().all(|&s| s == 0.0),
+            "post-cutoff turn must wait for full 120 ms onset prime"
+        );
+    }
+}

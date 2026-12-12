@@ -231,6 +231,9 @@ pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
 }
 
 #[cfg(test)]
+mod quality;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ringbuf::traits::{Observer, Producer, Split};

@@ -8,7 +8,7 @@ use crate::resampler::StreamingMonoResampler;
 
 const SRC_RATE: u32 = 24_000;
 const DST_RATE: u32 = 48_000;
-const CALLBACK_FRAMES: usize = 480; // 10 ms at 48 kHz
+const CALLBACK_FRAMES: usize = 480;
 const SINE_HZ: f64 = 200.0;
 const SINE_PEAK: f64 = 24_000.0;
 const NEAR_ZERO_EPS: f32 = 1e-4;
@@ -323,7 +323,7 @@ fn paced_20ms_chunks_avoid_rebuffer_dropout_clicks_and_audio_loss() {
         .collect();
 
     let report = run_scenario("paced_20ms", DST_RATE, CALLBACK_FRAMES, &schedule);
-    let fade_budget = fade_samples_for_rate(DST_RATE); // 144 frames = 3 ms
+    let fade_budget = fade_samples_for_rate(DST_RATE);
 
     assert_eq!(report.remaining_in_ring, 0, "all pushed samples must drain");
     assert!(
@@ -444,7 +444,6 @@ fn longer_stall_gates_at_80ms_counts_once_and_resumes_without_click() {
 /// [TC-AUD-052] [Playback Quality: Single-Frame Shortage & Drain Fade]
 #[test]
 fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
-    // Part A: Single-frame mid-callback underrun (!draining) must fade smoothly across callbacks.
     let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, 1, 0.8);
     h.render(false, CALLBACK_FRAMES);
     assert_eq!(
@@ -467,7 +466,6 @@ fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
         "single-frame underrun fade + resume must have no jump > 0.05, got {peak_step_underrun:.6}"
     );
 
-    // Parts B & C: Single-frame mid-callback drain and exact-boundary drain fade smoothly with 0 underruns.
     for (label, samples) in [
         ("single_frame_drain", CALLBACK_FRAMES - 1),
         ("boundary_drain", CALLBACK_FRAMES),
@@ -489,9 +487,8 @@ fn single_frame_shortage_and_drain_fade_continuously_across_callbacks() {
 /// [TC-AUD-053] [Playback Quality: Recovery Budget & Rebuffer Boundary]
 #[test]
 fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
-    let fade_budget = fade_samples_for_rate(DST_RATE); // 144 frames = 3 ms
+    let fade_budget = fade_samples_for_rate(DST_RATE);
 
-    // Case 1: Regular callback (480 <= 20ms) shortage > 3ms recovers immediately on full next callback.
     {
         let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget + 56, 0.7);
         h.push_dc(CALLBACK_FRAMES, -0.7);
@@ -514,8 +511,6 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         );
     }
 
-    // Case 2: Regular callback just inside (gap == 480 + 144 = 624): next partial NOT consumed,
-    // then full callback within cumulative budget fast-resumes smoothly.
     {
         let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget, 0.7);
         h.push_dc(CALLBACK_FRAMES - 1, -0.7);
@@ -541,7 +536,6 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         );
     }
 
-    // Case 3: Regular callback just beyond (gap == 480 + 145 = 625) -> expires into 80ms fallback.
     {
         let mut h = dc_after_mid_callback_underrun(CALLBACK_FRAMES, 13, fade_budget + 1, 0.6);
         h.push_dc(CALLBACK_FRAMES - 1, 0.6);
@@ -564,10 +558,8 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         assert_eq!(h.underruns(), 1);
     }
 
-    // Case 4: Oversized callback (> 20ms, 1024@48k, budget == 2048): just inside vs just beyond.
     {
         const OVERSIZED_FRAMES: usize = 1024;
-        // Just inside: 1023 missing + 1024 partial wait = 2047 <= 2048 -> resumes on 2nd 20ms packet.
         let mut h = dc_after_mid_callback_underrun(OVERSIZED_FRAMES, 7, OVERSIZED_FRAMES - 1, 0.6);
         h.push_dc(960, 0.6);
         h.render(false, OVERSIZED_FRAMES);
@@ -584,7 +576,6 @@ fn short_mid_callback_shortage_recovery_rules_and_long_shortage_rebuffer() {
         assert_eq!(h.underruns(), 1);
         assert!(max_step(&h.output[1..]) < 0.05);
 
-        // Just beyond: 1 missing + 2 partial waits (2049 > 2048) -> falls back to 80ms rebuffer.
         let mut h2 = dc_after_mid_callback_underrun(OVERSIZED_FRAMES, 7, 1, 0.6);
         for (push, expect_buffered) in [(960, 960), (63, 1023), (897, 1920)] {
             h2.push_dc(push, 0.6);
@@ -628,7 +619,7 @@ fn cutoff_reset_clears_fade_and_recovery_state_without_replaying_old_audio() {
     );
 }
 
-/// [TC-AUD-055] [Playback Quality: Parametric Geometry Sweep]
+/// [TC-AUD-057] [Playback Quality: Parametric Geometry Sweep]
 #[test]
 fn paced_20ms_geometry_sweep_avoids_rebuffer_silence_clicks_and_loss() {
     let schedule: Vec<_> = std::iter::once((0usize, 160usize))

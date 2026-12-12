@@ -182,7 +182,6 @@ def check_cargo_metadata(root: Path, errors: list[str]) -> None:
         lic = (pkg.get("license") or "").strip()
 
         if pkg["id"] not in workspace_ids:
-            # Verify transitive Cargo dependencies are not sole-licensed under GPL/LGPL/AGPL.
             if lic:
                 or_branches = [branch.strip() for branch in re.split(r"\s+OR\s+|/", lic)]
                 if or_branches and all(copyleft_re.search(branch) for branch in or_branches):
@@ -891,7 +890,6 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
                 f"{rel}: pass API keys as `Zeroizing<String>` or `&str`, never owned `api_key: String` (TR26)."
             )
 
-    # Guard the SafetyGate silence and capture invariant in CoreStateMachine::transition_to.
     sm_path = root / "crates/sonlo-core/src/state_machine.rs"
     sm_text = sm_path.read_text(encoding="utf-8")
     tr_match = re.search(r"fn\s+transition_to\b.*?^    \}", sm_text, re.S | re.M)
@@ -985,13 +983,12 @@ def check_test_hygiene(root: Path, errors: list[str]) -> None:
             if not is_live and has_ignore:
                 errors.append(f"{rel}:{idx + 1} ({fn_name}): offline L0-L2 tests must not be marked `#[ignore]`.")
 
-        # Ensure tests using std::env::temp_dir() clean up via a Drop guard instead of bare remove_dir_all.
         if "std::env::temp_dir()" in text and "remove_dir_all" in text and "impl Drop for" not in text:
             errors.append(
                 f"{rel}: tests creating temporary directories with `temp_dir()` must use a `Drop` guard for cleanup."
             )
 
-        # Forbid process-global tracing subscriber installation in test code (causes flaky parallel test races).
+        # Parallel tests can race to install a process-wide tracing subscriber.
         test_portion = text if "/tests/" in f"/{rel_str}" else split_prod_and_test_code(text)[1]
         if re.search(r"tracing::subscriber::set_global_default|tracing_subscriber::fmt\(\)\s*\.try_init", test_portion):
             errors.append(

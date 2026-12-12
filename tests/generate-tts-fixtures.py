@@ -4,8 +4,7 @@
 Uses Microsoft Edge Neural TTS (`edge-tts` via `uvx`) to synthesize natural
 multilingual human speech, decodes to PCM16 WAV via macOS `afconvert`, and
 applies deterministic acoustic compositions (leading silence, soft attenuation,
-mid-sentence pause, out-of-phase stereo, keyclick impulse negative control) for
-Sonlo's Phase 0 / F1-F4 functional test suites.
+mid-sentence pause, out-of-phase stereo, keyclick impulse negative control).
 
 Outputs:
   - tests/fixtures/tts/*.wav
@@ -95,7 +94,7 @@ def scale_samples(samples: list[int], gain: float) -> list[int]:
 
 
 def deterministic_ambient_noise(sample_rate: int, ms: int, amp: float = 0.001) -> list[int]:
-    """Deterministic low-level room floor matching sonlo-audio's P0-5 test harness."""
+    """Generate deterministic background noise for quiet-room tests."""
     n = (sample_rate * ms) // 1000
     out: list[int] = []
     for i in range(n):
@@ -110,7 +109,7 @@ def inject_keyclick(samples: list[int], sample_rate: int, at_ms: int, peak: floa
     """Inject a sharp ~2 ms mechanical keyclick transient spike."""
     buf = list(samples)
     idx = (sample_rate * at_ms) // 1000
-    spike_len = max(1, (sample_rate * 2) // 1000)  # 2 ms (~32 samples @ 16 kHz)
+    spike_len = max(1, (sample_rate * 2) // 1000)
     for k in range(spike_len):
         if idx + k < len(buf):
             decay = 1.0 - (k / float(spike_len))
@@ -264,7 +263,6 @@ def main() -> None:
             f"dur={stats['duration_ms']:>5}ms rms={stats['ch0_rms']:.4f} peak={stats['ch0_peak']:.4f}"
         )
 
-    # 1. Standard Mandarin meeting sentence (ZH -> EN)
     add_fixture(
         fid="zh_meeting_release",
         filename="01_zh_meeting_release.wav",
@@ -285,7 +283,6 @@ def main() -> None:
         ),
     )
 
-    # 2. Short Mandarin confirmation ("好的")
     add_fixture(
         fid="zh_short_confirm_hao",
         filename="02_zh_short_confirm_hao.wav",
@@ -306,7 +303,6 @@ def main() -> None:
         ),
     )
 
-    # 3. 2.0 s ambient silence followed by soft spoken "Yes"
     def build_s3() -> list[int]:
         yes_raw = trim_silence(
             synthesize_tts_pcm16("en-US-JennyNeural", "Yes.", rate="+25%"),
@@ -337,7 +333,6 @@ def main() -> None:
         build_samples=build_s3,
     )
 
-    # 4. Chinese-English code-switching utterance (F3-E11)
     add_fixture(
         fid="zh_en_codemix_api",
         filename="04_zh_en_codemix_api.wav",
@@ -358,7 +353,6 @@ def main() -> None:
         ),
     )
 
-    # 5. Speaking target language directly (echoTargetLanguage = true, F3-E13)
     add_fixture(
         fid="en_echo_target_lang",
         filename="05_en_echo_target_lang.wav",
@@ -379,7 +373,6 @@ def main() -> None:
         ),
     )
 
-    # 6. Japanese source utterance (F2-E7 auto language detection)
     add_fixture(
         fid="ja_document_share",
         filename="06_ja_document_share.wav",
@@ -400,7 +393,6 @@ def main() -> None:
         ),
     )
 
-    # 7. Korean source utterance (F2-AC2 70+ languages coverage)
     add_fixture(
         fid="ko_schedule_confirm",
         filename="07_ko_schedule_confirm.wav",
@@ -421,7 +413,6 @@ def main() -> None:
         ),
     )
 
-    # 8. 48 kHz mono physical macOS mic capture simulation
     add_fixture(
         fid="zh_48khz_mic_capture",
         filename="08_zh_48khz_mic_capture.wav",
@@ -442,7 +433,6 @@ def main() -> None:
         ),
     )
 
-    # 9. 44.1 kHz mono USB/Bluetooth mic capture simulation (non-integer ratio -> 16 kHz)
     add_fixture(
         fid="en_44k1_mic_capture",
         filename="09_en_44k1_mic_capture.wav",
@@ -463,7 +453,6 @@ def main() -> None:
         ),
     )
 
-    # 10. 48 kHz stereo with inverted right channel (R = -L) for TR11 channel-0 extraction
     def build_s10() -> list[int]:
         s10_mono = trim_silence(
             synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "我同意这个方案。", sample_rate=48_000),
@@ -493,7 +482,6 @@ def main() -> None:
         build_samples=build_s10,
     )
 
-    # 11. Longer multi-clause utterance with a natural 600 ms mid-sentence pause
     def build_s11() -> list[int]:
         clause_a = trim_silence(
             synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "今天发布风险最大的是哪块？"),
@@ -522,7 +510,6 @@ def main() -> None:
         build_samples=build_s11,
     )
 
-    # 12. Negative control: 400 ms quiet room noise + sharp 2 ms mechanical keyclick
     add_fixture(
         fid="edge_keyclick_and_quiet_tap",
         filename="12_edge_keyclick_and_quiet_tap.wav",
@@ -540,9 +527,6 @@ def main() -> None:
         build_samples=lambda: inject_keyclick(deterministic_ambient_noise(16_000, 400, amp=0.001), 16_000, at_ms=120),
     )
 
-    # --- Meeting Scenario Extended Corpus (13..39) ---
-
-    # 13. Single-hold multi-pause thinking (1.5 s + 2.5 s pauses inside one PTT hold)
     def build_s13() -> list[int]:
         p1 = trim_silence(synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "我们先看第一个需求，"), pad_samples=640)
         p2 = trim_silence(synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "这部分接口下周二前能联调完，"), pad_samples=640)
@@ -572,7 +556,6 @@ def main() -> None:
         build_samples=build_s13,
     )
 
-    # 14. Pre-press 3.0 s ambient silence followed by full meeting sentence
     def build_s14() -> list[int]:
         speech = trim_silence(
             synthesize_tts_pcm16("zh-CN-YunxiNeural", "我也同意，按刚才的排期推进。"),
@@ -597,7 +580,6 @@ def main() -> None:
         build_samples=build_s14,
     )
 
-    # 15. Late PTT release: speech followed by 3.0 s trailing room noise
     def build_s15() -> list[int]:
         speech = trim_silence(
             synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "今天的结论就先这样，辛苦大家。"),
@@ -622,7 +604,6 @@ def main() -> None:
         build_samples=build_s15,
     )
 
-    # 16. Tight tail release with word-order-inverted Mandarin clause
     add_fixture(
         fid="zh_tight_tail_release_inverted",
         filename="16_zh_tight_tail_release_inverted.wav",
@@ -643,7 +624,6 @@ def main() -> None:
         ),
     )
 
-    # 17. Long Toggle-mode meeting monologue (~30-35 s with natural breath pauses)
     def build_s17() -> list[int]:
         segments = [
             "各位下午好，我用半分钟同步一下本周的研发进展。",
@@ -677,7 +657,6 @@ def main() -> None:
         build_samples=build_s17,
     )
 
-    # 18. Short confirmation phrase ("明白，没问题。")
     add_fixture(
         fid="zh_short_confirm_mingbai",
         filename="18_zh_short_confirm_mingbai.wav",
@@ -698,7 +677,6 @@ def main() -> None:
         ),
     )
 
-    # 19. Ultra-short confirmation ("对的。")
     add_fixture(
         fid="zh_short_confirm_duide",
         filename="19_zh_short_confirm_duide.wav",
@@ -719,7 +697,6 @@ def main() -> None:
         ),
     )
 
-    # 20. Polite meeting interruption ("不好意思打断一下，我补充一点。")
     add_fixture(
         fid="zh_polite_interrupt",
         filename="20_zh_polite_interrupt.wav",
@@ -740,7 +717,6 @@ def main() -> None:
         ),
     )
 
-    # 21. Spoken fillers and mid-sentence self-correction
     add_fixture(
         fid="zh_filler_self_correction",
         filename="21_zh_filler_self_correction.wav",
@@ -761,7 +737,6 @@ def main() -> None:
         ),
     )
 
-    # 22. Negation and polarity nuance
     add_fixture(
         fid="zh_negation_nuance",
         filename="22_zh_negation_nuance.wav",
@@ -782,7 +757,6 @@ def main() -> None:
         ),
     )
 
-    # 23. Fast-pace summary (+40% speech rate)
     add_fixture(
         fid="zh_fast_pace_summary",
         filename="23_zh_fast_pace_summary.wav",
@@ -807,7 +781,6 @@ def main() -> None:
         ),
     )
 
-    # 24. Numbers, currency, percentage, and date/time fidelity
     add_fixture(
         fid="zh_numbers_currency_time",
         filename="24_zh_numbers_currency_time.wav",
@@ -831,7 +804,6 @@ def main() -> None:
         ),
     )
 
-    # 25. Proper nouns, people, project codename, and cloud region
     add_fixture(
         fid="zh_proper_nouns_project",
         filename="25_zh_proper_nouns_project.wav",
@@ -855,7 +827,6 @@ def main() -> None:
         ),
     )
 
-    # 26. High-density technical code-switching review
     add_fixture(
         fid="zh_dense_tech_codemix",
         filename="26_zh_dense_tech_codemix.wav",
@@ -879,7 +850,6 @@ def main() -> None:
         ),
     )
 
-    # 27. Numbered 3-item action list
     add_fixture(
         fid="zh_numbered_action_items",
         filename="27_zh_numbered_action_items.wav",
@@ -903,7 +873,6 @@ def main() -> None:
         ),
     )
 
-    # 28. Full English meeting sentence -> Simplified Chinese
     add_fixture(
         fid="en_full_meeting_to_zh",
         filename="28_en_full_meeting_to_zh.wav",
@@ -927,7 +896,6 @@ def main() -> None:
         ),
     )
 
-    # 29. French meeting utterance (auto-detect -> EN)
     add_fixture(
         fid="fr_meeting_update",
         filename="29_fr_meeting_update.wav",
@@ -948,7 +916,6 @@ def main() -> None:
         ),
     )
 
-    # 30. German meeting utterance (auto-detect -> EN)
     add_fixture(
         fid="de_meeting_update",
         filename="30_de_meeting_update.wav",
@@ -969,7 +936,6 @@ def main() -> None:
         ),
     )
 
-    # 31. Spanish meeting utterance (auto-detect -> EN)
     add_fixture(
         fid="es_meeting_update",
         filename="31_es_meeting_update.wav",
@@ -990,7 +956,6 @@ def main() -> None:
         ),
     )
 
-    # 32. Indian English accent meeting sentence -> ZH-CN
     add_fixture(
         fid="en_in_accent_meeting",
         filename="32_en_in_accent_meeting.wav",
@@ -1014,7 +979,6 @@ def main() -> None:
         ),
     )
 
-    # 33. Taiwan Mandarin regional vocabulary -> EN
     add_fixture(
         fid="zh_tw_meeting_brief",
         filename="33_zh_tw_meeting_brief.wav",
@@ -1035,7 +999,6 @@ def main() -> None:
         ),
     )
 
-    # 34. Cantonese meeting utterance -> EN
     add_fixture(
         fid="yue_cantonese_meeting",
         filename="34_yue_cantonese_meeting.wav",
@@ -1056,7 +1019,6 @@ def main() -> None:
         ),
     )
 
-    # 35. Speech overlaid with mechanical keyboard typing clicks
     def build_s35() -> list[int]:
         speech = trim_silence(
             synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "我把接口文档链接发到聊天框里了，大家可以直接看。"),
@@ -1081,7 +1043,6 @@ def main() -> None:
         build_samples=build_s35,
     )
 
-    # 36. Low-gain far-field quiet speech (attenuated to ~0.22x, ch0_rms ~0.018 > 0.008)
     def build_s36() -> list[int]:
         raw = trim_silence(
             synthesize_tts_pcm16("zh-CN-YunxiNeural", "请问现在能听清楚我说话吗？"),
@@ -1108,7 +1069,6 @@ def main() -> None:
         build_samples=build_s36,
     )
 
-    # 37. Near-field hot mic with soft/hard clipping
     def build_s37() -> list[int]:
         raw = trim_silence(
             synthesize_tts_pcm16("zh-CN-XiaoxiaoNeural", "这个线上故障必须马上回滚！"),
@@ -1133,7 +1093,6 @@ def main() -> None:
         build_samples=build_s37,
     )
 
-    # 38. Steady HVAC background noise + Mandarin speech (~10 dB SNR)
     def build_s38() -> list[int]:
         speech = trim_silence(
             synthesize_tts_pcm16("zh-CN-YunxiNeural", "后端扩容已经完成了，当前负载很平稳。"),
@@ -1163,7 +1122,6 @@ def main() -> None:
         build_samples=build_s38,
     )
 
-    # 39. Negative control: 1.2 s room floor with 3 mechanical keyclicks/mouse clicks (no speech)
     def build_s39() -> list[int]:
         base = deterministic_ambient_noise(16_000, 1200, amp=0.0012)
         for t_ms in (180, 520, 890):

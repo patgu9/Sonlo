@@ -697,7 +697,7 @@ struct UILifecycleTests {
         #expect(engine.snapshotState().sessions.isEmpty)
 
         let items = controller.menu.items
-        try #require(items.count == 8)
+        try #require(items.count == 9)
         #expect(items[0].identifier == MenuBarItemIdentifier.openSettings)
         #expect(items[0].title == "打开 Sonlo…")
         #expect(items[0].keyEquivalent == ",")
@@ -716,15 +716,16 @@ struct UILifecycleTests {
         #expect(items[4].title == LanguageCatalog.displayName(for: model.targetLanguage))
         #expect(items[4].submenu != nil)
 
-        #expect(items[5].isSeparatorItem == true)
+        #expect(items[5].title == "翻译服务")
+        #expect(items[6].isSeparatorItem == true)
 
-        #expect(items[6].identifier == MenuBarItemIdentifier.checkForUpdates)
-        #expect(items[6].title == "检查更新…")
+        #expect(items[7].identifier == MenuBarItemIdentifier.checkForUpdates)
+        #expect(items[7].title == "检查更新…")
 
-        #expect(items[7].identifier == MenuBarItemIdentifier.quit)
-        #expect(items[7].title == "退出 Sonlo")
-        #expect(items[7].keyEquivalent == "q")
-        #expect(items[7].keyEquivalentModifierMask == [.command])
+        #expect(items[8].identifier == MenuBarItemIdentifier.quit)
+        #expect(items[8].title == "退出 Sonlo")
+        #expect(items[8].keyEquivalent == "q")
+        #expect(items[8].keyEquivalentModifierMask == [.command])
 
         let forbiddenTitles = ["扬声器监听", "待机时隐藏悬浮窗", "版本", "v0.", "⌥", "⌃"]
         for item in items {
@@ -1565,5 +1566,106 @@ extension UILifecycleTests {
         monitor.stop()
         NSApplication.shared.sendEvent(event)
         #expect(captured.count == 2)
+    }
+
+    @MainActor
+    @Test func translationModelEditorCommitsOnlySuccessfulRequest() {
+        let store = InMemoryKeychainStore()
+        let (model, ephemeral, _, _, _) = makeIsolatedModel(store: store)
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let parent = controller.openSettings(section: .apiKey)
+        defer { parent.close() }
+        model.setModelEnabled(.liveTranslate, enabled: true)
+        #expect(model.enabledModels.isEmpty)
+        #expect(model.defaultModel == nil)
+        controller.openAPIKeyWindow(for: .livePrompt).close()
+        controller.openAPIKeyWindow(for: .liveTranslate)
+        controller.uiState.draftAPIKey = "test-value"
+        store.setWriteFailure(true)
+        controller.saveAPIKeyDraft()
+        #expect(model.enabledModels.isEmpty)
+        #expect(model.defaultModel == nil)
+        store.setWriteFailure(false)
+        controller.saveAPIKeyDraft()
+        #expect(model.enabledModels == [.liveTranslate])
+        #expect(model.defaultModel == .liveTranslate)
+        #expect(model.saveAPIKey("replacement"))
+        #expect(model.enabledModels == [.liveTranslate])
+        model.deleteAPIKey()
+        #expect(model.enabledModels.isEmpty)
+        #expect(model.defaultModel == nil)
+    }
+
+    @MainActor
+    @Test func translationModelMenuTracksSelectionAndSession() async throws {
+        let (model, ephemeral, engine, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        var opened: SettingsSection?
+        let controller = MenuBarController(model: model, onOpenSettingsSection: { opened = $0 })
+        #expect(model.enabledModels == [.livePrompt, .liveTranslate])
+        #expect(model.defaultModel == .livePrompt)
+        model.startSession()
+        defer { model.stopSession() }
+        model.handleHotkeyPressed()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.defaultModel == .livePrompt)
+        model.handleHotkeyReleased()
+        let menu = try #require(controller.menu.item(withTitle: "翻译服务")?.submenu)
+        #expect(menu.items.map(\.title) == ["Gemini Live", "Gemini Live Translate", "", "管理模型…"])
+        #expect(menu.items.first?.state == .on)
+        controller.menuWillOpen(controller.menu)
+        defer { controller.menuDidClose(controller.menu) }
+        menu.performActionForItem(at: 1)
+        #expect(model.defaultModel == .liveTranslate)
+        model.setDefaultModel(.liveTranslate)
+        model.setModelEnabled(.liveTranslate, enabled: false)
+        #expect(model.enabledModels.contains(.liveTranslate))
+        model.setModelEnabled(.livePrompt, enabled: false)
+        model.setDefaultModel(.livePrompt)
+        #expect(model.defaultModel == .liveTranslate)
+        #expect(engine.snapshotState().configs.map(\.pipeline) == [.livePrompt, .liveTranslate])
+        await waitForCondition { menu.items.count == 3 }
+        #expect(menu.items.map(\.title) == ["Gemini Live Translate", "", "管理模型…"])
+        #expect(menu.items.first?.state == .on)
+        model.setModelEnabled(.livePrompt, enabled: true)
+        model.setDefaultModel(.livePrompt)
+        await waitForCondition { menu.items.first?.title == "Gemini Live" }
+        #expect(menu.items.first?.title == "Gemini Live")
+        #expect(menu.items.first?.state == .on)
+        model.deleteAPIKey()
+        await waitForCondition { menu.items.count == 1 }
+        #expect(menu.items.map(\.title) == ["管理模型…"])
+        menu.performActionForItem(at: 0)
+        #expect(opened == .apiKey)
+    }
+
+    @MainActor
+    @Test func translationModelPersistenceNormalizesInvalidPreferences() {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        func reload() -> AppModel {
+            AppModel(
+                settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+                keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
+                microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+                hotkeyController: FakeHotkeyController(),
+                hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+                engineClient: FakeEngineClient()
+            )
+        }
+        model.setDefaultModel(.liveTranslate)
+        model.setModelEnabled(.livePrompt, enabled: false)
+        model.setHideHUDWhenIdle(true)
+        #expect(reload().enabledModels == [.liveTranslate])
+        #expect(reload().defaultModel == .liveTranslate)
+        ephemeral.defaults.set(["unknown", "live-translate"], forKey: "sonlo.settings.enabledModels")
+        ephemeral.defaults.set("live-prompt", forKey: "sonlo.settings.defaultModel")
+        #expect(reload().enabledModels == [.liveTranslate])
+        #expect(reload().defaultModel == .liveTranslate)
+        ephemeral.defaults.set(["unknown"], forKey: "sonlo.settings.enabledModels")
+        ephemeral.defaults.set("unknown", forKey: "sonlo.settings.defaultModel")
+        #expect(reload().enabledModels == [.livePrompt, .liveTranslate])
+        #expect(reload().defaultModel == .livePrompt)
     }
 }

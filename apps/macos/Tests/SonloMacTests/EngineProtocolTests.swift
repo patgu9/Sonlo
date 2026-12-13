@@ -28,6 +28,16 @@ struct EngineProtocolTests {
         let nilObject = try #require(
             JSONSerialization.jsonObject(with: startNilMic) as? [String: Any]
         )
+        #expect(nilObject["pipeline"] == nil)
+        for (model, expected) in [(TranslationModel.livePrompt, "live-prompt"), (.liveTranslate, "live-translate")] {
+            let command = EngineCommand.start(
+                apiKey: "test-secret", targetLang: "en", inputDevice: nil, monitorSpeakers: false, pipeline: model
+            )
+            let line = try EngineProtocolCodec.encodeLine(command)
+            let object = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            #expect(object["pipeline"] as? String == expected)
+            #expect(!command.debugDescription.contains("test-secret"))
+        }
         #expect(nilObject["cmd"] as? String == "start")
         #expect(nilObject["api_key"] as? String == "secret-key-123")
         #expect(nilObject["target_lang"] as? String == "en")

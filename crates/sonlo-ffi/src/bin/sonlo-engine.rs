@@ -621,6 +621,21 @@ mod tests {
 
     /// [TC-FFI-013]
     #[test]
+    fn sonlo_engine_explicit_pipeline_reaches_session_config() {
+        for pipeline in ["live-prompt", "live-translate"] {
+            let engine = FakeEngine::new();
+            let input = format!(
+                r#"{{"cmd":"start","api_key":"test-key","target_lang":"en","pipeline":"{pipeline}"}}"#
+            );
+            run_session_loop(&engine, Cursor::new(input), SharedBuffer::new());
+            let configs = engine.started_configs();
+            assert_eq!(configs.len(), 1);
+            assert_eq!(configs[0].pipeline.as_deref(), Some(pipeline));
+        }
+    }
+
+    /// [TC-FFI-013]
+    #[test]
     fn sonlo_engine_start_configures_real_gemini_and_streams_externally_tagged_events() {
         let engine = FakeEngine::new().with_start_events(vec![
             FfiAppEvent::SessionReady {

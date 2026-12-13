@@ -54,6 +54,7 @@ public final class AppModel {
     @ObservationIgnored private let settingsStore: any SettingsStoring
     @ObservationIgnored private let keychainStore: any KeychainStoring
     @ObservationIgnored private let microphonePermissionProvider: any MicrophonePermissionProviding
+    @ObservationIgnored private let modifierPermissionProvider: any ModifierMonitoringPermissionProviding
     @ObservationIgnored private let hotkeyConflictChecker: any HotkeyConflictChecking
     @ObservationIgnored private var suspendedHotkeyForRecording = false
     @ObservationIgnored private var registrationID = UUID()
@@ -155,6 +156,7 @@ public final class AppModel {
         microphonePermissionProvider: any MicrophonePermissionProviding = SystemMicrophonePermissionProvider(),
         hotkeyController: any HotkeyControlling = CarbonHotkeyController(),
         hotkeyConflictChecker: any HotkeyConflictChecking = SystemHotkeyConflictChecker(),
+        modifierPermissionProvider: any ModifierMonitoringPermissionProviding = SystemModifierMonitoringPermissionProvider(),
         engineClient: any EngineClientControlling = ProcessEngineClient(),
         lingerTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
         captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration
@@ -162,6 +164,7 @@ public final class AppModel {
         self.settingsStore = settingsStore
         self.keychainStore = keychainStore
         self.microphonePermissionProvider = microphonePermissionProvider
+        self.modifierPermissionProvider = modifierPermissionProvider
         self.hotkeyController = hotkeyController
         self.hotkeyConflictChecker = hotkeyConflictChecker
         self.engineClient = engineClient
@@ -246,6 +249,10 @@ public final class AppModel {
         persistSettings()
     }
 
+    public func resetHotkeyToDefault() {}
+
+    public func openHotkeyPermissionSettings() {}
+
     public func setHotkeyPreset(_ preset: HotkeyPreset) {
         setHotkeyBinding(preset.binding)
     }
@@ -303,6 +310,8 @@ public final class AppModel {
             persistSettings()
             refreshPresetConflicts()
             clearUnboundError()
+        case .permissionRequired:
+            break
         case let .failed(status):
             hotkeyRecordingStatus = .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: status))
         }
@@ -642,6 +651,8 @@ public final class AppModel {
         case .registered:
             hotkeyRegistered = true
             clearUnboundError()
+        case .permissionRequired:
+            break
         case let .failed(status):
             hotkeyRegistered = false
             hotkeyConflict = .registrationFailed(osStatus: status)

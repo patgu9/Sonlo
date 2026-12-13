@@ -1,6 +1,15 @@
 import AppKit
 import Carbon.HIToolbox
 
+public protocol FnKeyUsageProviding: Sendable {
+    func fnUsageType() -> Int?
+}
+
+public struct SystemFnKeyUsageProvider: FnKeyUsageProviding {
+    public init() {}
+    public func fnUsageType() -> Int? { nil }
+}
+
 public protocol SymbolicHotKeyProviding: Sendable {
     func enabledSymbolicHotKeys() -> [SymbolicHotKeyEntry]
 }
@@ -28,7 +37,13 @@ public protocol HotkeyConflictChecking: Sendable {
 public struct SystemHotkeyConflictChecker: HotkeyConflictChecking {
     private let symbolicHotKeyProvider: any SymbolicHotKeyProviding
 
-    public init(symbolicHotKeyProvider: any SymbolicHotKeyProviding = SystemSymbolicHotKeyProvider()) {
+    private let fnKeyUsageProvider: any FnKeyUsageProviding
+
+    public init(
+        symbolicHotKeyProvider: any SymbolicHotKeyProviding = SystemSymbolicHotKeyProvider(),
+        fnKeyUsageProvider: any FnKeyUsageProviding = SystemFnKeyUsageProvider()
+    ) {
+        self.fnKeyUsageProvider = fnKeyUsageProvider
         self.symbolicHotKeyProvider = symbolicHotKeyProvider
     }
 

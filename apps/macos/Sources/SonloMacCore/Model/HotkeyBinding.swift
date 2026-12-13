@@ -2,6 +2,10 @@ import AppKit
 import Carbon.HIToolbox
 
 public struct HotkeyBinding: Equatable, Hashable, Codable, Sendable {
+    public static let fn = HotkeyBinding(keyCode: UInt32(kVK_Function), carbonModifiers: 0)
+    public static let defaultBinding = HotkeyPreset.optionSpace.binding
+    public var isFnKey: Bool { false }
+
     public static let supportedCarbonModifiersMask = UInt32(cmdKey | shiftKey | optionKey | controlKey)
     public let keyCode: UInt32
     public let carbonModifiers: UInt32

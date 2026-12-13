@@ -291,3 +291,21 @@ final class FakeHotkeyConflictChecker: HotkeyConflictChecking {
         conflicts[binding]
     }
 }
+
+struct FakeFnKeyUsageProvider: FnKeyUsageProviding {
+    let usage: Int?
+    func fnUsageType() -> Int? { usage }
+}
+
+final class FakeModifierMonitoringPermissionProvider: ModifierMonitoringPermissionProviding, @unchecked Sendable {
+    var authorized = false
+    private(set) var checks = 0
+    @MainActor private(set) var opens = 0
+
+    func isAuthorized() -> Bool {
+        checks += 1
+        return authorized
+    }
+
+    @MainActor func openSystemSettings() { opens += 1 }
+}

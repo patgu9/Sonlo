@@ -1,5 +1,16 @@
 import Carbon.HIToolbox
-import Foundation
+import AppKit
+
+public protocol ModifierMonitoringPermissionProviding: Sendable {
+    func isAuthorized() -> Bool
+    @MainActor func openSystemSettings()
+}
+
+public struct SystemModifierMonitoringPermissionProvider: ModifierMonitoringPermissionProviding {
+    public init() {}
+    public func isAuthorized() -> Bool { false }
+    @MainActor public func openSystemSettings() {}
+}
 
 public protocol HotkeyControlling: AnyObject, Sendable {
     @MainActor func register(
@@ -75,7 +86,16 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
     @MainActor private var callbackBox: CarbonHotkeyCallbackBox?
     @MainActor private var nextHotKeyID: UInt32 = 1
 
-    public init() {}
+    private let modifierPermissionProvider: any ModifierMonitoringPermissionProviding
+
+    public init(
+        modifierPermissionProvider: any ModifierMonitoringPermissionProviding = SystemModifierMonitoringPermissionProvider()
+    ) {
+        self.modifierPermissionProvider = modifierPermissionProvider
+    }
+
+    @MainActor
+    func handleFnFlagsChanged(keyCode: UInt32, modifierFlags: NSEvent.ModifierFlags) {}
 
     deinit {
         let handler = eventHandlerRef
@@ -171,5 +191,6 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
 
 public enum HotkeyRegistrationResult: Equatable, Sendable {
     case registered
+    case permissionRequired
     case failed(osStatus: Int32)
 }

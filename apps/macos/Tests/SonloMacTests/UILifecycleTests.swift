@@ -150,6 +150,31 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func settingsFormUsesFullDetailWidthBeforeNativeGroupInsets() throws {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .general)
+        defer { window.close() }
+        let root = try #require(window.contentView)
+        root.layoutSubtreeIfNeeded()
+
+        func findScrollView(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = findScrollView(child) { return scroll }
+            }
+            return nil
+        }
+
+        let scroll = try #require(findScrollView(root))
+        let document = try #require(scroll.documentView)
+        let frame = document.convert(document.bounds, to: root)
+        #expect((190...206).contains(frame.minX))
+        #expect(abs(frame.maxX - root.bounds.maxX) <= 1)
+    }
+
+    @MainActor
     @Test func settingsSelectionSyncsTitleAndEditorClosesWithItsParent() async throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }

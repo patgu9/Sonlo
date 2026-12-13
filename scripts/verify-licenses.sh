@@ -40,7 +40,11 @@ if [[ -d "${ROOT}/apps" ]]; then
 fi
 
 # With pipefail, an early exit from grep -q can cause the upstream command to fail with SIGPIPE (141).
-UNEXPECTED_FILES="$(find "${SCAN_DIRS[@]}" \( -iname '*blackhole*' -o -iname '*.c' -o -iname '*.h' -o -iname '*.m' -o -iname '*.mm' -o -iname '*.cpp' \) -print)"
+UNEXPECTED_FILES="$(find "${SCAN_DIRS[@]}" \
+  -type d -path "${ROOT}/apps/*" \
+    ! -path "${ROOT}/apps/macos/Sources/*" ! -path "${ROOT}/apps/macos/Tests/*" \
+    \( -name .build -o -name .swiftpm -o -name dist -o -name build -o -name Generated -o -name Frameworks \) -prune -o \
+  \( -iname '*blackhole*' -o -iname '*.c' -o -iname '*.h' -o -iname '*.m' -o -iname '*.mm' -o -iname '*.cpp' \) -print)"
 if [[ -n "${UNEXPECTED_FILES}" ]]; then
   echo "[verify-licenses] ERROR: Unexpected C/ObjC/BlackHole driver source found inside crates/ or apps/:" >&2
   echo "${UNEXPECTED_FILES}" >&2

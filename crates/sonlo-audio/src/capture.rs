@@ -225,38 +225,71 @@ pub fn is_bluetooth_mic_hint(device_name: &str, sample_rate: u32) -> bool {
         .any(|hint| name.contains(hint))
 }
 
+/// Strategy for selecting a qualified physical microphone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicSelector {
+    ExactName(String),
+    NameContains(String),
+}
+
 fn select_qualified_physical_mic<'a>(
     qualified: &'a QualifiedDevices,
-    filter: Option<&str>,
+    selector: Option<&MicSelector>,
 ) -> Result<&'a AudioDeviceInfo, SonloError> {
-    if let Some(filter) = filter {
-        let needle = filter.to_lowercase();
-        return qualified
-            .physical_mics
-            .iter()
-            .find(|mic| mic.name.to_lowercase().contains(&needle))
-            .ok_or_else(|| {
+    match selector {
+        Some(MicSelector::ExactName(name)) => {
+            let mut matches = qualified
+                .physical_mics
+                .iter()
+                .filter(|mic| mic.name == *name);
+            let Some(selected) = matches.next() else {
                 let available: Vec<&str> = qualified
                     .physical_mics
                     .iter()
                     .map(|mic| mic.name.as_str())
                     .collect();
-                SonloError::Audio(format!(
-                    "no qualified physical input matches --input-device {filter:?}. Available: {available:?}"
-                ))
-            });
+                return Err(SonloError::Audio(format!(
+                    "no qualified physical input matches {name:?}. Available: {available:?}"
+                )));
+            };
+            if matches.next().is_some() {
+                return Err(SonloError::Audio(format!(
+                    "qualified physical input name {name:?} is ambiguous"
+                )));
+            }
+            Ok(selected)
+        }
+        Some(MicSelector::NameContains(filter)) => {
+            let needle = filter.to_lowercase();
+            qualified
+                .physical_mics
+                .iter()
+                .find(|mic| mic.name.to_lowercase().contains(&needle))
+                .ok_or_else(|| {
+                    let available: Vec<&str> = qualified
+                        .physical_mics
+                        .iter()
+                        .map(|mic| mic.name.as_str())
+                        .collect();
+                    SonloError::Audio(format!(
+                        "no qualified physical input matches --input-device {filter:?}. Available: {available:?}"
+                    ))
+                })
+        }
+        None => {
+            if let Some(error) = &qualified.default_input_error {
+                return Err(SonloError::Audio(format!(
+                    "default input failed anti-loopback qualification ({error:?}). Select a physical input with --input-device"
+                )));
+            }
+            qualified
+                .physical_mics
+                .iter()
+                .find(|mic| mic.is_default_input)
+                .or_else(|| qualified.physical_mics.first())
+                .ok_or_else(|| SonloError::Audio("no qualified physical input available".into()))
+        }
     }
-    if let Some(error) = &qualified.default_input_error {
-        return Err(SonloError::Audio(format!(
-            "default input failed anti-loopback qualification ({error:?}). Select a physical input with --input-device"
-        )));
-    }
-    qualified
-        .physical_mics
-        .iter()
-        .find(|mic| mic.is_default_input)
-        .or_else(|| qualified.physical_mics.first())
-        .ok_or_else(|| SonloError::Audio("no qualified physical input available".into()))
 }
 
 #[derive(Default)]
@@ -307,9 +340,19 @@ impl PhysicalMicCapture {
         manifest: &DeviceManifest,
         aec: AecConfig,
     ) -> Result<(Self, HeapCons<f32>), SonloError> {
+        let selector = device_filter.map(|filter| MicSelector::NameContains(filter.to_owned()));
+        Self::start_with_selector(selector.as_ref(), manifest, aec)
+    }
+
+    /// Starts capture using a typed microphone selector with the sample gate closed.
+    pub fn start_with_selector(
+        selector: Option<&MicSelector>,
+        manifest: &DeviceManifest,
+        aec: AecConfig,
+    ) -> Result<(Self, HeapCons<f32>), SonloError> {
         let inputs = enumerate_cpal_input_devices();
         let qualified = qualify_input_devices(&inputs, manifest);
-        let selected = select_qualified_physical_mic(&qualified, device_filter)?;
+        let selected = select_qualified_physical_mic(&qualified, selector)?;
         let output = inspect_default_output_device();
         let output_route = output
             .as_ref()
@@ -593,13 +636,17 @@ mod tests {
         let qualified = qualify_input_devices(&[self_mic, first, usb.clone()], &manifest);
 
         assert_eq!(
-            select_qualified_physical_mic(&qualified, Some("uSb mIc")),
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::NameContains("uSb mIc".into())),
+            ),
             Ok(&usb)
         );
         for filter in ["absent", &manifest.visible_device_name] {
-            let Err(SonloError::Audio(message)) =
-                select_qualified_physical_mic(&qualified, Some(filter))
-            else {
+            let Err(SonloError::Audio(message)) = select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::NameContains(filter.to_owned())),
+            ) else {
                 panic!("filter {filter:?} must reject unqualified inputs");
             };
             assert!(message.contains("Built-in Mic"));
@@ -643,6 +690,111 @@ mod tests {
             select_qualified_physical_mic(&qualified, None),
             Err(SonloError::Audio(_))
         ));
+    }
+
+    /// [TC-AUD-063] Exact selection matches only the exact qualified mic and never falls back when offline.
+    #[test]
+    fn physical_mic_exact_selection_rejects_prefix_and_offline_fallback() {
+        let manifest = load_device_manifest().expect("valid manifest fixture");
+        let self_mic = input(
+            &manifest.main_device_uid,
+            &manifest.visible_device_name,
+            false,
+        );
+        let usb_pro = input("usb-pro", "USB Mic Pro", true);
+        let usb = input("usb", "USB Mic", false);
+
+        let qualified =
+            qualify_input_devices(&[self_mic.clone(), usb_pro.clone(), usb.clone()], &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::ExactName("USB Mic".into()))
+            ),
+            Ok(&usb)
+        );
+        assert!(matches!(
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::ExactName("usb mic".into()))
+            ),
+            Err(SonloError::Audio(_))
+        ));
+
+        let offline = qualify_input_devices(&[self_mic, usb_pro], &manifest);
+        let Err(SonloError::Audio(message)) = select_qualified_physical_mic(
+            &offline,
+            Some(&MicSelector::ExactName("USB Mic".into())),
+        ) else {
+            panic!("offline exact mic must fail instead of selecting a prefix match or default");
+        };
+        assert!(message.contains("USB Mic Pro"));
+        assert!(!message.contains(&manifest.hidden_writer_name));
+
+        assert!(matches!(
+            select_qualified_physical_mic(
+                &offline,
+                Some(&MicSelector::ExactName(manifest.visible_device_name)),
+            ),
+            Err(SonloError::Audio(_))
+        ));
+    }
+
+    /// [TC-AUD-064] Exact selection rejects duplicate qualified names instead of picking arbitrarily.
+    #[test]
+    fn physical_mic_exact_selection_rejects_duplicate_qualified_names() {
+        let manifest = load_device_manifest().expect("valid manifest fixture");
+        let first = input("usb-1", "USB Mic", true);
+        let second = input("usb-2", "USB Mic", false);
+        let builtin = input("builtin", "Built-in Mic", false);
+
+        let duplicate = qualify_input_devices(&[first.clone(), second, builtin.clone()], &manifest);
+        assert!(matches!(
+            select_qualified_physical_mic(
+                &duplicate,
+                Some(&MicSelector::ExactName("USB Mic".into()))
+            ),
+            Err(SonloError::Audio(_))
+        ));
+        assert_eq!(
+            select_qualified_physical_mic(
+                &duplicate,
+                Some(&MicSelector::ExactName("Built-in Mic".into())),
+            ),
+            Ok(&builtin)
+        );
+
+        let unique = qualify_input_devices(&[first.clone(), builtin], &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(&unique, Some(&MicSelector::ExactName("USB Mic".into()))),
+            Ok(&first)
+        );
+    }
+
+    /// [TC-AUD-065] Partial CLI selection preserves case-insensitive substring matching.
+    #[test]
+    fn physical_mic_partial_selection_preserves_substring_matching() {
+        let manifest = load_device_manifest().expect("valid manifest fixture");
+        let usb_pro = input("usb-pro", "USB Mic Pro", false);
+        let usb = input("usb", "USB Mic", false);
+
+        let qualified = qualify_input_devices(&[usb_pro.clone(), usb], &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::NameContains("usb mic".into())),
+            ),
+            Ok(&usb_pro)
+        );
+
+        let offline = qualify_input_devices(std::slice::from_ref(&usb_pro), &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(
+                &offline,
+                Some(&MicSelector::NameContains("usb mic".into())),
+            ),
+            Ok(&usb_pro)
+        );
     }
 
     /// [TC-AUD-058] VPIO capture gate keeps `MuteOutput` disabled across startup and transitions.

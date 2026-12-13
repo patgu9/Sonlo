@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use sonlo_ai::client::{resolve_provider_endpoint_url, AiProviderKind};
 use sonlo_ai::TranslationPipeline;
-use sonlo_audio::capture::AecConfig;
+use sonlo_audio::capture::{AecConfig, MicSelector};
 pub use sonlo_runtime::PttInputMode;
 use sonlo_runtime::{
     run_session, SessionCommand, SessionConfig, SessionEvent, SessionInputSource,
@@ -353,7 +353,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
         SessionInputSource::SyntheticMockVoice
     } else {
         SessionInputSource::PhysicalMic {
-            device_filter: opts.input_device,
+            selector: opts.input_device.map(MicSelector::NameContains),
             aec_config: opts.aec_config,
         }
     };

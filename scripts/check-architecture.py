@@ -18,7 +18,8 @@ Replaces unstructured prose rules with deterministic CI checks:
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
   10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
   11. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
-  12. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
+  12. macOS Swift isolation, secret handling, Rust contract parity, packaging and UI safety.
+  13. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import plistlib
 import re
 import subprocess
 import sys
@@ -34,6 +36,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -136,7 +139,7 @@ def mask_source(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
+def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False, keep_strings: bool = False) -> str:
     code: list[str] = []
     pos = 0
     while match := RUST_NON_CODE.search(text, pos):
@@ -156,7 +159,10 @@ def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
             end = len(text) if close == -1 else close + len(terminator)
         code.append(text[pos : match.start()])
         token = text[match.start() : end]
-        code.append(token if keep_c_abi and token in ('"C"', '"C-unwind"', '"system"') else mask_source(token))
+        if keep_strings and not token.startswith(("//", "/*")):
+            code.append(token)
+        else:
+            code.append(token if keep_c_abi and token in ('"C"', '"C-unwind"', '"system"') else mask_source(token))
         pos = end
     code.append(text[pos:])
     return "".join(code)
@@ -1130,6 +1136,10 @@ def _struct_body_bounds(code: str, after_name: int) -> tuple[int, int] | None:
 
 
 def check_secret_debug_redaction(root: Path, errors: list[str]) -> None:
+    for rel, text, code in swift_sources(root):
+        check_swift_redaction(rel, code, errors)
+        check_swift_defaults(rel, text, code, errors)
+
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root).as_posix()
         prod_code = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
@@ -1172,8 +1182,349 @@ def check_secret_debug_redaction(root: Path, errors: list[str]) -> None:
                 )
 
 
+MAC_CORE = "apps/macos/Sources/SonloMacCore"
+ALLOWED_SWIFT_UNCHECKED_SENDABLE = {
+    (f"{MAC_CORE}/Model/SettingsStore.swift", "@unchecked Sendable"): LegacySuppression(
+        1,
+        "UserDefaults is documented thread-safe by Apple but not yet Sendable in the macOS SDK.",
+        LEGACY_SUPPRESSION_EXPIRY,
+    ),
+    (f"{MAC_CORE}/Engine/EngineProcessClient.swift", "@unchecked Sendable"): LegacySuppression(
+        1, "ProcessEngineSessionHandle serializes all mutable state on its private ioQueue.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    (f"{MAC_CORE}/Services/CarbonHotkeyController.swift", "@unchecked Sendable"): LegacySuppression(
+        1,
+        "CarbonHotkeyController keeps mutable state on MainActor while cleaning up C handles in nonisolated deinit.",
+        LEGACY_SUPPRESSION_EXPIRY,
+    ),
+}
+
+
+def strip_swift_comments_and_strings(text: str, *, keep_strings: bool = False) -> str:
+    """Preserve offsets and executable interpolation expressions, including nested literals."""
+    code = list(text)
+    token = re.compile(r'//[^\n]*|/\*|[()]|(#*)("""|")')
+
+    def mask(start: int, end: int) -> None:
+        code[start:end] = mask_source(text[start:end])
+
+    def scan(pos: int, depth: int = 0) -> int:
+        while match := token.search(text, pos):
+            pos = match.end()
+            if match[0] in ("(", ")"):
+                if depth:
+                    depth += 1 if match[0] == "(" else -1
+                    if not depth:
+                        return pos
+            elif match[0].startswith("//"):
+                mask(match.start(), pos)
+            elif match[0] == "/*":
+                level = 1
+                for marker in RUST_BLOCK_COMMENT_MARKER.finditer(text, pos):
+                    level += 1 if marker[0] == "/*" else -1
+                    if not level:
+                        pos = marker.end()
+                        break
+                else:
+                    pos = len(text)
+                mask(match.start(), pos)
+            else:
+                start = match.start()
+                escape = "\\" + match[1]
+                end = match[2] + match[1]
+                while pos < len(text):
+                    if text.startswith(end, pos):
+                        pos += len(end)
+                        break
+                    if text.startswith(escape, pos):
+                        pos += len(escape)
+                        if text.startswith("(", pos):
+                            if not keep_strings:
+                                mask(start, pos)
+                            pos = scan(pos + 1, 1)
+                            start = pos
+                        else:
+                            pos += 1
+                    else:
+                        pos += 1
+                if not keep_strings:
+                    mask(start, pos)
+        return len(text)
+
+    scan(0)
+    return "".join(code)
+
+
+def swift_sources(root: Path) -> Iterator[tuple[str, str, str]]:
+    for path in sorted(root.glob("apps/macos/Sources/**/*.swift")):
+        text = path.read_text(encoding="utf-8")
+        yield path.relative_to(root).as_posix(), text, strip_swift_comments_and_strings(text)
+
+
+def check_macos_concurrency(root: Path, errors: list[str]) -> None:
+    observed: Counter[tuple[str, str]] = Counter()
+    patterns = {
+        "@unchecked Sendable": r"@\s*unchecked\s+Sendable\b",
+        "nonisolated(unsafe)": r"\bnonisolated\s*\(\s*unsafe\s*\)",
+    }
+    for rel, _, code in swift_sources(root):
+        for spelling, pattern in patterns.items():
+            key = (rel, spelling)
+            entry = ALLOWED_SWIFT_UNCHECKED_SENDABLE.get(key)
+            for match in re.finditer(pattern, code):
+                observed[key] += 1
+                if entry is None or observed[key] > entry.max_count:
+                    line = code.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: {spelling} exceeds ALLOWED_SWIFT_UNCHECKED_SENDABLE in scripts/check-architecture.py. "
+                        "Use @MainActor isolation, an immutable Sendable value type, or an actor."
+                    )
+    for key, entry in ALLOWED_SWIFT_UNCHECKED_SENDABLE.items():
+        rel, spelling = key
+        if date.today() > entry.expires:
+            errors.append(
+                f"{rel}: {spelling} expired on {entry.expires} ({entry.reason}). Remove the expired exemption."
+            )
+        if root == ROOT and observed[key] < entry.max_count:
+            errors.append(
+                f"{rel}: stale ALLOWED_SWIFT_UNCHECKED_SENDABLE entry for {spelling}. Reduce max_count to {observed[key]} or remove the entry."
+            )
+
+
+SWIFT_SECRET = re.compile(
+    r"api_?key|secret|password|(?:auth|access|bearer)_?token|resumption_?handle|endpoint_?url", re.I
+)
+
+
+def delimited_bodies(code: str, pattern: str) -> Iterator[tuple[re.Match[str], str]]:
+    """The pattern consumes the opening delimiter in masked source."""
+    for match in re.finditer(pattern, code):
+        end = closing_delimiter_index(code, match.end() - 1)
+        if end is not None:
+            yield match, code[match.end() : end]
+
+
+def swift_members(body: str) -> str:
+    """Exclude nested types, method locals and computed property bodies."""
+    parts = []
+    pos = 0
+    while (start := body.find("{", pos)) >= 0:
+        end = closing_delimiter_index(body, start)
+        if end is None:
+            break
+        parts.extend((body[pos : start + 1], mask_source(body[start + 1 : end])))
+        pos = end
+    return "".join(parts) + body[pos:]
+
+
+def swift_sensitive_fields(members: str) -> Iterator[str]:
+    for prop in re.finditer(r"\b(?:let|var)\s+(\w+)\s*([:=])", members):
+        if not SWIFT_SECRET.search(prop[1]):
+            continue
+        if prop[2] == ":" and re.match(
+            r"\s*(?:Bool\b|\([^)]*\)\s*->|[^={;\n}]*\{(?!\s*(?:willSet|didSet)\b))", members[prop.end() :]
+        ):
+            continue
+        yield prop[1]
+    for case, args in delimited_bodies(members, r"\bcase\s+(\w+)\s*\("):
+        if SWIFT_SECRET.search(case[1]) and not re.fullmatch(r"\s*Bool\??\s*", args):
+            yield case[1]
+        for field in re.finditer(r"\b(\w+)\s*:(?!\s*Bool\b)", args):
+            if SWIFT_SECRET.search(field[1]):
+                yield field[1]
+
+
+def check_swift_redaction(rel: str, code: str, errors: list[str]) -> None:
+    declarations = list(delimited_bodies(code, r"\b(struct|class|actor|enum|extension)\s+(\w+)\b([^{}]*)\{"))
+    for decl, body in declarations:
+        fields = set(swift_sensitive_fields(swift_members(body)))
+        if not fields:
+            continue
+        protocols = set()
+        descriptions = {}
+        for other, contents in declarations:
+            if other[2] != decl[2] or (other != decl and other[1] != "extension"):
+                continue
+            protocols.update(re.findall(r"\bCustom(?:Debug)?StringConvertible\b", other[3]))
+            for prop in re.finditer(
+                r"\bvar\s+(debugDescription|description)\s*:\s*String\s*\{", swift_members(contents)
+            ):
+                end = closing_delimiter_index(contents, prop.end() - 1)
+                descriptions[prop[1]] = contents[prop.end() : end]
+        valid = ("CustomDebugStringConvertible" in protocols and "debugDescription" in descriptions) or (
+            "CustomStringConvertible" in protocols and "description" in descriptions
+        )
+        for field in sorted(fields):
+            if not valid or any(re.search(rf"\b{field}\b", value) for value in descriptions.values()):
+                errors.append(
+                    f"{rel}: {decl[2]} holds {field}. Implement redacting CustomDebugStringConvertible "
+                    "without interpolating the field, as in EngineSessionConfiguration, EngineCommand, "
+                    "StartCommandPayload and SettingsTransientState."
+                )
+
+
+def check_swift_defaults(rel: str, text: str, code: str, errors: list[str]) -> None:
+    if (
+        "UserDefaults" not in code
+        and not re.search(r"\b(?:userDefaults|defaults)\b", code)
+        and not rel.endswith("/SettingsStore.swift")
+    ):
+        return
+    literals = strip_swift_comments_and_strings(text, keep_strings=True)
+    receivers = {"UserDefaults", "userDefaults", "defaults"}
+    receivers.update(re.findall(r"\b(\w+)\s*(?::\s*|=\s*)UserDefaults\b", code))
+    receiver = r"\b(?:" + "|".join(sorted(receivers)) + r")(?:\s*\.\s*standard|\s*\([^()]*\)\??)?"
+    spans = [(m.start(), m.end() + len(args)) for m, args in delimited_bodies(code, receiver + r"\s*\.\s*\w+\s*\(")]
+    for key in re.finditer(r"\bstatic\s+(?:let|var)\s+\w+[^=\n]*=", code):
+        spans.append((key.start(), literals.find("\n", key.end()) if "\n" in literals[key.end() :] else len(code)))
+    for start, end in spans:
+        if SWIFT_SECRET.search(literals[start:end]):
+            line = code.count("\n", 0, start) + 1
+            errors.append(
+                f"{rel}:{line}: Keep secrets out of UserDefaults. Use SystemKeychainStore in "
+                f"{MAC_CORE}/Services/KeychainStore.swift."
+            )
+
+
+def first_delimited_body(source: str, pattern: str) -> str:
+    return next((body for _, body in delimited_bodies(source, pattern)), "")
+
+
+def check_macos_contracts(root: Path, errors: list[str]) -> None:
+    rust_languages = "crates/sonlo-core/src/languages.rs"
+    swift_languages = f"{MAC_CORE}/Model/LanguageCatalog.swift"
+    rust_pipeline = "crates/sonlo-ai/src/protocol.rs"
+    swift_model = f"{MAC_CORE}/Model/TranslationModel.swift"
+
+    def source(rel: str) -> str:
+        path = root / rel
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8")
+        if rel.endswith(".rs"):
+            return strip_comments_and_strings(text, keep_strings=True)
+        return strip_swift_comments_and_strings(text, keep_strings=True)
+
+    languages = first_delimited_body(source(rust_languages), r"\bconst\s+SUPPORTED_LANGUAGES\b[^=]*=\s*&\s*\[")
+    catalog = first_delimited_body(source(swift_languages), r"\benum\s+LanguageCatalog\s*\{")
+    all_languages = first_delimited_body(catalog, r"\blet\s+all\b[^=]*=\s*\[")
+    quick = first_delimited_body(catalog, r"\blet\s+quickMenuCodes\b[^=]*=\s*\[")
+    canonical = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', languages)
+    actual = re.findall(r'\bcode\s*:\s*"([^"]+)"\s*,\s*englishName\s*:\s*"([^"]+)"', all_languages)
+    menu = re.findall(r'"([^"]*)"', quick)
+    expected_codes, codes = dict(canonical), dict(actual)
+    label = f"{swift_languages} (LanguageCatalog.all) must match {rust_languages} (SUPPORTED_LANGUAGES)"
+    if not canonical or not actual or len(expected_codes) != len(canonical) or len(codes) != len(actual):
+        errors.append(f"{label}. Restore nonempty catalogs with unique language codes.")
+    if canonical and actual and expected_codes != codes:
+        errors.append(
+            f"{label}. Restore {sorted(set(canonical) - set(actual))}, remove {sorted(set(actual) - set(canonical))}."
+        )
+    unknown = set(menu) - codes.keys()
+    duplicates = sorted(code for code, count in Counter(menu).items() if count > 1)
+    if not quick or unknown or duplicates:
+        errors.append(
+            f"{label}. Restore quickMenuCodes with unique catalog codes. Unknown {sorted(unknown)}, duplicates {duplicates}."
+        )
+
+    pipeline = first_delimited_body(source(rust_pipeline), r"\bimpl\s+TranslationPipeline\s*\{")
+    wire = first_delimited_body(pipeline, r"\bfn\s+as_str\b[^{]*\{")
+    model = first_delimited_body(source(swift_model), r"\benum\s+TranslationModel\b[^{]*\{")
+    expected = set(re.findall(r'\bSelf::\w+\s*=>\s*"([^"]+)"', wire))
+    values = set(re.findall(r'\bcase\s+\w+\s*=\s*"([^"]+)"', model))
+    if not expected or expected != values:
+        errors.append(
+            f"{swift_model} (TranslationModel) must match {rust_pipeline} (TranslationPipeline::as_str). "
+            f"Set raw values to {sorted(expected)}, found {sorted(values)}."
+        )
+
+
+def check_macos_packaging(root: Path, errors: list[str]) -> None:
+    build = root / "apps/macos/build.sh"
+    script = build.read_text(encoding="utf-8") if build.is_file() else ""
+    script = re.sub(r"(?m)^[ \t]*#.*$", "", script)
+    for safeguard in (
+        "mktemp -d",
+        "cp -X",
+        "ditto --noextattr --norsrc",
+        "device-manifest.json",
+        "codesign --force --sign -",
+        "codesign --verify --deep --strict",
+        "smoke_check_bundle",
+    ):
+        if safeguard not in script:
+            errors.append(f"apps/macos/build.sh: restore missing packaging safeguard '{safeguard}'.")
+
+    plist_path = root / "apps/macos/Info.plist"
+    try:
+        info = plistlib.loads(plist_path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):
+        errors.append("apps/macos/Info.plist: restore a valid property list for silent launch.")
+        return
+    if not isinstance(info, dict) or info.get("LSUIElement") is not True:
+        errors.append("apps/macos/Info.plist: set LSUIElement to true for silent launch.")
+    usage = info.get("NSMicrophoneUsageDescription") if isinstance(info, dict) else None
+    if not isinstance(usage, str) or not usage.strip():
+        errors.append("apps/macos/Info.plist: supply a nonempty NSMicrophoneUsageDescription string.")
+
+
+def check_menu_callbacks(rel: str, code: str, errors: list[str]) -> None:
+    callbacks = r"\bfunc\s+(menuWillOpen|menuDidClose)\s*\([^)]*\)[^{]*\{"
+    deferred = r"\b(?:Task|DispatchQueue\s*\.\s*main\s*\.\s*async)\s*\{"
+    for callback, body in delimited_bodies(code, callbacks):
+        for closure, contents in delimited_bodies(body, deferred):
+            end = closure.end() + len(contents)
+            body = body[: closure.start()] + mask_source(body[closure.start() : end]) + body[end:]
+        if call := re.search(r"\b(rebuildMenu|removeAllItems|addItem|insertItem)\s*\(", body):
+            errors.append(
+                f"{rel}: {callback[1]} calls {call[1]} synchronously. Move structural changes to "
+                "menuNeedsUpdate(_:) or a deferred Task { @MainActor ... }."
+            )
+
+
+def check_macos_safety(root: Path, errors: list[str]) -> None:
+    check_macos_packaging(root, errors)
+    helper = f"{MAC_CORE}/Engine/EngineProcessClient.swift"
+    bundled = False
+    for rel, text, code in swift_sources(root):
+        if rel == helper:
+            default = first_delimited_body(code, r"\bfunc\s+defaultExecutableURL\s*\([^)]*\)[^{]*\{")
+            bundled = bool(re.search(r"\bBundle\s*\.\s*main\s*\.\s*executableURL\b", default))
+            forbidden = re.findall(
+                r"\b(?:ProcessInfo\s*\.\s*processInfo\s*\.\s*environment|CommandLine\s*\.\s*arguments)\b", code
+            )
+            if '"SONLO_ENGINE_PATH"' in strip_swift_comments_and_strings(text, keep_strings=True):
+                forbidden.append("SONLO_ENGINE_PATH")
+            if forbidden:
+                errors.append(
+                    f"{rel}: remove {', '.join(forbidden)}. Resolve the helper via ProcessEngineClient.bundledExecutableURL."
+                )
+        if prompt := re.search(r"\b(CGRequestListenEventAccess|AXIsProcessTrustedWithOptions)\b", code):
+            errors.append(
+                f"{rel}: replace {prompt[1]} with SystemModifierMonitoringPermissionProvider.isAuthorized() "
+                "(silent AXIsProcessTrusted() || CGPreflightListenEventAccess()) and openSystemSettings()."
+            )
+        check_menu_callbacks(rel, code, errors)
+        legacy = re.findall(
+            r"\bObservableObject\b|@\s*(?:Published|StateObject|ObservedObject)\b|\.\s*(?:foregroundColor|cornerRadius)(?=\s*\()",
+            code,
+        )
+        if legacy:
+            errors.append(
+                f"{rel}: replace {', '.join(sorted(set(legacy)))} with @Observable, .foregroundStyle(...) "
+                "and .clipShape(.rect(cornerRadius: ...))."
+            )
+    if not bundled:
+        errors.append(
+            f"{helper}: pass Bundle.main.executableURL to ProcessEngineClient.bundledExecutableURL inside defaultExecutableURL."
+        )
+
+
 def main() -> int:
     checks = {
+        "macos_safety": check_macos_safety,
+        "macos_contracts": check_macos_contracts,
+        "macos_concurrency": check_macos_concurrency,
         "metadata": check_cargo_metadata,
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,

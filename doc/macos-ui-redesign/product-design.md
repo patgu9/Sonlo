@@ -1,7 +1,6 @@
 # Product design: Sonlo macOS UI and user flow redesign
 
-- Status: Draft
-- Only the F2 shortcut changes and SC6 are under review. All other decisions remain agreed.
+- Status: Agreed
 - Mode: Builder
 - Date: 2026-12-13
 

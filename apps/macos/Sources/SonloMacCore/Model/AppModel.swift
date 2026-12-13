@@ -379,6 +379,7 @@ public final class AppModel {
         case let .failed(status):
             hotkeyRecordingStatus = .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: status))
         case .registered:
+            guard canRecord(candidate) else { return }
             hotkeyBinding = candidate
             endRecording()
             hotkeyRegistered = true

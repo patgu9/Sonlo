@@ -4,7 +4,7 @@ public enum SessionFailureMapper {
     public static func chineseMessage(forSafeCode code: String) -> String {
         switch code {
         case "missing_api_key", "api_key_missing":
-            return "缺少 Gemini API 密钥，请在「API 密钥」中保存有效密钥。"
+            return "缺少 Gemini API 密钥，请前往「设置」的「模型」页添加密钥。"
         case "invalid_api_key", "auth_failed", "unauthorized":
             return "Gemini API 鉴权失败，请检查钥匙串中的 API 密钥是否有效。"
         case "mic_permission_denied", "permission_denied", "mic_permission_missing":

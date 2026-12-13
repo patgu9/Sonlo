@@ -5,6 +5,7 @@ struct FloatingSurfaceModifier<SurfaceShape: InsettableShape>: ViewModifier {
     let isHighlighted: Bool
 
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular, in: shape)
@@ -15,15 +16,22 @@ struct FloatingSurfaceModifier<SurfaceShape: InsettableShape>: ViewModifier {
                     )
                 }
         } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay {
-                    shape.strokeBorder(
-                        isHighlighted ? Color.green.opacity(0.55) : Color.primary.opacity(0.14),
-                        lineWidth: 1
-                    )
-                }
+            materialSurface(content)
         }
+        #else
+        materialSurface(content)
+        #endif
+    }
+
+    private func materialSurface(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: shape)
+            .overlay {
+                shape.strokeBorder(
+                    isHighlighted ? Color.green.opacity(0.55) : Color.primary.opacity(0.14),
+                    lineWidth: 1
+                )
+            }
     }
 }
 

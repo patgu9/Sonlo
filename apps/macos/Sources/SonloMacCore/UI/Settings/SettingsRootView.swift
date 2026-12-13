@@ -30,7 +30,6 @@ struct SettingsRootView: View {
                 }
                 .formStyle(.grouped)
                 .toggleStyle(.switch)
-                .contentMargins(.horizontal, 20, for: .scrollContent)
                 .scrollContentBackground(.hidden)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

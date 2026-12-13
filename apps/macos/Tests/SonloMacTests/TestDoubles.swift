@@ -299,15 +299,16 @@ struct FakeFnKeyUsageProvider: FnKeyUsageProviding {
     func fnUsageType() -> Int? { usage }
 }
 
-final class FakeModifierMonitoringPermissionProvider: ModifierMonitoringPermissionProviding, @unchecked Sendable {
+@MainActor
+final class FakeModifierMonitoringPermissionProvider: ModifierMonitoringPermissionProviding {
     var authorized = false
     private(set) var checks = 0
-    @MainActor private(set) var opens = 0
+    private(set) var opens = 0
 
     func isAuthorized() -> Bool {
         checks += 1
         return authorized
     }
 
-    @MainActor func openSystemSettings() { opens += 1 }
+    func openSystemSettings() { opens += 1 }
 }

@@ -3,13 +3,13 @@ import AppKit
 import ApplicationServices
 
 public protocol ModifierMonitoringPermissionProviding: Sendable {
-    func isAuthorized() -> Bool
+    @MainActor func isAuthorized() -> Bool
     @MainActor func openSystemSettings()
 }
 
 public struct SystemModifierMonitoringPermissionProvider: ModifierMonitoringPermissionProviding {
     public init() {}
-    public func isAuthorized() -> Bool {
+    @MainActor public func isAuthorized() -> Bool {
         AXIsProcessTrusted() || CGPreflightListenEventAccess()
     }
 

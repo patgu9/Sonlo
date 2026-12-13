@@ -1,6 +1,6 @@
 # Product design: Sonlo macOS UI and user flow redesign
 
-- Status: Draft
+- Status: Agreed
 - Mode: Builder
 - Date: 2026-12-13
 
@@ -72,10 +72,9 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
   - Selected approach: Menu Bar Popover Control Center + compact native Settings window + hybrid adaptive Floating HUD.
   - Settings window navigation: classic macOS top tab bar with 3 non-overlapping tabs (`通用`, `音频`, `API 密钥`) and native grouped forms.
   - Floating HUD mode: hybrid adaptive (slim compact pill when idle with an optional hide-when-idle toggle; expands cleanly during speech and live captions).
-- **Pending proposed defaults (blocking confirmation).**
-  - `Proposed default (TBD): 6 seconds` post-turn caption linger duration before the Floating HUD collapses from `LiveCaption` back to `CompactPill` (or `Hidden` when hide-when-idle is enabled), chosen so users can finish reading the final translated sentence after releasing PTT without keeping a large caption box open indefinitely.
-  - `Proposed default (TBD): false` for `hideHUDWhenIdle` (show the slim compact pill while a session is running and idle), chosen so first-time users retain a subtle visual reminder that their microphone session is armed and can opt into pure on-demand hiding with one toggle.
-  - `Proposed default (TBD): single left-click popover interaction without a separate right-click menu`, keeping **设置…** and **退出 Sonlo** always visible in the popover footer alongside standard app menu shortcuts (`⌘,`, `⌘W`, `⌘Q`), chosen to avoid duplicating state across two menu bar entry surfaces.
+  - Post-turn caption linger duration: `6 seconds` after returning to idle before collapsing from `LiveCaption` to `CompactPill` (or `Hidden` when hide-when-idle is enabled).
+  - Default `hideHUDWhenIdle`: `false` (show the slim compact pill while a session is running and idle; user can opt into hiding with one toggle).
+  - Menu bar interaction: single left-click popover without a separate right-click menu; **设置…** and **退出 Sonlo** stay visible in the popover footer alongside standard app menu shortcuts (`⌘,`, `⌘W`, `⌘Q`).
 - **Riskiest assumption and validation plan.** A menu bar popover hosted inside a menu-bar-only app must open reliably over active apps, dismiss cleanly on outside click or `Esc`, and never block standard `⌘,`, `⌘W`, `⌘Q`, or `⌘V` shortcuts when the Settings window is active. Validate with automated macOS UI lifecycle tests and live launch checks on macOS.
 
 ### Success criteria
@@ -99,7 +98,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 > I want to use a compact menu bar popover for session control, quick language switching, audio monitoring, and guided setup.
 
 - **Related success criteria.** `SC1`, `SC2`, `SC5`
-- **Boundaries and dependencies.** Requires quiet startup (menu bar only) and Settings tab routing. Interaction mode uses `Proposed default (TBD): single left-click popover interaction without a separate right-click menu`.
+- **Boundaries and dependencies.** Requires quiet startup (menu bar only) and Settings tab routing. Uses single left-click popover interaction without a separate right-click menu.
 
 #### Rules
 
@@ -143,7 +142,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 
 - **F2-AC1.** Opening Settings from the Control Center, `⌘,`, or app reopen reuses one foreground window (ideal width `540pt`, minimum `500x440pt`) with a native macOS top tab bar containing exactly 3 tabs: `通用`, `音频`, and `API 密钥`. No fourth `总览` tab exists.
 - **F2-AC2.** Opening or deminiaturizing the Settings window refreshes microphone permission status (read-only) and triggers a non-blocking device snapshot query. Closing the window hides it without releasing reuse and clears any unsaved API key draft.
-- **F2-AC3.** The `通用` tab uses native grouped form rows for: (a) Push-to-talk hotkey preset selection with keycap preview and conflict warning when the hotkey is unbound; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (`Proposed default (TBD): false`).
+- **F2-AC3.** The `通用` tab uses native grouped form rows for: (a) Push-to-talk hotkey preset selection with keycap preview and conflict warning when the hotkey is unbound; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (default `false`).
 - **F2-AC4.** The `音频` tab uses native grouped form rows for: (a) Microphone permission status with **请求权限** (only when not yet determined), **打开系统设置** (when denied or restricted), and refresh button; (b) Input microphone picker (`跟随系统默认麦克风`, all physical mics with exact name preservation, offline label for missing saved device) plus loopback warning when the system default input is a virtual device; (c) `扬声器监听` toggle plus current output route and echo cancellation status; (d) inline **重启会话以生效** prompt when input mic or speaker monitor changed during a running session; and (e) `Sonlo Virtual Mic` status, refresh check, **打开音频 MIDI 设置**, and a collapsible setup guide disclosure shown when virtual mic is not ready.
 - **F2-AC5.** The `API 密钥` tab uses native grouped form rows for Keychain storage status (never displaying stored secret content), a secure input field for entering or replacing the key, **保存到钥匙串** (disabled when trimmed draft is empty; clears draft on success), **删除已存密钥** (destructive action, disabled when no key is saved), and a concise privacy and billing note.
 - **F2-AC6.** Standard Edit shortcuts (`⌘Z`, `⇧⌘Z`, `⌘X`, `⌘C`, `⌘V`, `⌘A`), App shortcuts (`⌘,`, `⌘Q`), and Window shortcuts (`⌘W`, `⌘M`) work via the app main menu and active text field responder in all text and secure inputs.
@@ -170,7 +169,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 > I want a floating HUD that stays minimal when idle and expands automatically to fit live captions.
 
 - **Related success criteria.** `SC1`, `SC4`, `SC5`
-- **Boundaries and dependencies.** Uses a single reusable non-activating `NSPanel`. Idle visibility default uses `Proposed default (TBD): false` for `hideHUDWhenIdle`; caption linger uses `Proposed default (TBD): 6 seconds`.
+- **Boundaries and dependencies.** Uses a single reusable non-activating `NSPanel`. Idle visibility defaults to `hideHUDWhenIdle == false`; post-turn caption linger is `6 seconds`.
 
 #### Rules
 
@@ -178,7 +177,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 - **F3-AC2.** HUD presentation follows the four-state model below (`Hidden`, `CompactPill`, `LiveCaption`, and degraded-warning visibility override).
 - **F3-AC3.** In `CompactPill` state, the HUD renders a single compact row (status dot, short status or hotkey cap, and target language badge) sized to its intrinsic content height (`<= 44pt`) and bottom-centered above the screen visible frame unless dragged by the user.
 - **F3-AC4.** In `LiveCaption` state, the HUD dynamically resizes its panel height to fit wrapped original speech (up to 2 lines) and translated output (up to 3 lines) plus optional degraded warning without clipping any visible line. Panel width stays bounded (`<= 420pt`).
-- **F3-AC5.** After a turn completes and the session returns to `ready` or `passthroughIdle` (`isPTTPressed == false`), the HUD keeps the latest caption visible for `Proposed default (TBD): 6 seconds`, then transitions to `CompactPill` (when `hideHUDWhenIdle == false`) or `Hidden` (when `hideHUDWhenIdle == true` and no degraded warning is active). Starting a new PTT press cancels any pending collapse timer immediately.
+- **F3-AC5.** After a turn completes and the session returns to `ready` or `passthroughIdle` (`isPTTPressed == false`), the HUD keeps the latest caption visible for `6 seconds`, then transitions to `CompactPill` (when `hideHUDWhenIdle == false`) or `Hidden` (when `hideHUDWhenIdle == true` and no degraded warning is active). Starting a new PTT press cancels any pending collapse timer immediately.
 - **F3-AC6.** Whenever `connectionDegradedMessage` is non-empty during an active session, the HUD remains visible (overriding `hideHUDWhenIdle == true`) and shows the compact amber warning line until `connectionDegradedMessage` clears or the session stops.
 - **F3-AC7.** When macOS Reduce Motion is enabled, state transitions avoid spring or slide motion and use subtle crossfade or immediate frame updates.
 
@@ -190,7 +189,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 | `Hidden` | Session starts (`connecting`, `ready`, or `passthroughIdle`) | `hideHUDWhenIdle == true` and no degraded warning | `Hidden` | Panel stays hidden while armed idle. |
 | `Hidden` or `CompactPill` | State enters `translating`, `tail`, or `passthroughLive`, or non-empty transcript arrives | `isSessionRunning == true` | `LiveCaption` | Panel expands smoothly to fit status header and live transcript lines without clipping. |
 | `Hidden` | `connectionDegradedMessage` becomes non-empty | `isSessionRunning == true` | `CompactPill` (with warning row) | Panel appears despite `hideHUDWhenIdle == true` so the user sees the degraded network warning. |
-| `LiveCaption` | Turn ends and state returns to `ready` or `passthroughIdle` | `isPTTPressed == false` | `LiveCaption` (linger timer starts) | Caption stays readable for `Proposed default (TBD): 6 seconds`. |
+| `LiveCaption` | Turn ends and state returns to `ready` or `passthroughIdle` | `isPTTPressed == false` | `LiveCaption` (linger timer starts) | Caption stays readable for `6 seconds`. |
 | `LiveCaption` (lingering) | Linger timer expires | `isPTTPressed == false`, `hideHUDWhenIdle == false` | `CompactPill` | Panel shrinks smoothly back to the single-row compact pill. |
 | `LiveCaption` (lingering) | Linger timer expires | `isPTTPressed == false`, `hideHUDWhenIdle == true`, no degraded warning | `Hidden` | Panel orders out cleanly until the next PTT hold or warning. |
 | `LiveCaption` (lingering) | User presses PTT again (`translating`) | `isSessionRunning == true` | `LiveCaption` | Linger timer cancels; HUD stays expanded for the new turn. |
@@ -203,7 +202,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 | F3-E1: Idle pill default | F3-AC1, F3-AC3 | Session starts and reaches `ready`; `hideHUDWhenIdle == false`; no transcript | `syncVisibility()` runs | Non-activating panel appears once in `CompactPill` layout (`<= 44pt` tall) and does not become key window. |
 | F3-E2: Idle hidden opt-in | F3-AC2 | Session reaches `ready`; `hideHUDWhenIdle == true`; no degraded warning | `syncVisibility()` runs | Panel remains hidden (`isVisible == false`). |
 | F3-E3: Expand for long bilingual caption | F3-AC4 | Session active in `translating`; 2-line Chinese input + 3-line English output + degraded message | Transcript updates | Panel enters `LiveCaption` and grows height dynamically so all visible lines and the warning row fit without clipping. |
-| F3-E4: Post-turn collapse | F3-AC5 | `LiveCaption` with completed turn; state returns to `ready`; `hideHUDWhenIdle == false` | `Proposed default (TBD): 6 seconds` elapse with no new PTT press | Panel collapses to `CompactPill`. |
+| F3-E4: Post-turn collapse | F3-AC5 | `LiveCaption` with completed turn; state returns to `ready`; `hideHUDWhenIdle == false` | `6 seconds` elapse with no new PTT press | Panel collapses to `CompactPill`. |
 | F3-E5: Degraded warning overrides hidden idle | F3-AC6 | Session in `ready`; `hideHUDWhenIdle == true`; HUD currently `Hidden` | `connectionStatus(degraded: true, ...)` arrives | HUD becomes visible with amber warning row; when `degraded: false` arrives, HUD returns to `Hidden`. |
 | F3-E6: Screen lock hides HUD immediately | F3-AC2 | HUD visible in `LiveCaption` | `screenLocked` safety event triggers | PTT releases, engine receives `lock`, session resets to `disconnected`, and HUD hides immediately. |
 

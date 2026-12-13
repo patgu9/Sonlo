@@ -40,7 +40,8 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             onOpenSettingsSection: { [weak settingsController] section in
                 _ = settingsController?.openSettings(section: section)
             },
-            onQuit: terminateApplication
+            onQuit: terminateApplication,
+            activateApplication: activateApplication
         )
         super.init()
     }

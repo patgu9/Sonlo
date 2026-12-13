@@ -5,17 +5,20 @@ public struct MenuBarPopoverView: View {
     private let onPrimaryAction: () -> Void
     private let onOpenSettings: (SettingsSection?) -> Void
     private let onQuit: () -> Void
+    private let onClose: () -> Void
 
     public init(
         model: AppModel,
         onPrimaryAction: @escaping () -> Void,
         onOpenSettings: @escaping (SettingsSection?) -> Void,
-        onQuit: @escaping () -> Void
+        onQuit: @escaping () -> Void,
+        onClose: @escaping () -> Void = {}
     ) {
         self.model = model
         self.onPrimaryAction = onPrimaryAction
         self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
+        self.onClose = onClose
     }
 
     private var subtitleText: String {
@@ -166,6 +169,7 @@ public struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: SonloDesignTokens.popoverWidth, alignment: .leading)
+        .onExitCommand(perform: onClose)
     }
 
     private func openSettingsSection(_ section: SettingsSection) {

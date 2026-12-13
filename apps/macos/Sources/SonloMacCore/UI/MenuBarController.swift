@@ -8,6 +8,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     private let model: AppModel
     private let onOpenSettings: @MainActor (SettingsSection?) -> Void
     private let onQuit: @MainActor () -> Void
+    private let activateApplication: @MainActor () -> Void
     private var deviceRefreshTask: Task<Void, Never>?
     private var isHeadlessPopoverOpen = false
 
@@ -21,11 +22,15 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public init(
         model: AppModel,
         onOpenSettingsSection: @escaping @MainActor (SettingsSection?) -> Void,
-        onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+        onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
+        activateApplication: @escaping @MainActor () -> Void = {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     ) {
         self.model = model
         self.onOpenSettings = onOpenSettingsSection
         self.onQuit = onQuit
+        self.activateApplication = activateApplication
         super.init()
         startObserving()
     }
@@ -33,7 +38,10 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public convenience init(
         model: AppModel,
         onOpenSettings: @escaping @MainActor () -> Void,
-        onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+        onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
+        activateApplication: @escaping @MainActor () -> Void = {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     ) {
         self.init(
             model: model,
@@ -43,7 +51,8 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
                 }
                 onOpenSettings()
             },
-            onQuit: onQuit
+            onQuit: onQuit,
+            activateApplication: activateApplication
         )
     }
 
@@ -83,13 +92,26 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     public func openPopover() {
+        if let button = statusItem?.button, button.window != nil {
+            openPopover(relativeTo: button)
+            return
+        }
+
+        _ = ensurePopover()
+        model.refreshPermissionStatus()
+        scheduleDeviceRefresh()
+        isHeadlessPopoverOpen = true
+    }
+
+    public func openPopover(relativeTo anchorView: NSView) {
         let targetPopover = ensurePopover()
         model.refreshPermissionStatus()
         scheduleDeviceRefresh()
 
-        if let button = statusItem?.button, button.window != nil {
+        if anchorView.window != nil {
             isHeadlessPopoverOpen = false
-            targetPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            activateApplication()
+            targetPopover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
             targetPopover.contentViewController?.view.window?.makeKey()
         } else {
             isHeadlessPopoverOpen = true
@@ -144,9 +166,17 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
             },
             onQuit: { [weak self] in
                 self?.handleQuit()
+            },
+            onClose: { [weak self] in
+                self?.closePopover()
             }
         )
-        let hostingController = NSHostingController(rootView: rootView)
+        let hostingController = PopoverHostingController(
+            rootView: rootView,
+            onCancel: { [weak self] in
+                self?.closePopover()
+            }
+        )
         hostingController.sizingOptions = [.preferredContentSize]
         created.contentViewController = hostingController
 

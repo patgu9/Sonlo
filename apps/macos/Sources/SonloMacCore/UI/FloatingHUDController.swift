@@ -84,7 +84,8 @@ public final class FloatingHUDController: NSObject, NSWindowDelegate {
 
     private func updatePanelLayout(_ panel: NSPanel) {
         guard let hostingView else { return }
-        hostingView.rootView = FloatingHUDView(model: model)
+        hostingView.invalidateIntrinsicContentSize()
+        hostingView.needsLayout = true
         hostingView.layoutSubtreeIfNeeded()
 
         let fitting = hostingView.fittingSize

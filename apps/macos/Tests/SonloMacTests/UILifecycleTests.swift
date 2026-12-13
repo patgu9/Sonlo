@@ -633,7 +633,9 @@ struct UILifecycleTests {
         #expect(popover.isShown == true)
         #expect(coordinator.menuBarController.isPopoverShown == true)
 
+        popover.animates = false
         let contentViewController = try #require(popover.contentViewController)
+        #expect(contentViewController.responds(to: #selector(NSResponder.cancelOperation(_:))))
         contentViewController.cancelOperation(nil)
 
         #expect(popover.isShown == false)

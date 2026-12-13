@@ -392,7 +392,6 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func menuBarStartRoutesMissingPrerequisitesAndStartsWhenReady() throws {
-        // Case 1: Missing mic permission (.notDetermined) -> closes popover, opens .audio, no mic request, no start.
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .notDetermined)
             defer { ephemeral.cleanup() }
@@ -421,7 +420,6 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 2: Denied mic permission (.denied) -> closes popover, opens .audio, no mic request, no start.
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .denied)
             defer { ephemeral.cleanup() }
@@ -447,7 +445,6 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 3: Authorized mic, missing API key -> closes popover, opens .apiKey, no mic request, no start.
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: nil, micState: .authorized)
             defer { ephemeral.cleanup() }
@@ -474,7 +471,6 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 4: Authorized mic + API key, unbound hotkey -> closes popover, opens .general, no start.
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
                 apiKey: "test-key",
@@ -505,7 +501,6 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 5 (paired positive): Authorized mic + API key + hotkey -> starts session without opening settings, then stops cleanly.
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .authorized)
             defer { ephemeral.cleanup() }

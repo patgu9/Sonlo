@@ -202,4 +202,54 @@ struct PackagingSmokeTests {
             #expect(result.status != 0)
         }
     }
+
+    @Test func smokeCheckAcceptsValidSignedBundleWithFinderInfoDetritusAndStillRejectsTampering() throws {
+        let fm = FileManager.default
+        let manifestData = try Data(contentsOf: Self.manifestSourceURL)
+        let finderInfoHex = "0000000000000000200000000000000000000000000000000000000000000000"
+
+        // Valid signed bundle that gains com.apple.FinderInfo detritus after signing
+        // must still pass --smoke-only when verified via a clean relocated copy.
+        do {
+            let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-finderinfo-valid-\(UUID().uuidString)")
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tempDir) }
+
+            let bundle = try makeSignedBundle(
+                in: tempDir,
+                manifestData: manifestData,
+                helperScript: Self.validHelperScript
+            )
+            let xattrResult = try runProcess(
+                "/usr/bin/xattr",
+                arguments: ["-wx", "com.apple.FinderInfo", finderInfoHex, bundle.path]
+            )
+            #expect(xattrResult.status == 0, "xattr failed: \(xattrResult.stderr)")
+
+            let result = try runSmokeCheck(bundleURL: bundle)
+            #expect(result.status == 0, "Expected valid signed bundle with FinderInfo detritus to pass smoke check, stderr: \(result.stderr)")
+        }
+
+        // Tampered bundle with the same FinderInfo detritus must still fail signature verification.
+        do {
+            let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-finderinfo-tampered-\(UUID().uuidString)")
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tempDir) }
+
+            let bundle = try makeSignedBundle(
+                in: tempDir,
+                manifestData: manifestData,
+                helperScript: Self.validHelperScript,
+                tamperBundleAfterSigning: true
+            )
+            let xattrResult = try runProcess(
+                "/usr/bin/xattr",
+                arguments: ["-wx", "com.apple.FinderInfo", finderInfoHex, bundle.path]
+            )
+            #expect(xattrResult.status == 0, "xattr failed: \(xattrResult.stderr)")
+
+            let result = try runSmokeCheck(bundleURL: bundle)
+            #expect(result.status != 0)
+        }
+    }
 }

@@ -218,4 +218,368 @@ struct AppModelStateTests {
         #expect(engine.snapshotState().sessions.isEmpty)
         #expect(modelNoMic.lastErrorMessage != nil)
     }
+
+    @MainActor
+    @Test func setHotkeyPresetWhileHeldReleasesBeforeUnregisteringAndStopsIfUnbound() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed == true)
+        #expect(session.commands() == [.down])
+
+        var commandsBeforeRegister: [EngineCommand] = []
+        var wasPressedBeforeRegister = true
+        hotkey.onBeforeRegister = { _ in
+            commandsBeforeRegister = session.commands()
+            wasPressedBeforeRegister = model.isPTTPressed
+        }
+
+        model.setHotkeyPreset(.controlSpace)
+
+        #expect(commandsBeforeRegister == [.down, .up])
+        #expect(wasPressedBeforeRegister == false)
+        #expect(model.isPTTPressed == false)
+        #expect(model.hotkeyPreset == .controlSpace)
+        #expect(model.hotkeyRegistered == true)
+        #expect(model.isSessionRunning == true)
+
+        // If switching hotkey preset fails registration while session is running, fail closed and stop session.
+        hotkey.onBeforeRegister = nil
+        hotkey.shouldSucceed = false
+        model.setHotkeyPreset(.f5)
+
+        #expect(model.hotkeyRegistered == false)
+        #expect(model.canStartSession == false)
+        #expect(model.isSessionRunning == false)
+        #expect(model.transportState == .disconnected)
+        #expect(session.commands().contains(.stop))
+        let errorMessage = try #require(model.lastErrorMessage)
+        #expect(containsChinese(errorMessage))
+        #expect(!errorMessage.contains("hotkey_unbound"))
+    }
+
+    @MainActor
+    @Test func hotkeyReleaseSendFailureStopsAndFailsClosed() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        // Case 1: Pipe write error on release (all subsequent sends fail) -> terminate handle and stop session.
+        model.startSession()
+        let session1 = try #require(engine.snapshotState().sessions.last)
+        session1.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed == true)
+        session1.setSendErrorProvider { _ in EngineTransportError.writeFailed("broken_pipe_secret") }
+
+        hotkey.simulateRelease()
+        #expect(model.isPTTPressed == false)
+        #expect(model.isSessionRunning == false)
+        #expect(model.transportState == .disconnected)
+        #expect(session1.terminationCount() == 1)
+        let err1 = try #require(model.lastErrorMessage)
+        #expect(containsChinese(err1))
+        #expect(!err1.contains("broken_pipe_secret"))
+
+        // Case 2: Only `.up` fails -> sends `.lock` (or `.stop`) to fail closed and stops session.
+        model.startSession()
+        let session2 = try #require(engine.snapshotState().sessions.last)
+        session2.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        session2.setSendErrorProvider { cmd in
+            cmd == .up ? EngineTransportError.writeFailed("up_write_error") : nil
+        }
+
+        hotkey.simulateRelease()
+        #expect(model.isPTTPressed == false)
+        #expect(model.isSessionRunning == false)
+        #expect(model.transportState == .disconnected)
+        #expect(session2.commands().contains(.lock) || session2.commands().contains(.stop))
+        let err2 = try #require(model.lastErrorMessage)
+        #expect(containsChinese(err2))
+        #expect(!err2.contains("up_write_error"))
+
+        // Case 3: `setHotkeyPreset` while held when `.up` fails -> still fails closed and preserves error banner.
+        model.startSession()
+        let session3 = try #require(engine.snapshotState().sessions.last)
+        session3.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        session3.setSendErrorProvider { _ in EngineTransportError.writeFailed("preset_up_failed") }
+
+        model.setHotkeyPreset(.controlSpace)
+        #expect(model.isPTTPressed == false)
+        #expect(model.isSessionRunning == false)
+        #expect(model.transportState == .disconnected)
+        #expect(session3.terminationCount() == 1)
+        let err3 = try #require(model.lastErrorMessage)
+        #expect(containsChinese(err3))
+        #expect(!err3.contains("preset_up_failed"))
+    }
+
+    @MainActor
+    @Test func blocksSessionStartWhenHotkeyUnboundAndRecoversOnceBound() throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        hotkey.shouldSucceed = false
+
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        #expect(model.hotkeyRegistered == false)
+        #expect(model.canStartSession == false)
+
+        model.startSession()
+        #expect(model.isSessionRunning == false)
+        #expect(engine.snapshotState().sessions.isEmpty)
+        let blockedMessage = try #require(model.lastErrorMessage)
+        #expect(containsChinese(blockedMessage))
+        #expect(!blockedMessage.contains("hotkey_unbound"))
+
+        // Once hotkey registration succeeds again, starting a session works cleanly.
+        hotkey.shouldSucceed = true
+        model.setHotkeyPreset(.controlSpace)
+        #expect(model.hotkeyRegistered == true)
+        #expect(model.canStartSession == true)
+
+        model.startSession()
+        #expect(model.isSessionRunning == true)
+        #expect(engine.snapshotState().sessions.count == 1)
+    }
+
+    @MainActor
+    @Test func closesSessionHandleBeforeDroppingOnHelperFailure() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        // Idle helper failure closes session via `.stop` before dropping handle.
+        model.startSession()
+        let idleSession = try #require(engine.snapshotState().sessions.last)
+        idleSession.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        idleSession.emit(.message(.failure(code: "audio_error")))
+        await Task.yield()
+
+        #expect(model.isSessionRunning == false)
+        #expect(model.transportState == .disconnected)
+        #expect(idleSession.commands().contains(.stop))
+        let audioMsg = try #require(model.lastErrorMessage)
+        #expect(containsChinese(audioMsg))
+        #expect(!audioMsg.contains("audio_error"))
+
+        // Held-PTT helper failure closes session via `.lock` before dropping handle.
+        model.startSession()
+        let heldSession = try #require(engine.snapshotState().sessions.last)
+        heldSession.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed == true)
+        heldSession.emit(.message(.failure(code: "runtime_error")))
+        await Task.yield()
+
+        #expect(model.isSessionRunning == false)
+        #expect(model.isPTTPressed == false)
+        #expect(heldSession.commands().contains(.lock))
+        let runtimeMsg = try #require(model.lastErrorMessage)
+        #expect(containsChinese(runtimeMsg))
+        #expect(!runtimeMsg.contains("runtime_error"))
+
+        // If closing send throws on helper failure, falls back to `terminate()` before dropping handle.
+        model.startSession()
+        let brokenSession = try #require(engine.snapshotState().sessions.last)
+        brokenSession.setSendErrorProvider { _ in EngineTransportError.writeFailed("stdin_closed") }
+        brokenSession.emit(.message(.failure(code: "invalid_config")))
+        await Task.yield()
+
+        #expect(model.isSessionRunning == false)
+        #expect(brokenSession.terminationCount() == 1)
+        let configMsg = try #require(model.lastErrorMessage)
+        #expect(containsChinese(configMsg))
+        #expect(!configMsg.contains("invalid_config"))
+        #expect(!configMsg.contains("stdin_closed"))
+    }
+
+    @MainActor
+    @Test func preventsTargetLanguageChangeDuringHoldAndExplainsViaChineseBanner() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let settingsStore = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: settingsStore,
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed == true)
+
+        model.setTargetLanguage("ja")
+
+        #expect(model.targetLanguage == "en")
+        #expect(settingsStore.load().targetLanguage == "en")
+        #expect(engine.snapshotState().sessions.count == 1)
+        #expect(model.isSessionRunning == true)
+        #expect(model.isPTTPressed == true)
+        let banner = try #require(model.lastErrorMessage)
+        #expect(containsChinese(banner))
+        #expect(!banner.contains("ja"))
+
+        // Releasing PTT allows changing language and restarts the session cleanly.
+        hotkey.simulateRelease()
+        model.setTargetLanguage("ja")
+
+        #expect(model.targetLanguage == "ja")
+        #expect(settingsStore.load().targetLanguage == "ja")
+        #expect(engine.snapshotState().sessions.count == 2)
+        #expect(engine.snapshotState().configs.last?.targetLang == "ja")
+        #expect(model.lastErrorMessage == nil)
+    }
+
+    @MainActor
+    @Test func translatesRustHelperSafeCodesAndNeverExposesRawErrors() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        // Helper sanitized `Error` code ("session_error") -> actionable Chinese, never raw code.
+        session.emit(.message(.event(.error(message: "session_error"))))
+        await Task.yield()
+        let sessionErrMsg = try #require(model.lastErrorMessage)
+        #expect(containsChinese(sessionErrMsg))
+        #expect(!sessionErrMsg.contains("session_error"))
+
+        // Helper sanitized `ConnectionStatus` degraded code ("connection_degraded") -> actionable Chinese.
+        session.emit(.message(.event(.connectionStatus(degraded: true, message: "connection_degraded"))))
+        await Task.yield()
+        let degradedMsg = try #require(model.connectionDegradedMessage)
+        #expect(containsChinese(degradedMsg))
+        #expect(!degradedMsg.contains("connection_degraded"))
+
+        // Reconnected clears degraded banner.
+        session.emit(.message(.event(.connectionStatus(degraded: false, message: "reconnected"))))
+        await Task.yield()
+        #expect(model.connectionDegradedMessage == nil)
+
+        // Raw/secret strings on `.error` and `.connectionStatus` must NEVER leak into UI state.
+        session.emit(.message(.event(.error(message: "wss://api.example.com?key=TOP_SECRET_123 failed"))))
+        session.emit(.message(.event(.connectionStatus(degraded: true, message: "HTTP 401 Bearer TOP_SECRET_456"))))
+        await Task.yield()
+
+        let rawErrTranslated = try #require(model.lastErrorMessage)
+        #expect(containsChinese(rawErrTranslated))
+        for forbidden in ["wss://", "TOP_SECRET_123", "api.example.com", "failed"] {
+            #expect(!rawErrTranslated.contains(forbidden))
+        }
+
+        let rawDegradedTranslated = try #require(model.connectionDegradedMessage)
+        #expect(containsChinese(rawDegradedTranslated))
+        for forbidden in ["HTTP 401", "Bearer", "TOP_SECRET_456"] {
+            #expect(!rawDegradedTranslated.contains(forbidden))
+        }
+
+        // Verify every Rust `sonlo-engine` safe code maps to actionable Chinese without echoing the raw code,
+        // and distinct helper error categories map to specific messages rather than the unknown fallback.
+        let unknownFallback = SessionFailureMapper.chineseMessage(forSafeCode: "RAW_UNEXPECTED_TOKEN_XYZ")
+        #expect(containsChinese(unknownFallback))
+        #expect(!unknownFallback.contains("RAW_UNEXPECTED_TOKEN_XYZ"))
+
+        let helperCodes = [
+            "already_running",
+            "not_running",
+            "invalid_config",
+            "runtime_error",
+            "audio_error",
+            "invalid_command",
+            "engine_init_failed",
+            "session_error",
+            "connection_degraded",
+            "hotkey_unbound",
+        ]
+        for code in helperCodes {
+            let translated = SessionFailureMapper.chineseMessage(forSafeCode: code)
+            #expect(containsChinese(translated))
+            #expect(!translated.contains(code))
+            #expect(translated != unknownFallback)
+        }
+    }
+
+    private func containsChinese(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x4E00 ... 0x9FFF).contains(scalar.value)
+        }
+    }
 }

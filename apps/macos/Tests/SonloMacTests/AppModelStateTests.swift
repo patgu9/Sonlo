@@ -1049,7 +1049,11 @@ extension AppModelStateTests {
         let warning = HotkeyConflict(kind: .fnSystemAction(actionName: "听写"), severity: .warning, message: "听写")
         checker.conflicts[.fn] = warning
 
-        func expectF8() {
+        #expect(!model.showFnPermissionAlert)
+
+        func expectF8(alert: Bool) {
+            #expect(model.showFnPermissionAlert == alert)
+            model.showFnPermissionAlert = false
             #expect(model.hotkeyBinding == f8 && store.load().hotkeyBinding == f8)
             #expect(model.hotkeyRegistered && model.hotkeyRecordingStatus == .idle)
             #expect(model.isSessionRunning && !session.commands().contains(.stop))
@@ -1061,16 +1065,16 @@ extension AppModelStateTests {
 
         model.beginHotkeyRecording()
         model.handleRecordedKeyCandidate(.fn)
-        expectF8()
+        expectF8(alert: true)
         model.resetHotkeyToDefault()
-        expectF8()
+        expectF8(alert: true)
         model.setHotkeyBinding(.fn)
-        expectF8()
+        expectF8(alert: true)
 
         permission.authorized = true
         model.refreshFnPermission()
         #expect(model.fnAuthorized)
-        expectF8()
+        expectF8(alert: false)
         model.beginHotkeyRecording()
         model.handleRecordedKeyCandidate(.fn)
         #expect(model.hotkeyRecordingStatus == .pendingWarningConfirmation(candidate: .fn, conflict: warning))
@@ -1081,7 +1085,7 @@ extension AppModelStateTests {
         permission.authorized = false
         model.confirmPendingHotkeyWarning()
         #expect(!model.fnAuthorized)
-        expectF8()
+        expectF8(alert: true)
 
         hotkey.onBeforeRegister = { if $0.isFnKey { permission.authorized = false } }
         permission.authorized = true
@@ -1089,19 +1093,19 @@ extension AppModelStateTests {
         model.handleRecordedKeyCandidate(.fn)
         model.confirmPendingHotkeyWarning()
         #expect(!permission.authorized && !model.fnAuthorized)
-        expectF8()
+        expectF8(alert: true)
 
         checker.conflicts.removeAll()
         permission.authorized = true
         model.resetHotkeyToDefault()
         #expect(!permission.authorized && !model.fnAuthorized)
-        expectF8()
+        expectF8(alert: true)
         hotkey.fnPermission = nil
         permission.authorized = true
         model.beginHotkeyRecording()
         model.handleRecordedKeyCandidate(.fn)
         #expect(!permission.authorized && !model.fnAuthorized)
-        expectF8()
+        expectF8(alert: true)
         hotkey.fnPermission = permission
         hotkey.onBeforeRegister = nil
         permission.authorized = true
@@ -1117,7 +1121,7 @@ extension AppModelStateTests {
         #expect(model.hotkeyRecordingStatus == .pendingWarningConfirmation(candidate: .fn, conflict: warning))
         #expect(store.load().hotkeyBinding == f8)
         model.cancelHotkeyRecording()
-        expectF8()
+        expectF8(alert: false)
         checker.conflicts.removeAll()
         model.setHotkeyBinding(f8)
         model.resetHotkeyToDefault()

@@ -556,6 +556,279 @@ struct AppModelStateTests {
         }
     }
 
+    @MainActor
+    @Test func missingPrerequisitesFollowPriorityOrderAndRouteStartWithoutPrompting() {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let mic = FakeMicrophonePermissionProvider(state: .notDetermined)
+        let keychain = InMemoryKeychainStore(initialKey: nil)
+        let hotkey = FakeHotkeyController()
+        hotkey.shouldSucceed = false
+
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: keychain,
+            microphonePermissionProvider: mic,
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        #expect(model.missingPrerequisites == [.microphonePermission, .apiKey, .hotkey])
+        #expect(model.firstMissingPrerequisiteSection == .audio)
+        #expect(model.requestStartOrRouteToSetup() == .audio)
+        #expect(mic.requestCallCount == 0)
+        #expect(engine.snapshotState().sessions.isEmpty)
+        #expect(model.isSessionRunning == false)
+        #expect(model.lastErrorMessage == nil)
+
+        mic.state = .authorized
+        model.refreshPermissionStatus()
+        #expect(model.missingPrerequisites == [.apiKey, .hotkey])
+        #expect(model.firstMissingPrerequisiteSection == .apiKey)
+        #expect(model.requestStartOrRouteToSetup() == .apiKey)
+        #expect(engine.snapshotState().sessions.isEmpty)
+        #expect(model.isSessionRunning == false)
+        #expect(model.lastErrorMessage == nil)
+
+        model.saveAPIKey("valid-key")
+        #expect(model.missingPrerequisites == [.hotkey])
+        #expect(model.firstMissingPrerequisiteSection == .general)
+        #expect(model.requestStartOrRouteToSetup() == .general)
+        #expect(engine.snapshotState().sessions.isEmpty)
+        #expect(model.isSessionRunning == false)
+        #expect(model.lastErrorMessage == nil)
+
+        hotkey.shouldSucceed = true
+        #expect(model.requestStartOrRouteToSetup() == nil)
+        #expect(model.missingPrerequisites.isEmpty)
+        #expect(model.isSessionRunning == true)
+        #expect(engine.snapshotState().sessions.count == 1)
+    }
+
+    @MainActor
+    @Test func needsAudioOutputAdvisoryReflectsVirtualMicAndSpeakerMonitorState() async {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient(
+            snapshot: FfiDeviceSnapshot(
+                platform: .macOs,
+                physicalMics: [FfiAudioDevice(uid: "mic-1", name: "Built-in Mic", isDefault: true)],
+                virtualMicReady: false,
+                defaultMicLoopback: false,
+                outputRoute: .builtInSpeaker,
+                aecCapability: .macOsVoiceProcessingIo
+            )
+        )
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: FakeHotkeyController(),
+            engineClient: engine
+        )
+
+        #expect(model.needsAudioOutputAdvisory == false)
+
+        await model.refreshDevices()
+        #expect(model.needsAudioOutputAdvisory == true)
+
+        model.setMonitorSpeakers(true)
+        #expect(model.needsAudioOutputAdvisory == false)
+
+        model.setMonitorSpeakers(false)
+        #expect(model.needsAudioOutputAdvisory == true)
+
+        engine.devicesResult = .success(
+            FfiDeviceSnapshot(
+                platform: .macOs,
+                physicalMics: [FfiAudioDevice(uid: "mic-1", name: "Built-in Mic", isDefault: true)],
+                virtualMicReady: true,
+                defaultMicLoopback: false,
+                outputRoute: .headphones,
+                aecCapability: .macOsVoiceProcessingIo
+            )
+        )
+        await model.refreshDevices()
+        #expect(model.needsAudioOutputAdvisory == false)
+    }
+
+    @MainActor
+    @Test func audioChangeDuringActiveSessionFlagsRestartAndRestartAppliesNewConfig() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine
+        )
+
+        model.setMonitorSpeakers(true)
+        #expect(model.needsSessionRestartForAudioChange == false)
+        model.setMonitorSpeakers(false)
+
+        model.startSession()
+        let firstSession = try #require(engine.snapshotState().sessions.first)
+        firstSession.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        #expect(model.needsSessionRestartForAudioChange == false)
+
+        model.setMonitorSpeakers(true)
+        #expect(model.needsSessionRestartForAudioChange == true)
+
+        model.setMonitorSpeakers(false)
+        #expect(model.needsSessionRestartForAudioChange == false)
+
+        model.setSelectedInputDevice("USB Studio Mic")
+        model.setMonitorSpeakers(true)
+        #expect(model.needsSessionRestartForAudioChange == true)
+
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed == true)
+        model.restartSessionIfRunning()
+        #expect(engine.snapshotState().sessions.count == 1)
+        #expect(model.needsSessionRestartForAudioChange == true)
+        let blockedNotice = try #require(model.lastErrorMessage)
+        #expect(containsChinese(blockedNotice))
+
+        hotkey.simulateRelease()
+        model.restartSessionIfRunning()
+        #expect(engine.snapshotState().sessions.count == 2)
+        let restartedConfig = try #require(engine.snapshotState().configs.last)
+        #expect(restartedConfig.inputDevice == "USB Studio Mic")
+        #expect(restartedConfig.monitorSpeakers == true)
+        #expect(model.needsSessionRestartForAudioChange == false)
+
+        model.setMonitorSpeakers(false)
+        #expect(model.needsSessionRestartForAudioChange == true)
+        model.stopSession()
+        #expect(model.needsSessionRestartForAudioChange == false)
+    }
+
+    @MainActor
+    @Test func hudPresentationModeFollowsFourStateTransitionsAndSixSecondLinger() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let lingerScheduler = FakeLingerTimerScheduler()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            engineClient: engine,
+            lingerTimerScheduler: lingerScheduler
+        )
+
+        #expect(model.hudPresentationMode == .hidden)
+        #expect(model.shouldShowHUD == false)
+
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        #expect(model.hudPresentationMode == .compactPill)
+        #expect(model.shouldShowHUD == true)
+
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .compactPill)
+
+        model.setHideHUDWhenIdle(true)
+        #expect(model.hudPresentationMode == .hidden)
+        #expect(model.shouldShowHUD == false)
+
+        session.emit(.message(.event(.connectionStatus(degraded: true, message: "connection_degraded"))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .compactPill)
+        #expect(model.shouldShowHUD == true)
+
+        session.emit(.message(.event(.connectionStatus(degraded: false, message: "ok"))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .hidden)
+
+        hotkey.simulatePress()
+        session.emit(.message(.event(.stateChanged(state: .translating, stateLabel: "拾音与翻译中", targetLang: "en"))))
+        session.emit(.message(.event(.transcriptUpdate(turnGen: 1, isInput: true, text: "你好世界", languageCode: "zh-CN", finished: true))))
+        session.emit(.message(.event(.transcriptUpdate(turnGen: 1, isInput: false, text: "Hello world", languageCode: "en", finished: true))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(model.isCaptionLingering == true)
+
+        hotkey.simulateRelease()
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(lingerScheduler.scheduledDurations == [6.0])
+        #expect(lingerScheduler.hasPendingTimer == true)
+
+        let cancelBeforeNextPress = lingerScheduler.cancelCount
+        hotkey.simulatePress()
+        #expect(lingerScheduler.cancelCount > cancelBeforeNextPress)
+        #expect(lingerScheduler.hasPendingTimer == false)
+        #expect(model.hudPresentationMode == .liveCaption)
+
+        hotkey.simulateRelease()
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+        #expect(lingerScheduler.hasPendingTimer == true)
+
+        lingerScheduler.fire()
+        #expect(model.isCaptionLingering == false)
+        #expect(model.hudPresentationMode == .hidden)
+
+        model.setHideHUDWhenIdle(false)
+        #expect(model.hudPresentationMode == .compactPill)
+
+        session.emit(.message(.event(.transcriptUpdate(turnGen: 2, isInput: false, text: "Second turn", languageCode: "en", finished: true))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(lingerScheduler.hasPendingTimer == true)
+
+        lingerScheduler.fire()
+        #expect(model.hudPresentationMode == .compactPill)
+
+        hotkey.simulatePress()
+        session.emit(.message(.event(.stateChanged(state: .translating, stateLabel: "拾音与翻译中", targetLang: "en"))))
+        await Task.yield()
+        #expect(model.hudPresentationMode == .liveCaption)
+
+        model.handleSystemSafetyEvent(.screenLocked)
+        #expect(model.isCaptionLingering == false)
+        #expect(model.hudPresentationMode == .hidden)
+        #expect(lingerScheduler.hasPendingTimer == false)
+    }
+
+    @MainActor
+    @Test func sessionFailureMapperReferencesOnlyNewThreeTabs() {
+        let missingKey = SessionFailureMapper.chineseMessage(forSafeCode: "missing_api_key")
+        let virtualMic = SessionFailureMapper.chineseMessage(forSafeCode: "virtual_mic_not_ready")
+        let audioErr = SessionFailureMapper.chineseMessage(forSafeCode: "audio_error")
+        let initErr = SessionFailureMapper.chineseMessage(forSafeCode: "engine_init_failed")
+        let hotkeyErr = SessionFailureMapper.chineseMessage(forSafeCode: "hotkey_unbound")
+
+        #expect(missingKey.contains("API 密钥"))
+        #expect(virtualMic.contains("音频"))
+        #expect(audioErr.contains("音频"))
+        #expect(initErr.contains("音频"))
+        #expect(hotkeyErr.contains("通用"))
+
+        let allMessages = [missingKey, virtualMic, audioErr, initErr, hotkeyErr]
+        for msg in allMessages {
+            for removedTab in ["总览", "接口与密钥", "权限与设备", "音频与语言"] {
+                #expect(!msg.contains(removedTab))
+            }
+        }
+    }
+
     private func containsChinese(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
             (0x4E00 ... 0x9FFF).contains(scalar.value)

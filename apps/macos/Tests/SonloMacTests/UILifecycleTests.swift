@@ -8,19 +8,22 @@ struct UILifecycleTests {
     @MainActor
     private func makeIsolatedModel(
         apiKey: String? = "test-key",
-        micState: MicrophoneAuthorizationState = .authorized
-    ) -> (AppModel, EphemeralUserDefaults, FakeEngineClient, FakeMicrophonePermissionProvider) {
+        micState: MicrophoneAuthorizationState = .authorized,
+        hotkeySucceeds: Bool = true
+    ) -> (AppModel, EphemeralUserDefaults, FakeEngineClient, FakeMicrophonePermissionProvider, FakeHotkeyController) {
         let ephemeral = EphemeralUserDefaults()
         let engine = FakeEngineClient()
         let mic = FakeMicrophonePermissionProvider(state: micState)
+        let hotkey = FakeHotkeyController()
+        hotkey.shouldSucceed = hotkeySucceeds
         let model = AppModel(
             settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
             keychainStore: InMemoryKeychainStore(initialKey: apiKey),
             microphonePermissionProvider: mic,
-            hotkeyController: FakeHotkeyController(),
+            hotkeyController: hotkey,
             engineClient: engine
         )
-        return (model, ephemeral, engine, mic)
+        return (model, ephemeral, engine, mic, hotkey)
     }
 
     @MainActor
@@ -78,7 +81,7 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func settingsWindowControllerReusesSingleForegroundWindowAcrossOpenAndClose() throws {
-        let (model, ephemeral, _, _) = makeIsolatedModel()
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
         var activationCount = 0
@@ -91,24 +94,42 @@ struct UILifecycleTests {
         #expect(model.selectedSection == .apiKey)
         #expect(activationCount == 1)
         #expect(controller.window === firstWindow)
+        #expect(firstWindow.toolbarStyle == .preference)
+        #expect(firstWindow.minSize.width >= 500)
+        #expect(firstWindow.minSize.height >= 440)
+
+        let toolbar = try #require(firstWindow.toolbar)
+        #expect(toolbar.items.count == 3)
+        #expect(toolbar.items.map(\.label) == ["通用", "音频", "API 密钥"])
+        #expect(toolbar.selectedItemIdentifier == SettingsSection.apiKey.toolbarItemIdentifier)
+        #expect(firstWindow.title == "API 密钥")
 
         let secondWindow = controller.openSettings(section: .audio)
         #expect(secondWindow === firstWindow)
         #expect(model.selectedSection == .audio)
+        #expect(toolbar.selectedItemIdentifier == SettingsSection.audio.toolbarItemIdentifier)
+        #expect(firstWindow.title == "音频")
         #expect(activationCount == 2)
 
+        controller.uiState.draftAPIKey = "AIza-secret-draft-never-retained"
+        #expect(!String(reflecting: controller.uiState).contains("AIza-secret-draft-never-retained"))
+
         try #require(firstWindow.isReleasedWhenClosed == false)
-        firstWindow.close()
+        firstWindow.performClose(nil)
+        #expect(controller.uiState.draftAPIKey.isEmpty)
+
         let reopenedWindow = controller.openSettings(section: .general)
         #expect(reopenedWindow === firstWindow)
         #expect(model.selectedSection == .general)
+        #expect(toolbar.selectedItemIdentifier == SettingsSection.general.toolbarItemIdentifier)
+        #expect(firstWindow.title == "通用")
         #expect(activationCount == 3)
         reopenedWindow.close()
     }
 
     @MainActor
     @Test func appCoordinatorLaunchesQuietlyAndReopenOpensReusableSettingsWindow() {
-        let (model, ephemeral, engine, mic) = makeIsolatedModel()
+        let (model, ephemeral, engine, mic, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
         let lifecycle = FakeLifecycleMonitor()
@@ -141,43 +162,60 @@ struct UILifecycleTests {
     }
 
     @MainActor
-    @Test func menuBarControllerProvidesRequiredItemsAndShortcuts() {
-        let (model, ephemeral, _, _) = makeIsolatedModel()
+    @Test func menuBarPopoverOpensRefreshesStateAndHandlesFooterActions() async throws {
+        let (model, ephemeral, engine, mic, hotkey) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
-        var openedSettings = 0
+        var openedSections: [SettingsSection?] = []
         var quitCalled = 0
         let menuController = MenuBarController(
             model: model,
-            onOpenSettings: { openedSettings += 1 },
+            onOpenSettingsSection: { section in openedSections.append(section) },
             onQuit: { quitCalled += 1 }
         )
 
-        menuController.rebuildMenu()
-        let items = menuController.menu.items
-        #expect(items.count >= 5)
+        #expect(menuController.isPopoverShown == false)
+        menuController.togglePopover()
+        #expect(menuController.isPopoverShown == true)
+        let popover = try #require(menuController.popover)
+        #expect(popover.behavior == .transient)
+        #expect(mic.requestCallCount == 0)
 
-        let settingsItem = items.first { $0.keyEquivalent == "," }
-        #expect(settingsItem != nil)
-        #expect(settingsItem?.title.contains("设置") == true)
+        await waitForCondition { engine.snapshotState().queryCount >= 1 && model.deviceSnapshot != nil }
+        #expect(engine.snapshotState().queryCount == 1)
 
-        let languageItem = items.first { $0.hasSubmenu }
-        #expect(languageItem != nil)
-        #expect((languageItem?.submenu?.items.count ?? 0) >= 5)
+        menuController.togglePopover()
+        #expect(menuController.isPopoverShown == false)
 
-        let quitItem = items.first { $0.keyEquivalent == "q" }
-        #expect(quitItem != nil)
-
-        if let target = settingsItem?.target, let action = settingsItem?.action {
-            _ = target.perform(action, with: settingsItem)
-        }
-        #expect(openedSettings == 1)
+        menuController.openPopover()
+        #expect(menuController.isPopoverShown == true)
+        menuController.handleOpenSettings(section: .audio)
+        #expect(menuController.isPopoverShown == false)
+        #expect(openedSections == [.audio])
         #expect(quitCalled == 0)
+
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed == true)
+
+        menuController.openPopover()
+        #expect(menuController.isPopoverShown == true)
+        menuController.handleQuit()
+        #expect(menuController.isPopoverShown == false)
+        #expect(session.commands().contains(.lock))
+        #expect(model.isSessionRunning == false)
+        #expect(model.isPTTPressed == false)
+        #expect(hotkey.unregisterCount >= 1)
+        #expect(quitCalled == 1)
     }
 
     @MainActor
-    @Test func floatingHUDUsesSingleNonActivatingPanel() async throws {
-        let (model, ephemeral, engine, _) = makeIsolatedModel()
+    @Test func floatingHUDUsesSingleNonActivatingPanelAndAdaptsSizeAcrossModes() async throws {
+        let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
         let hud = FloatingHUDController(model: model)
@@ -190,13 +228,52 @@ struct UILifecycleTests {
         await Task.yield()
 
         hud.syncVisibility()
-        let firstPanel = hud.panel
-        #expect(firstPanel != nil)
-        #expect(firstPanel?.styleMask.contains(.nonactivatingPanel) == true)
-        #expect(firstPanel?.isVisible == true)
+        let firstPanel = try #require(hud.panel)
+        #expect(firstPanel.canBecomeKey == false)
+        #expect(firstPanel.canBecomeMain == false)
+        #expect(firstPanel.styleMask.contains(.nonactivatingPanel) == true)
+        #expect(firstPanel.isVisible == true)
+        #expect(model.hudPresentationMode == .compactPill)
+        let compactHeight = firstPanel.frame.height
+        #expect(compactHeight > 0 && compactHeight <= 44)
+        #expect(firstPanel.frame.width <= 420)
 
         hud.syncVisibility()
         #expect(hud.panel === firstPanel)
+
+        model.setHideHUDWhenIdle(true)
+        hud.syncVisibility()
+        #expect(firstPanel.isVisible == false)
+
+        session.emit(.message(.event(.connectionStatus(degraded: true, message: "connection_degraded"))))
+        await Task.yield()
+        hud.syncVisibility()
+        #expect(firstPanel.isVisible == true)
+
+        hotkey.simulatePress()
+        session.emit(.message(.event(.stateChanged(state: .translating, stateLabel: "拾音与翻译中", targetLang: "en"))))
+        session.emit(.message(.event(.transcriptUpdate(
+            turnGen: 1,
+            isInput: true,
+            text: "这是一段比较长的中文实时语音转写内容，用于验证悬浮字幕窗口在多行换行时能够自动增高而不会裁切。",
+            languageCode: "zh-CN",
+            finished: false
+        ))))
+        session.emit(.message(.event(.transcriptUpdate(
+            turnGen: 1,
+            isInput: false,
+            text: "This is a longer real-time bilingual translation output spanning multiple lines to confirm that the floating HUD expands dynamically without clipping any visible caption lines.",
+            languageCode: "en",
+            finished: false
+        ))))
+        await Task.yield()
+
+        hud.syncVisibility()
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(hud.panel === firstPanel)
+        #expect(firstPanel.isVisible == true)
+        #expect(firstPanel.frame.width <= 420)
+        #expect(firstPanel.frame.height > compactHeight)
 
         model.stopSession()
         hud.syncVisibility()
@@ -209,7 +286,7 @@ struct UILifecycleTests {
         NSApplication.shared.mainMenu = nil
         defer { NSApplication.shared.mainMenu = previousMainMenu }
 
-        let (model, ephemeral, _, _) = makeIsolatedModel()
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
         let lifecycle = FakeLifecycleMonitor()
@@ -314,10 +391,10 @@ struct UILifecycleTests {
     }
 
     @MainActor
-    @Test func menuStartRedirectsToSettingsWhenMissingMicPermissionOrAPIKey() throws {
-        // Case 1: Missing mic permission (.notDetermined) -> opens .permissionsAndDevices, no mic request, no start.
+    @Test func menuBarStartRoutesMissingPrerequisitesAndStartsWhenReady() throws {
+        // Case 1: Missing mic permission (.notDetermined) -> closes popover, opens .audio, no mic request, no start.
         do {
-            let (model, ephemeral, engine, mic) = makeIsolatedModel(apiKey: "test-key", micState: .notDetermined)
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .notDetermined)
             defer { ephemeral.cleanup() }
 
             var activationCount = 0
@@ -329,13 +406,12 @@ struct UILifecycleTests {
             )
             defer { coordinator.settingsWindowController.window?.close() }
 
-            let startItem = try #require(
-                coordinator.menuBarController.menu.items.first { $0.title == "启动翻译会话" }
-            )
-            let target = try #require(startItem.target)
-            let action = try #require(startItem.action)
-            _ = target.perform(action, with: startItem)
+            coordinator.menuBarController.openPopover()
+            #expect(coordinator.menuBarController.isPopoverShown == true)
 
+            coordinator.menuBarController.handlePrimaryStartOrStopAction()
+
+            #expect(coordinator.menuBarController.isPopoverShown == false)
             #expect(coordinator.settingsWindowController.window != nil)
             #expect(coordinator.settingsWindowController.window?.isVisible == true)
             #expect(activationCount == 1)
@@ -345,9 +421,9 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 2: Denied mic permission (.denied) -> opens .audio, no mic request, no start.
+        // Case 2: Denied mic permission (.denied) -> closes popover, opens .audio, no mic request, no start.
         do {
-            let (model, ephemeral, engine, mic) = makeIsolatedModel(apiKey: "test-key", micState: .denied)
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .denied)
             defer { ephemeral.cleanup() }
 
             var activationCount = 0
@@ -359,11 +435,10 @@ struct UILifecycleTests {
             )
             defer { coordinator.settingsWindowController.window?.close() }
 
-            let startItem = try #require(
-                coordinator.menuBarController.menu.items.first { $0.title == "启动翻译会话" }
-            )
-            _ = startItem.target?.perform(startItem.action, with: startItem)
+            coordinator.menuBarController.openPopover()
+            coordinator.menuBarController.handlePrimaryStartOrStopAction()
 
+            #expect(coordinator.menuBarController.isPopoverShown == false)
             #expect(coordinator.settingsWindowController.window != nil)
             #expect(activationCount == 1)
             #expect(model.selectedSection == .audio)
@@ -372,9 +447,9 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 3: Authorized mic, missing API key -> opens .apiKey, no mic request, no start.
+        // Case 3: Authorized mic, missing API key -> closes popover, opens .apiKey, no mic request, no start.
         do {
-            let (model, ephemeral, engine, mic) = makeIsolatedModel(apiKey: nil, micState: .authorized)
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: nil, micState: .authorized)
             defer { ephemeral.cleanup() }
 
             var activationCount = 0
@@ -386,11 +461,10 @@ struct UILifecycleTests {
             )
             defer { coordinator.settingsWindowController.window?.close() }
 
-            let startItem = try #require(
-                coordinator.menuBarController.menu.items.first { $0.title == "启动翻译会话" }
-            )
-            _ = startItem.target?.perform(startItem.action, with: startItem)
+            coordinator.menuBarController.openPopover()
+            coordinator.menuBarController.handlePrimaryStartOrStopAction()
 
+            #expect(coordinator.menuBarController.isPopoverShown == false)
             #expect(coordinator.settingsWindowController.window != nil)
             #expect(coordinator.settingsWindowController.window?.isVisible == true)
             #expect(activationCount == 1)
@@ -400,9 +474,40 @@ struct UILifecycleTests {
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 4 (paired positive): Authorized mic + API key -> starts session without opening settings, then stops cleanly.
+        // Case 4: Authorized mic + API key, unbound hotkey -> closes popover, opens .general, no start.
         do {
-            let (model, ephemeral, engine, mic) = makeIsolatedModel(apiKey: "test-key", micState: .authorized)
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
+                apiKey: "test-key",
+                micState: .authorized,
+                hotkeySucceeds: false
+            )
+            defer { ephemeral.cleanup() }
+
+            var activationCount = 0
+            let coordinator = AppCoordinator(
+                model: model,
+                lifecycleMonitor: FakeLifecycleMonitor(),
+                activateApplication: { activationCount += 1 },
+                installStatusItemOnLaunch: false
+            )
+            defer { coordinator.settingsWindowController.window?.close() }
+
+            coordinator.menuBarController.openPopover()
+            coordinator.menuBarController.handlePrimaryStartOrStopAction()
+
+            #expect(coordinator.menuBarController.isPopoverShown == false)
+            #expect(coordinator.settingsWindowController.window != nil)
+            #expect(coordinator.settingsWindowController.window?.isVisible == true)
+            #expect(activationCount == 1)
+            #expect(model.selectedSection == .general)
+            #expect(mic.requestCallCount == 0)
+            #expect(engine.snapshotState().sessions.isEmpty)
+            #expect(model.isSessionRunning == false)
+        }
+
+        // Case 5 (paired positive): Authorized mic + API key + hotkey -> starts session without opening settings, then stops cleanly.
+        do {
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .authorized)
             defer { ephemeral.cleanup() }
 
             var activationCount = 0
@@ -413,10 +518,8 @@ struct UILifecycleTests {
                 installStatusItemOnLaunch: false
             )
 
-            let startItem = try #require(
-                coordinator.menuBarController.menu.items.first { $0.title == "启动翻译会话" }
-            )
-            _ = startItem.target?.perform(startItem.action, with: startItem)
+            coordinator.menuBarController.openPopover()
+            coordinator.menuBarController.handlePrimaryStartOrStopAction()
 
             #expect(model.isSessionRunning == true)
             #expect(engine.snapshotState().sessions.count == 1)
@@ -424,11 +527,7 @@ struct UILifecycleTests {
             #expect(activationCount == 0)
             #expect(mic.requestCallCount == 0)
 
-            coordinator.menuBarController.rebuildMenu()
-            let stopItem = try #require(
-                coordinator.menuBarController.menu.items.first { $0.title == "停止翻译会话" }
-            )
-            _ = stopItem.target?.perform(stopItem.action, with: stopItem)
+            coordinator.menuBarController.handlePrimaryStartOrStopAction()
             #expect(model.isSessionRunning == false)
             #expect(coordinator.settingsWindowController.window == nil)
         }
@@ -436,7 +535,7 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func settingsWindowQueriesDevicesWhenOpenedAndRestoredFromMinimized() async throws {
-        let (model, ephemeral, engine, mic) = makeIsolatedModel()
+        let (model, ephemeral, engine, mic, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
         let controller = SettingsWindowController(

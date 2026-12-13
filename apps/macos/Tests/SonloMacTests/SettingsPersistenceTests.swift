@@ -120,4 +120,42 @@ struct SettingsPersistenceTests {
         #expect(afterBlankReload.selectedInputDeviceName == nil)
         #expect(settingsStore.load().selectedInputDeviceName == nil)
     }
+
+    @MainActor
+    @Test func hideHUDWhenIdleDefaultsFalseAndPersistsAcrossRestarts() {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let settingsStore = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let keychain = InMemoryKeychainStore(initialKey: "test-key")
+        let mic = FakeMicrophonePermissionProvider(state: .authorized)
+
+        let first = AppModel(
+            settingsStore: settingsStore,
+            keychainStore: keychain,
+            microphonePermissionProvider: mic,
+            hotkeyController: FakeHotkeyController(),
+            engineClient: FakeEngineClient()
+        )
+
+        #expect(first.hideHUDWhenIdle == false)
+        #expect(settingsStore.load().hideHUDWhenIdle == false)
+
+        first.setHideHUDWhenIdle(true)
+        #expect(first.hideHUDWhenIdle == true)
+        #expect(ephemeral.defaults.bool(forKey: "sonlo.settings.hideHUDWhenIdle") == true)
+
+        let reloaded = AppModel(
+            settingsStore: settingsStore,
+            keychainStore: keychain,
+            microphonePermissionProvider: mic,
+            hotkeyController: FakeHotkeyController(),
+            engineClient: FakeEngineClient()
+        )
+        #expect(reloaded.hideHUDWhenIdle == true)
+
+        reloaded.setHideHUDWhenIdle(false)
+        #expect(reloaded.hideHUDWhenIdle == false)
+        #expect(settingsStore.load().hideHUDWhenIdle == false)
+    }
 }

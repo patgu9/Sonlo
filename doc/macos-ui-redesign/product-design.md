@@ -1,6 +1,7 @@
 # Product design: Sonlo macOS UI and user flow redesign
 
-- Status: Agreed
+- Status: Draft
+- Only the F2 shortcut changes and SC6 are under review. All other decisions remain agreed.
 - Mode: Builder
 - Date: 2026-12-13
 
@@ -65,7 +66,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **Non-goals.**
   - No changes to Rust crates, the translation engine wire protocol, or virtual microphone driver packaging.
   - No real auto-updater framework or network update check in v1 (`检查更新…` uses a local mocked confirmation handler).
-  - No custom free-form hotkey recorder beyond the existing preset list in this redesign.
+  - No new shortcut types or changes to microphone access.
   - No multi-turn transcript history persistence or export.
   - No Windows UI work.
 
@@ -74,6 +75,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **Confirmed user decisions.**
   - Menu bar UI form factor: native macOS `NSMenu` dropdown (`NSStatusItem.menu`) aligned with Superwhisper's clean 3-group menu layout, keeping the three-page Settings window (`F2`) and hybrid adaptive Floating HUD (`F3`).
   - Minimalist menu bar exposure: expose only **打开 Sonlo… (`⌘,`)**, **启动/停止翻译会话** (plus conditional attention/restart items when abnormal), **输入麦克风 (`>`)**, **目标语言 (`>`)**, **检查更新…** (mocked), and **退出 Sonlo (`⌘Q`)**. Exclude `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, live transcript preview, and version number row from the menu bar.
+  - Edit the shortcut in one row. Check Fn access on entry to **通用**. Only **去授权** requests access.
   - Settings window navigation: full-height sidebar with three pages (`通用`, `音频`, `模型`) and native grouped forms.
   - Floating HUD mode: hybrid adaptive (slim compact pill when idle with an optional hide-when-idle toggle; expands cleanly during speech and live captions).
   - Post-turn caption linger duration: `6 seconds` after returning to idle before collapsing from `LiveCaption` to `CompactPill` (or `Hidden` when hide-when-idle is enabled).
@@ -89,6 +91,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | SC3 | Pre-ship | Settings window contains exactly 3 pages (`通用`, `音频`, `模型`) with zero duplicated controls, single-window reuse, working Edit, App, and Window shortcuts, and draft secret clearing on close. | Automated UI lifecycle tests and visual inspection in Light and Dark appearances. |
 | SC4 | Pre-ship | Floating HUD never steals focus, renders distinct `Hidden`, `CompactPill`, `LiveCaption`, and degraded-warning states, and resizes dynamically without clipping 2-line input and 3-line output transcripts. | Automated HUD state and visibility tests plus live visual layout check across short and long bilingual captions. |
 | SC5 | Pre-ship | All macOS surfaces pass native HIG, Light and Dark appearance, Dynamic Type, Reduce Motion, VoiceOver accessibility, and modern SwiftUI engineering review checks. | Independent review against project SwiftUI guidelines and live visual verification. |
+| SC6 | Pre-ship | A valid shortcut takes one click and one key sequence. Canceling or trying an unauthorized Fn leaves the saved shortcut and active session intact. | Test with and without access, then check focus changes and the return from System Settings on macOS. |
 
 ## Requirements
 
@@ -141,19 +144,22 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 > as a macOS Sonlo user,
 > I want a compact, native three-page Settings window with clear grouped controls.
 
-- **Related success criteria.** `SC1`, `SC2`, `SC3`, `SC5`
+- **Related success criteria.** `SC1`, `SC2`, `SC3`, `SC5`, `SC6`
 - **Boundaries and dependencies.** Preserves single-window reuse, standard main menu shortcuts, Keychain-only secret handling, and verbatim physical mic name persistence.
 
 #### Rules
 
 - **F2-AC1.** The Menu Bar, `⌘,` and app reopen share one Settings window (820×600 pt, minimum 700×460 pt). A full-height 198 pt material sidebar leaves space for the traffic lights and shows Sonlo branding. Its 36 pt rows use 22 pt colored icons and a rounded selection. The window title and leading semibold heading track the selected page. Grouped controls use 20 pt horizontal insets and follow system appearance.
 - **F2-AC2.** Opening or deminiaturizing the Settings window refreshes microphone permission status (read-only) and triggers a non-blocking device snapshot query. Closing the window hides it without releasing reuse and clears any unsaved API key draft.
-- **F2-AC3.** The `通用` page uses native grouped form rows for: (a) Push-to-talk hotkey preset selection with keycap preview and conflict warning when the hotkey is unbound; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (default `false`).
+- **F2-AC3.** The `通用` page uses native grouped form rows for: (a) One inline push-to-talk shortcut recorder; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (default `false`).
 - **F2-AC4.** The `音频` page uses native grouped form rows for: (a) Microphone permission status with **请求权限** (only when not yet determined), **打开系统设置** (when denied or restricted), and refresh button; (b) Input microphone picker (`跟随系统默认麦克风`, all physical mics with exact name preservation, offline label for missing saved device) plus loopback warning when the system default input is a virtual device; (c) `扬声器监听` toggle plus current output route and echo cancellation status; (d) inline **重启会话以生效** prompt when input mic or speaker monitor changed during a running session; and (e) `Sonlo Virtual Mic` status, refresh check, **打开音频 MIDI 设置**, and a collapsible setup guide disclosure shown when virtual mic is not ready.
 - **F2-AC5.** The `模型` page (internal route `.apiKey`) lists Gemini Live and Gemini Live Translate in separate rows with one shared Google key, Keychain status, privacy and usage costs. Show **删除已存密钥** only for a stored key. **添加密钥…** and **替换密钥…** open or focus one separate, closable window with a secure field. Never display the stored key. Disable **保存到钥匙串** for blank or whitespace-only input. A failed write shows an error in the editor and keeps the draft for retry, including during replacement. Success, Cancel, Esc or closing either window clears the draft and closes the editor.
 - **F2-AC6.** Standard Edit shortcuts (`⌘Z`, `⇧⌘Z`, `⌘X`, `⌘C`, `⌘V`, `⌘A`), App shortcuts (`⌘,`, `⌘Q`), and Window shortcuts (`⌘W`, `⌘M`) work via the app main menu and active text field responder in all text and secure inputs.
 - **F2-AC7.** Each row shows the provider, settings and an enable switch. With no key, enabling a model opens the key editor. Enable it only after a successful save. Keep the key when disabling a model.
 - **F2-AC8.** Mark one enabled model **默认** and show **设为默认** on other enabled rows. Settings and **翻译服务** save the same selection. Changing it restarts an active session once. Block changes during push-to-talk and require another default before disabling the current one.
+- **F2-AC9.** Show the current shortcut in one row. Click it to show **按下快捷键…** in place. Save a valid, conflict-free shortcut as soon as registration succeeds. Omit the green press effect, success line, long instructions, and separate cancel button. Esc, a click outside the editor, or loss of focus cancels the edit.
+- **F2-AC10.** Check Fn access when **通用** appears or regains focus. If access is missing, show **使用 Fn 需授权** and **去授权** before recording. Only that button requests access. Keep ordinary shortcuts available. Never replace a working shortcut or stop a session for an unauthorized Fn, including **恢复默认 Fn**. After a grant, retry an already saved Fn. Keep any other saved shortcut.
+- **F2-AC11.** Show invalid input in the field. Expand the row only for conflicts. Block reserved shortcuts. For a warning, offer **仍要使用** and **重新录制**. Keep the previous binding until registration succeeds.
 
 #### Key examples
 
@@ -169,6 +175,25 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | F2-E8 | F2-AC7, F2-AC8 | Both enabled, Live selected | Select Live Translate in Settings, turn off Live and reopen the app | Only Live Translate appears in the service menu and remains checked. The key remains stored. |
 | F2-E9 | F2-AC8 | Both enabled, Live selected | Hold push-to-talk and select Live Translate in the menu, then release and retry | The first attempt leaves Live running. The second restarts once and marks Live Translate as default in Settings. |
 | F2-E10 | F2-AC8 | Live selected | Try to turn off Live | Live stays enabled and selected. |
+| F2-E11 | F2-AC9, F2-AC10 | Fn access missing | Open **通用**, click the shortcut and press an available F8 | Access hint appears before the click. F8 replaces the old key without a system prompt or success message. |
+| F2-E12 | F2-AC9 | F8 saved | Start separate edits and press Esc, click another row, or switch apps | Each edit ends. F8 works again. |
+| F2-E13 | F2-AC10 | F8 active during translation, no Fn access | Deny access via **去授权**, then try Fn or reset | No second prompt. F8 still works and the session continues. |
+| F2-E14 | F2-AC10 | Saved Fn unavailable | Grant access and return to **通用** | The hint disappears. Sonlo retries Fn without another click. With F8 saved, F8 stays active. |
+| F2-E15 | F2-AC11 | F8 saved | Try a bare letter, then a reserved shortcut | The field rejects the letter. Only the conflict expands the row. Neither replaces F8. |
+| F2-E16 | F2-AC11 | macOS assigns Fn another action and access is granted | Record Fn and choose **重新录制**, then record Fn again and choose **仍要使用** | Retry leaves F8 saved. Confirmation saves Fn only if registration succeeds. |
+
+#### Shortcut transitions
+
+| Current state | Event | Result |
+| --- | --- | --- |
+| Idle | Click shortcut | Listen in place |
+| Listening | Invalid key or missing Fn access | Keep listening with inline feedback |
+| Listening | Blocking conflict or registration failure | Show conflict and allow retry |
+| Listening | Warning | Wait for a choice |
+| Warning | Confirm | Save on success. Show a conflict on failure |
+| Conflict or warning | Retry | Listen again |
+| Listening | Valid key registers | Save and return to idle |
+| Any edit | Cancel | Restore the saved shortcut and return to idle |
 
 ---
 

@@ -1,12 +1,14 @@
 import Foundation
 
 public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugStringConvertible {
+    public let pipeline: TranslationModel?
     public let apiKey: String
     public let targetLang: String
     public let inputDevice: String?
     public let monitorSpeakers: Bool
 
-    public init(apiKey: String, targetLang: String, inputDevice: String?, monitorSpeakers: Bool) {
+    public init(apiKey: String, targetLang: String, inputDevice: String?, monitorSpeakers: Bool, pipeline: TranslationModel? = nil) {
+        self.pipeline = pipeline
         self.apiKey = apiKey
         self.targetLang = targetLang
         self.inputDevice = inputDevice

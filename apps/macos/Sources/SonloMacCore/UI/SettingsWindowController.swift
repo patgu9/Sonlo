@@ -59,7 +59,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @discardableResult
-    public func openAPIKeyWindow() -> NSWindow {
+    public func openAPIKeyWindow(for requestedModel: TranslationModel = .livePrompt) -> NSWindow {
         let editor: NSWindow
         if let keyEditor {
             editor = keyEditor

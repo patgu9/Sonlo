@@ -180,7 +180,7 @@ public enum EngineIncomingMessage: Equatable, Sendable {
 
 public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
     case devices
-    case start(apiKey: String, targetLang: String, inputDevice: String?, monitorSpeakers: Bool)
+    case start(apiKey: String, targetLang: String, inputDevice: String?, monitorSpeakers: Bool, pipeline: TranslationModel? = nil)
     case down
     case up
     case lock
@@ -190,7 +190,7 @@ public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
         switch self {
         case .devices:
             return "EngineCommand.devices"
-        case let .start(_, targetLang, inputDevice, monitorSpeakers):
+        case let .start(_, targetLang, inputDevice, monitorSpeakers, _):
             let mic = inputDevice ?? "null"
             return "EngineCommand.start(apiKey: <redacted>, targetLang: \(targetLang), inputDevice: \(mic), monitorSpeakers: \(monitorSpeakers))"
         case .down:
@@ -399,7 +399,7 @@ public enum EngineProtocolCodec {
         switch command {
         case .devices:
             data = try encoder.encode(SimpleCommandPayload(cmd: "devices"))
-        case let .start(apiKey, targetLang, inputDevice, monitorSpeakers):
+        case let .start(apiKey, targetLang, inputDevice, monitorSpeakers, _):
             data = try encoder.encode(
                 StartCommandPayload(
                     apiKey: apiKey,

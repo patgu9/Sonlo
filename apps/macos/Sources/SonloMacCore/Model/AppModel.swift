@@ -29,6 +29,13 @@ public final class AppModel {
     public private(set) var hotkeyRegistered: Bool = false
     public private(set) var isCaptionLingering: Bool = false
 
+    public private(set) var enabledModels: Set<TranslationModel> = []
+    public private(set) var defaultModel: TranslationModel?
+
+    public func setDefaultModel(_ model: TranslationModel) {}
+
+    public func setModelEnabled(_ model: TranslationModel, enabled: Bool) {}
+
     public private(set) var hasAPIKey: Bool = false
     public private(set) var microphonePermission: MicrophoneAuthorizationState = .notDetermined
 

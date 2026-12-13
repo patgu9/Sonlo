@@ -1641,18 +1641,24 @@ extension UILifecycleTests {
             return nil
         }
 
+        func pumpWindow() {
+            window.display()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+
         for action in ["取消", "去授权"] {
             if action == "去授权" { model.resetHotkeyToDefault() }
             #expect(!model.isRecordingHotkey && model.hotkeyRegistered && model.hotkeyBinding == f8)
             #expect(model.isSessionRunning && permission.opens == 0)
             for _ in 0..<100 where window.attachedSheet == nil {
-                try await Task.sleep(for: .milliseconds(10))
+                pumpWindow()
             }
             let content = try #require(window.attachedSheet?.contentView)
             let choice = try #require(button(action, in: content))
             choice.performClick(nil)
-            for _ in 0..<100 where window.attachedSheet != nil {
-                try await Task.sleep(for: .milliseconds(10))
+            for _ in 0..<100 {
+                pumpWindow()
+                if window.attachedSheet == nil && !model.showFnPermissionAlert { break }
             }
             try #require(window.attachedSheet == nil)
             #expect(permission.opens == (action == "取消" ? 0 : 1))

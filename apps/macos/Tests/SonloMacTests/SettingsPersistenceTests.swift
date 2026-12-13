@@ -60,4 +60,64 @@ struct SettingsPersistenceTests {
         #expect(reloaded.hasAPIKey == false)
         #expect((try? keychain.loadAPIKey()) == nil)
     }
+
+    @MainActor
+    @Test func selectedInputDevicePreservesExactNameThroughReloadAndSessionStartAndClearsBlank() throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let settingsStore = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let keychain = InMemoryKeychainStore(initialKey: "test-key")
+        let mic = FakeMicrophonePermissionProvider(state: .authorized)
+
+        let first = AppModel(
+            settingsStore: settingsStore,
+            keychainStore: keychain,
+            microphonePermissionProvider: mic,
+            hotkeyController: FakeHotkeyController(),
+            engineClient: FakeEngineClient()
+        )
+
+        first.setSelectedInputDevice("USB Mic ")
+        #expect(first.selectedInputDeviceName == "USB Mic ")
+
+        let reloadedEngine = FakeEngineClient()
+        let reloaded = AppModel(
+            settingsStore: settingsStore,
+            keychainStore: keychain,
+            microphonePermissionProvider: mic,
+            hotkeyController: FakeHotkeyController(),
+            engineClient: reloadedEngine
+        )
+
+        #expect(reloaded.selectedInputDeviceName == "USB Mic ")
+        reloaded.startSession()
+        let exactConfig = try #require(reloadedEngine.snapshotState().configs.last)
+        #expect(exactConfig.inputDevice == "USB Mic ")
+        reloaded.stopSession()
+
+        reloaded.setSelectedInputDevice("   \t\n  ")
+        #expect(reloaded.selectedInputDeviceName == nil)
+
+        let blankEngine = FakeEngineClient()
+        let afterBlankReload = AppModel(
+            settingsStore: settingsStore,
+            keychainStore: keychain,
+            microphonePermissionProvider: mic,
+            hotkeyController: FakeHotkeyController(),
+            engineClient: blankEngine
+        )
+
+        #expect(afterBlankReload.selectedInputDeviceName == nil)
+        afterBlankReload.startSession()
+        let defaultConfig = try #require(blankEngine.snapshotState().configs.last)
+        #expect(defaultConfig.inputDevice == nil)
+        afterBlankReload.stopSession()
+
+        afterBlankReload.setSelectedInputDevice(" USB Mic ")
+        #expect(afterBlankReload.selectedInputDeviceName == " USB Mic ")
+        afterBlankReload.setSelectedInputDevice("")
+        #expect(afterBlankReload.selectedInputDeviceName == nil)
+        #expect(settingsStore.load().selectedInputDeviceName == nil)
+    }
 }

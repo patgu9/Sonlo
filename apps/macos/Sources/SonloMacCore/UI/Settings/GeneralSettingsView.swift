@@ -11,7 +11,9 @@ struct GeneralSettingsView: View {
                 LabeledContent("按住说话快捷键") {
                     HStack(spacing: 8) {
                         if !model.fnAuthorized {
-                            Text("使用 Fn 需授权").foregroundStyle(.secondary)
+                            Text("使用 Fn 需授权")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: true, vertical: false)
                             Button("去授权", action: model.openHotkeyPermissionSettings).buttonStyle(.link)
                         }
                         HotkeyRecorderFieldView(model: model, monitor: monitor)
@@ -20,6 +22,7 @@ struct GeneralSettingsView: View {
                         }
                     }
                     .font(.footnote)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
                 }
                 hotkeyStatus.font(.footnote)
             }

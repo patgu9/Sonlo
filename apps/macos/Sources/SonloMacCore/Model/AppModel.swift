@@ -1,165 +1,128 @@
 import AppKit
-import Combine
 import Foundation
-
-public struct TranscriptState: Equatable, Sendable {
-    public var turnGen: UInt64
-    public var inputText: String
-    public var outputText: String
-    public var inputLanguageCode: String?
-    public var outputLanguageCode: String?
-    public var isInputFinished: Bool
-    public var isOutputFinished: Bool
-
-    public init(
-        turnGen: UInt64 = 0,
-        inputText: String = "",
-        outputText: String = "",
-        inputLanguageCode: String? = nil,
-        outputLanguageCode: String? = nil,
-        isInputFinished: Bool = false,
-        isOutputFinished: Bool = false
-    ) {
-        self.turnGen = turnGen
-        self.inputText = inputText
-        self.outputText = outputText
-        self.inputLanguageCode = inputLanguageCode
-        self.outputLanguageCode = outputLanguageCode
-        self.isInputFinished = isInputFinished
-        self.isOutputFinished = isOutputFinished
-    }
-
-    public var hasContent: Bool {
-        !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-}
-
-public enum SessionFailureMapper {
-    public static func chineseMessage(forSafeCode code: String) -> String {
-        switch code {
-        case "missing_api_key", "api_key_missing":
-            return "缺少 Gemini API 密钥，请在「接口与密钥」中保存有效密钥。"
-        case "invalid_api_key", "auth_failed", "unauthorized":
-            return "Gemini API 鉴权失败，请检查钥匙串中的 API 密钥是否有效。"
-        case "mic_permission_denied", "permission_denied", "mic_permission_missing":
-            return "麦克风权限被拒绝，请在系统设置中授权 Sonlo 使用麦克风。"
-        case "input_monitoring_not_ready":
-            return "输入监听权限尚未就绪，请在系统设置中开启后重试。"
-        case "virtual_mic_not_ready", "missing_virtual_mic":
-            return "Sonlo 虚拟麦克风尚未就绪，请前往「权限与设备」查看恢复指引。"
-        case "input_device_not_found", "mic_not_found", "no_valid_physical_mic":
-            return "所选物理麦克风不可用，请刷新设备列表或切换回系统默认麦克风。"
-        case "loopback_detected", "default_mic_loopback":
-            return "检测到默认麦克风指向虚拟环回设备，请选择真实的物理麦克风以避免啸叫。"
-        case "connection_failed", "network_error", "websocket_error":
-            return "无法连接到 Gemini Live 服务，请检查网络连接后重试。"
-        case "connection_degraded":
-            return "网络连接不稳定，正在自动重连，必要时将切换为原声直通。"
-        case "invalid_target_lang", "unsupported_language", "target_language_missing":
-            return "当前目标语言不受支持，请重新选择目标语言。"
-        case "already_running":
-            return "翻译会话已在运行中。"
-        case "not_running":
-            return "当前翻译会话未在运行，请重新启动会话。"
-        case "invalid_config":
-            return "会话配置无效，请检查 Gemini API 密钥、目标语言与音频设置后重试。"
-        case "runtime_error":
-            return "翻译引擎运行异常，请检查网络连接与 API 密钥后重新启动会话。"
-        case "audio_error":
-            return "音频设备初始化或采集失败，请前往「权限与设备」检查麦克风与虚拟麦克风状态。"
-        case "invalid_command":
-            return "应用与翻译引擎通信异常，请重新启动会话。"
-        case "engine_init_failed":
-            return "翻译引擎初始化失败，请前往「权限与设备」检查音频驱动状态并重试。"
-        case "engine_not_found":
-            return "未找到内置的 sonlo-engine 引擎组件，请重新打包或检查应用完整性。"
-        case "session_error":
-            return "翻译会话发生异常，请检查网络连接、API 密钥与音频设备后重新启动会话。"
-        case "hotkey_unbound":
-            return "按住说话快捷键未绑定，请先在「总览」中切换为可用组合键后再启动会话。"
-        default:
-            return "翻译引擎发生异常，请检查网络、密钥与音频设备后重新启动会话。"
-        }
-    }
-
-    public static func chineseConnectionDegradedMessage(forSafeCode code: String) -> String {
-        switch code {
-        case "connection_degraded":
-            return "网络连接不稳定，正在自动重连，必要时将切换为原声直通。"
-        case "connection_failed", "network_error", "websocket_error":
-            return chineseMessage(forSafeCode: code)
-        default:
-            return "网络连接不稳定，正在尝试自动重连，请检查网络环境。"
-        }
-    }
-}
+import Observation
 
 @MainActor
-public final class AppModel: ObservableObject {
+@Observable
+public final class AppModel {
+    private struct ActiveSessionAudioConfig: Equatable {
+        let inputDevice: String?
+        let monitorSpeakers: Bool
+    }
+
     public static let defaultCaptionLingerDuration: TimeInterval = 6.0
 
-    @Published public var selectedSection: SettingsSection = .general
+    public var selectedSection: SettingsSection = .general
 
-    @Published public private(set) var targetLanguage: String
-    @Published public private(set) var selectedInputDeviceName: String?
-    @Published public private(set) var monitorSpeakers: Bool
-    @Published public private(set) var hotkeyPreset: HotkeyPreset
-    @Published public private(set) var hideHUDWhenIdle: Bool = false
-    @Published public private(set) var hotkeyRegistered: Bool = false
-    @Published public private(set) var isCaptionLingering: Bool = false
+    public private(set) var targetLanguage: String
+    public private(set) var selectedInputDeviceName: String?
+    public private(set) var monitorSpeakers: Bool
+    public private(set) var hotkeyPreset: HotkeyPreset
+    public private(set) var hideHUDWhenIdle: Bool
+    public private(set) var hotkeyRegistered: Bool = false
+    public private(set) var isCaptionLingering: Bool = false
 
-    @Published public private(set) var hasAPIKey: Bool = false
-    @Published public private(set) var microphonePermission: MicrophoneAuthorizationState = .notDetermined
+    public private(set) var hasAPIKey: Bool = false
+    public private(set) var microphonePermission: MicrophoneAuthorizationState = .notDetermined
 
-    @Published public private(set) var deviceSnapshot: FfiDeviceSnapshot? = nil
-    @Published public private(set) var isRefreshingDevices: Bool = false
+    public private(set) var deviceSnapshot: FfiDeviceSnapshot? = nil
+    public private(set) var isRefreshingDevices: Bool = false
 
-    @Published public private(set) var transportState: TransportState = .disconnected
-    @Published public private(set) var statusLabel: String = TransportState.disconnected.canonicalLabel
-    @Published public private(set) var isSessionRunning: Bool = false
-    @Published public private(set) var isPTTPressed: Bool = false
-    @Published public private(set) var activeRouteSummary: String? = nil
-    @Published public private(set) var activeAECStatus: String? = nil
-    @Published public private(set) var turnsCompleted: Int = 0
-    @Published public private(set) var transcript: TranscriptState = TranscriptState()
-    @Published public private(set) var connectionDegradedMessage: String? = nil
-    @Published public private(set) var lastErrorMessage: String? = nil
-    @Published public private(set) var lastNoticeMessage: String? = nil
+    public private(set) var transportState: TransportState = .disconnected
+    public private(set) var statusLabel: String = TransportState.disconnected.canonicalLabel
+    public private(set) var isSessionRunning: Bool = false
+    public private(set) var isPTTPressed: Bool = false
+    public private(set) var activeRouteSummary: String? = nil
+    public private(set) var activeAECStatus: String? = nil
+    public private(set) var turnsCompleted: Int = 0
+    public private(set) var transcript: TranscriptState = TranscriptState()
+    public private(set) var connectionDegradedMessage: String? = nil
+    public private(set) var lastErrorMessage: String? = nil
+    public private(set) var lastNoticeMessage: String? = nil
 
-    private let settingsStore: any SettingsStoring
-    private let keychainStore: any KeychainStoring
-    private let microphonePermissionProvider: any MicrophonePermissionProviding
-    private let hotkeyController: any HotkeyControlling
-    private let engineClient: any EngineClientControlling
-    private let lingerTimerScheduler: any LingerTimerScheduling
-    private let captionLingerDuration: TimeInterval
+    private var activeSessionAudioConfig: ActiveSessionAudioConfig? = nil
 
-    private var activeSession: (any EngineSessionHandling)?
-    private var activeSessionID: UUID?
+    @ObservationIgnored private let settingsStore: any SettingsStoring
+    @ObservationIgnored private let keychainStore: any KeychainStoring
+    @ObservationIgnored private let microphonePermissionProvider: any MicrophonePermissionProviding
+    @ObservationIgnored private let hotkeyController: any HotkeyControlling
+    @ObservationIgnored private let engineClient: any EngineClientControlling
+    @ObservationIgnored private let lingerTimerScheduler: any LingerTimerScheduling
+    @ObservationIgnored private let captionLingerDuration: TimeInterval
+
+    @ObservationIgnored private var activeSession: (any EngineSessionHandling)?
+    @ObservationIgnored private var activeSessionID: UUID?
+
+    private static let holdLanguageChangeBlockedMessage = "按住说话期间无法切换目标语言，请先松开快捷键后再切换。"
+    private static let holdRestartBlockedMessage = "按住说话期间无法重启会话，请先松开快捷键后再试。"
+
+    public var hotkeyPresetBinding: HotkeyPreset {
+        get { hotkeyPreset }
+        set { setHotkeyPreset(newValue) }
+    }
+
+    public var targetLanguageBinding: String {
+        get { targetLanguage }
+        set { setTargetLanguage(newValue) }
+    }
+
+    public var selectedInputDeviceSelection: String {
+        get { selectedInputDeviceName ?? "" }
+        set { setSelectedInputDevice(newValue.isEmpty ? nil : newValue) }
+    }
+
+    public var monitorSpeakersBinding: Bool {
+        get { monitorSpeakers }
+        set { setMonitorSpeakers(newValue) }
+    }
+
+    public var hideHUDWhenIdleBinding: Bool {
+        get { hideHUDWhenIdle }
+        set { setHideHUDWhenIdle(newValue) }
+    }
+
+    public var missingPrerequisites: [SetupPrerequisite] {
+        var missing: [SetupPrerequisite] = []
+        if microphonePermission != .authorized {
+            missing.append(.microphonePermission)
+        }
+        if !hasAPIKey {
+            missing.append(.apiKey)
+        }
+        if !hotkeyRegistered {
+            missing.append(.hotkey)
+        }
+        return missing
+    }
+
+    public var firstMissingPrerequisiteSection: SettingsSection? {
+        missingPrerequisites.first?.targetSection
+    }
+
+    public var needsAudioOutputAdvisory: Bool {
+        deviceSnapshot != nil && !virtualMicReady && !monitorSpeakers
+    }
+
+    public var needsSessionRestartForAudioChange: Bool {
+        guard isSessionRunning, let active = activeSessionAudioConfig else { return false }
+        return active.inputDevice != selectedInputDeviceName || active.monitorSpeakers != monitorSpeakers
+    }
 
     public var hudPresentationMode: HUDPresentationMode {
-        isSessionRunning && transportState.isSessionActive ? .liveCaption : .hidden
+        guard isSessionRunning, transportState.isSessionActive else {
+            return .hidden
+        }
+        if transportState.isLiveSpeaking || isPTTPressed || (isCaptionLingering && transcript.hasContent) {
+            return .liveCaption
+        }
+        if !hideHUDWhenIdle || (connectionDegradedMessage?.isEmpty == false) {
+            return .compactPill
+        }
+        return .hidden
     }
 
     public var shouldShowHUD: Bool {
         hudPresentationMode != .hidden
-    }
-
-    public var needsSessionRestartForAudioChange: Bool {
-        false
-    }
-
-    public var missingPrerequisites: [SetupPrerequisite] {
-        []
-    }
-
-    public var firstMissingPrerequisiteSection: SettingsSection? {
-        nil
-    }
-
-    public var needsAudioOutputAdvisory: Bool {
-        false
     }
 
     public var virtualMicReady: Bool {
@@ -171,7 +134,7 @@ public final class AppModel: ObservableObject {
     }
 
     public var canStartSession: Bool {
-        hasAPIKey && microphonePermission == .authorized && hotkeyRegistered
+        missingPrerequisites.isEmpty
     }
 
     public init(
@@ -196,6 +159,7 @@ public final class AppModel: ObservableObject {
         self.selectedInputDeviceName = persisted.selectedInputDeviceName
         self.monitorSpeakers = persisted.monitorSpeakers
         self.hotkeyPreset = persisted.hotkeyPreset
+        self.hideHUDWhenIdle = persisted.hideHUDWhenIdle
 
         self.hasAPIKey = keychainStore.hasAPIKey()
         self.microphonePermission = microphonePermissionProvider.authorizationState()
@@ -228,8 +192,6 @@ public final class AppModel: ObservableObject {
         let url = URL(fileURLWithPath: "/System/Applications/Utilities/Audio MIDI Setup.app")
         NSWorkspace.shared.open(url)
     }
-
-    private static let holdLanguageChangeBlockedMessage = "按住说话期间无法切换目标语言，请先松开快捷键后再切换。"
 
     public func setTargetLanguage(_ code: String) {
         guard let normalized = LanguageCatalog.normalize(code) else { return }
@@ -265,14 +227,10 @@ public final class AppModel: ObservableObject {
     }
 
     public func setHideHUDWhenIdle(_ hidden: Bool) {
-        _ = hidden
+        guard hideHUDWhenIdle != hidden else { return }
+        hideHUDWhenIdle = hidden
+        persistSettings()
     }
-
-    public func requestStartOrRouteToSetup() -> SettingsSection? {
-        nil
-    }
-
-    public func restartSessionIfRunning() {}
 
     public func setHotkeyPreset(_ preset: HotkeyPreset) {
         if isPTTPressed {
@@ -344,10 +302,36 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    public func requestStartOrRouteToSetup() -> SettingsSection? {
+        refreshPermissionStatus()
+        if !hotkeyRegistered {
+            registerCurrentHotkey()
+        }
+        if let section = firstMissingPrerequisiteSection {
+            return section
+        }
+        startSession()
+        if !isSessionRunning && !hasAPIKey {
+            return .apiKey
+        }
+        return nil
+    }
+
+    public func restartSessionIfRunning() {
+        guard isSessionRunning else { return }
+        if isPTTPressed {
+            lastNoticeMessage = nil
+            lastErrorMessage = Self.holdRestartBlockedMessage
+            return
+        }
+        stopSession()
+        startSession()
+    }
+
     public func startSession() {
         refreshPermissionStatus()
         guard microphonePermission == .authorized else {
-            lastErrorMessage = "尚未授予麦克风权限，请前往「权限与设备」开启麦克风访问。"
+            lastErrorMessage = "尚未授予麦克风权限，请前往「音频」开启麦克风访问。"
             return
         }
 
@@ -379,6 +363,7 @@ public final class AppModel: ObservableObject {
             stopSession()
         }
 
+        clearCaptionLinger()
         lastErrorMessage = nil
         lastNoticeMessage = nil
         connectionDegradedMessage = nil
@@ -403,6 +388,10 @@ public final class AppModel: ObservableObject {
             }
             activeSession = handle
             activeSessionID = handle.sessionID
+            activeSessionAudioConfig = ActiveSessionAudioConfig(
+                inputDevice: selectedInputDeviceName,
+                monitorSpeakers: monitorSpeakers
+            )
             isSessionRunning = true
             transportState = .connecting
             statusLabel = TransportState.connecting.canonicalLabel
@@ -439,6 +428,7 @@ public final class AppModel: ObservableObject {
     public func handleHotkeyPressed() {
         guard isSessionRunning, let session = activeSession, !isPTTPressed else { return }
         isPTTPressed = true
+        beginCaptionLingerHold()
         do {
             try session.send(.down)
         } catch {
@@ -456,12 +446,17 @@ public final class AppModel: ObservableObject {
         } catch {
             closeSession(session, command: .lock)
             lastErrorMessage = "释放按住说话指令发送失败，已自动停止会话并静音。"
+            return
+        }
+        if transportState == .ready || transportState == .passthroughIdle {
+            scheduleCaptionLingerDecayIfNeeded()
         }
     }
 
     public func handleSystemSafetyEvent(_ event: SystemSafetyEvent) {
         let wasPressed = isPTTPressed
         isPTTPressed = false
+        clearCaptionLinger()
 
         guard let session = activeSession else {
             if event == .appWillTerminate {
@@ -497,13 +492,41 @@ public final class AppModel: ObservableObject {
         lastNoticeMessage = nil
     }
 
+    private func beginCaptionLingerHold() {
+        lingerTimerScheduler.cancel()
+        isCaptionLingering = true
+    }
+
+    private func scheduleCaptionLingerDecayIfNeeded() {
+        guard isSessionRunning,
+              !isPTTPressed,
+              !transportState.isLiveSpeaking,
+              isCaptionLingering
+        else {
+            return
+        }
+        guard transcript.hasContent else {
+            clearCaptionLinger()
+            return
+        }
+        lingerTimerScheduler.schedule(after: captionLingerDuration) { [weak self] in
+            self?.isCaptionLingering = false
+        }
+    }
+
+    private func clearCaptionLinger() {
+        lingerTimerScheduler.cancel()
+        isCaptionLingering = false
+    }
+
     private func persistSettings() {
         settingsStore.save(
             PersistedSettings(
                 targetLanguage: targetLanguage,
                 selectedInputDeviceName: selectedInputDeviceName,
                 monitorSpeakers: monitorSpeakers,
-                hotkeyPreset: hotkeyPreset
+                hotkeyPreset: hotkeyPreset,
+                hideHUDWhenIdle: hideHUDWhenIdle
             )
         )
     }
@@ -530,8 +553,10 @@ public final class AppModel: ObservableObject {
     }
 
     private func resetSessionState() {
+        clearCaptionLinger()
         activeSession = nil
         activeSessionID = nil
+        activeSessionAudioConfig = nil
         isSessionRunning = false
         isPTTPressed = false
         transportState = .disconnected
@@ -596,6 +621,11 @@ public final class AppModel: ObservableObject {
             }
             if state == .disconnected {
                 isPTTPressed = false
+                clearCaptionLinger()
+            } else if state.isLiveSpeaking {
+                beginCaptionLingerHold()
+            } else if state == .ready || state == .passthroughIdle {
+                scheduleCaptionLingerDecayIfNeeded()
             }
 
         case let .languageChanged(targetLang, _):
@@ -617,6 +647,12 @@ public final class AppModel: ObservableObject {
                 transcript.outputText = text
                 transcript.outputLanguageCode = languageCode
                 transcript.isOutputFinished = finished
+            }
+            if isSessionRunning && transcript.hasContent {
+                beginCaptionLingerHold()
+                if !isPTTPressed && (transportState == .ready || transportState == .passthroughIdle) {
+                    scheduleCaptionLingerDecayIfNeeded()
+                }
             }
 
         case let .turnCompleted(turnGen, turnsCompleted):

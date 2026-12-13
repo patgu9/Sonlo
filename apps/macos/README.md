@@ -4,14 +4,16 @@ GPL-3.0-only native macOS menu bar app built with **SwiftPM + SwiftUI + AppKit**
 
 ## Highlights
 
-- **Quiet Menu Bar Launch**: Starts in `.accessory` (`LSUIElement`) mode with a template waveform status icon, no Dock icon, and no automatic microphone permission prompts or audio capture on startup.
-- **Compact Native Menu**: Live session status, start/stop translation session, target language quick switcher (default `en`, backed by the full canonical BCP-47 catalog from `crates/sonlo-core/src/languages.rs`), `设置…` (`⌘,`), and Quit (`⌘Q`).
-- **Standalone Reusable Settings Window**: Single foreground `NSWindow` opened via `openSettings()` (including app reopen) featuring a native sidebar with SF Symbols and grouped rows:
-  - **总览**: Live session status, global hold-to-talk shortcut keycaps and preset selector, target language quick picker, and readiness pills.
-  - **音频与语言**: Full searchable BCP-47 target language picker, physical microphone selection (with loopback warning), and speaker monitor toggle.
-  - **接口与密钥**: macOS Keychain-backed Gemini API key save/delete (never persisted to `UserDefaults` or logged).
-  - **权限与设备**: Microphone authorization status/request/System Settings deep-link, `Sonlo Virtual Mic` readiness check, Audio MIDI Setup launcher, and recovery guide.
-- **Global Hold-to-Talk & Minimal Floating HUD**: Carbon `RegisterEventHotKey` pressed/released events drive push-to-talk (`down`/`up`), paired with a non-activating floating HUD showing live status and real-time input/output transcripts.
+- **Quiet Menu Bar Launch**: Starts in `.accessory` (`LSUIElement`) mode with a template waveform status icon (`waveform` idle, `waveform.circle.fill` active, `waveform.badge.mic` live speaking), no Dock icon, and no automatic microphone permission prompts or audio capture on startup.
+- **Menu Bar Control Center Popover**: Single left-click transient popover for daily meeting control:
+  - Live session status, start/stop toggle, and inline readiness checklist routing missing prerequisites directly to the matching Settings tab (`音频` → `API 密钥` → `通用`).
+  - Non-blocking audio output advisory when neither `Sonlo Virtual Mic` nor speaker monitoring is active.
+  - Quick target language switcher (default `en`, backed by the canonical BCP-47 catalog from `crates/sonlo-core/src/languages.rs`), active push-to-talk keycaps, speaker monitor toggle, hide-HUD-when-idle toggle, inline session restart prompt when audio changes mid-session, wrapped dismissible alerts, and footer **设置…** / **退出 Sonlo** actions.
+- **Compact Three-Tab Native Settings Window**: Single reusable foreground `NSWindow` (`540×460`, min `500×440`) using a macOS `.preference` top toolbar and native grouped `Form` sections:
+  - **通用**: Global push-to-talk hotkey preset & keycap preview, searchable full BCP-47 language picker sheet (with native empty-search state), and idle HUD visibility toggle.
+  - **音频**: Microphone authorization status/request/System Settings deep-link, physical microphone selection (preserving exact device names verbatim with loopback warning), speaker monitor toggle, output route & AEC capability, and `Sonlo Virtual Mic` readiness check with collapsible setup guide and Audio MIDI Setup launcher.
+  - **API 密钥**: macOS Keychain-backed Gemini API key save/delete (never persisted to `UserDefaults` or logged, with unsaved draft cleared automatically when closing the window).
+- **Hybrid Adaptive Floating HUD**: Single reusable non-activating `NSPanel` that stays a slim single-row compact pill when idle (`<= 44pt`, optionally hidden when idle), expands dynamically (`<= 420pt` wide) to fit multi-line live bilingual captions and degraded-network warnings without clipping, lingers for 6 seconds post-turn, and preserves user-dragged bottom-center positioning.
 - **Safety Lifecycle Hooks**: Automatically sends `{"cmd":"lock"}` and releases PTT on screen lock (`com.apple.screenIsLocked`), system sleep, fast user switch, and app quit.
 
 ## Helper JSON Lines Protocol

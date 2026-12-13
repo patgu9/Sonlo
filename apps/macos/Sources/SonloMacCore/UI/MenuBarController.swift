@@ -1,18 +1,22 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
+import SwiftUI
 
 @MainActor
-public final class MenuBarController: NSObject {
+public final class MenuBarController: NSObject, NSPopoverDelegate {
     private let model: AppModel
     private let onOpenSettings: @MainActor (SettingsSection?) -> Void
     private let onQuit: @MainActor () -> Void
-    private var cancellables: Set<AnyCancellable> = []
+    private var deviceRefreshTask: Task<Void, Never>?
+    private var isHeadlessPopoverOpen = false
 
     public private(set) var statusItem: NSStatusItem?
     public private(set) var popover: NSPopover?
-    public var isPopoverShown: Bool { false }
-    public let menu: NSMenu = NSMenu()
+
+    public var isPopoverShown: Bool {
+        (popover?.isShown ?? false) || isHeadlessPopoverOpen
+    }
 
     public init(
         model: AppModel,
@@ -23,9 +27,7 @@ public final class MenuBarController: NSObject {
         self.onOpenSettings = onOpenSettingsSection
         self.onQuit = onQuit
         super.init()
-        menu.autoenablesItems = false
-        bindModel()
-        rebuildMenu()
+        startObserving()
     }
 
     public convenience init(
@@ -45,41 +47,125 @@ public final class MenuBarController: NSObject {
         )
     }
 
-    private func bindModel() {
-        Publishers.CombineLatest4(
-            model.$transportState,
-            model.$statusLabel,
-            model.$targetLanguage,
-            model.$isSessionRunning
-        )
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _, _, _, _ in
-            self?.updateStatusIcon()
-            self?.rebuildMenu()
-        }
-        .store(in: &cancellables)
-
-        model.$lastErrorMessage
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.rebuildMenu()
+    private func startObserving() {
+        withObservationTracking {
+            _ = model.transportState
+            _ = model.statusLabel
+            _ = model.isSessionRunning
+            _ = model.isPTTPressed
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateStatusIcon()
+                self.startObserving()
             }
-            .store(in: &cancellables)
+        }
     }
 
     public func installStatusItem() {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.menu = menu
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp])
+        }
         self.statusItem = item
         updateStatusIcon()
-        rebuildMenu()
+    }
+
+    public func togglePopover() {
+        if isPopoverShown {
+            closePopover()
+        } else {
+            openPopover()
+        }
+    }
+
+    public func openPopover() {
+        let targetPopover = ensurePopover()
+        model.refreshPermissionStatus()
+        scheduleDeviceRefresh()
+
+        if let button = statusItem?.button, button.window != nil {
+            isHeadlessPopoverOpen = false
+            targetPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            targetPopover.contentViewController?.view.window?.makeKey()
+        } else {
+            isHeadlessPopoverOpen = true
+        }
+    }
+
+    public func closePopover() {
+        isHeadlessPopoverOpen = false
+        popover?.performClose(nil)
+    }
+
+    public func handlePrimaryStartOrStopAction() {
+        if model.isSessionRunning {
+            model.stopSession()
+            return
+        }
+
+        if let missingSection = model.requestStartOrRouteToSetup() {
+            closePopover()
+            onOpenSettings(missingSection)
+        }
+    }
+
+    public func handleOpenSettings(section: SettingsSection? = nil) {
+        closePopover()
+        onOpenSettings(section)
+    }
+
+    public func handleQuit() {
+        closePopover()
+        model.handleSystemSafetyEvent(.appWillTerminate)
+        onQuit()
+    }
+
+    private func ensurePopover() -> NSPopover {
+        if let existing = popover {
+            return existing
+        }
+
+        let created = NSPopover()
+        created.behavior = .transient
+        created.animates = true
+        created.delegate = self
+
+        let rootView = MenuBarPopoverView(
+            model: model,
+            onPrimaryAction: { [weak self] in
+                self?.handlePrimaryStartOrStopAction()
+            },
+            onOpenSettings: { [weak self] section in
+                self?.handleOpenSettings(section: section)
+            },
+            onQuit: { [weak self] in
+                self?.handleQuit()
+            }
+        )
+        let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = [.preferredContentSize]
+        created.contentViewController = hostingController
+
+        self.popover = created
+        return created
+    }
+
+    private func scheduleDeviceRefresh() {
+        guard deviceRefreshTask == nil else { return }
+        deviceRefreshTask = Task { @MainActor [weak self] in
+            defer { self?.deviceRefreshTask = nil }
+            await self?.model.refreshDevices()
+        }
     }
 
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
         let symbolName: String
-        if model.transportState.isLiveSpeaking {
+        if model.transportState.isLiveSpeaking || model.isPTTPressed {
             symbolName = "waveform.badge.mic"
         } else if model.isSessionRunning {
             symbolName = "waveform.circle.fill"
@@ -94,125 +180,11 @@ public final class MenuBarController: NSObject {
         button.toolTip = "Sonlo · \(model.statusLabel)"
     }
 
-    public func rebuildMenu() {
-        menu.removeAllItems()
-
-        let statusTitle = "状态：\(model.statusLabel)"
-        let statusHeader = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
-        statusHeader.isEnabled = false
-        menu.addItem(statusHeader)
-
-        if let route = model.activeRouteSummary, model.isSessionRunning {
-            let routeItem = NSMenuItem(title: "输出通道：\(route)", action: nil, keyEquivalent: "")
-            routeItem.isEnabled = false
-            menu.addItem(routeItem)
-        }
-
-        if let error = model.lastErrorMessage, !error.isEmpty {
-            let errItem = NSMenuItem(title: "提示：\(error)", action: nil, keyEquivalent: "")
-            errItem.isEnabled = false
-            menu.addItem(errItem)
-        }
-
-        menu.addItem(.separator())
-
-        let toggleTitle = model.isSessionRunning ? "停止翻译会话" : "启动翻译会话"
-        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(handleToggleSession), keyEquivalent: "")
-        toggleItem.target = self
-        toggleItem.isEnabled = true
-        menu.addItem(toggleItem)
-
-        let currentLangName = LanguageCatalog.displayName(for: model.targetLanguage)
-        let languageRoot = NSMenuItem(title: "目标语言：\(currentLangName)", action: nil, keyEquivalent: "")
-        let languageSubmenu = NSMenu(title: "目标语言")
-        for lang in LanguageCatalog.quickMenuLanguages {
-            let item = NSMenuItem(
-                title: lang.menuDisplayTitle,
-                action: #selector(handleSelectLanguage(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = lang.code
-            item.state = (lang.code == model.targetLanguage) ? .on : .off
-            languageSubmenu.addItem(item)
-        }
-        languageSubmenu.addItem(.separator())
-        let moreLangItem = NSMenuItem(
-            title: "更多语言设置…",
-            action: #selector(handleOpenAudioSettings),
-            keyEquivalent: ""
-        )
-        moreLangItem.target = self
-        languageSubmenu.addItem(moreLangItem)
-
-        languageRoot.submenu = languageSubmenu
-        menu.addItem(languageRoot)
-
-        menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(title: "设置…", action: #selector(handleOpenSettings), keyEquivalent: ",")
-        settingsItem.keyEquivalentModifierMask = [.command]
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        let quitItem = NSMenuItem(title: "退出 Sonlo", action: #selector(handleQuitMenuItem), keyEquivalent: "q")
-        quitItem.keyEquivalentModifierMask = [.command]
-        quitItem.target = self
-        menu.addItem(quitItem)
+    @objc private func handleStatusItemClick(_ sender: Any?) {
+        togglePopover()
     }
 
-    public func togglePopover() {}
-
-    public func openPopover() {}
-
-    public func closePopover() {}
-
-    public func handlePrimaryStartOrStopAction() {}
-
-    public func handleOpenSettings(section: SettingsSection? = nil) {
-        _ = section
-    }
-
-    public func handleQuit() {}
-
-    @objc private func handleToggleSession() {
-        if model.isSessionRunning {
-            model.stopSession()
-            return
-        }
-
-        model.refreshPermissionStatus()
-        if model.microphonePermission != .authorized {
-            onOpenSettings(.audio)
-            return
-        }
-
-        if !model.hasAPIKey {
-            onOpenSettings(.apiKey)
-            return
-        }
-
-        model.startSession()
-        if !model.isSessionRunning && !model.hasAPIKey {
-            onOpenSettings(.apiKey)
-        }
-    }
-
-    @objc private func handleSelectLanguage(_ sender: NSMenuItem) {
-        guard let code = sender.representedObject as? String else { return }
-        model.setTargetLanguage(code)
-    }
-
-    @objc private func handleOpenAudioSettings() {
-        onOpenSettings(.audio)
-    }
-
-    @objc private func handleOpenSettings() {
-        onOpenSettings(nil)
-    }
-
-    @objc private func handleQuitMenuItem() {
-        model.handleSystemSafetyEvent(.appWillTerminate)
-        onQuit()
+    public func popoverDidClose(_ notification: Notification) {
+        isHeadlessPopoverOpen = false
     }
 }

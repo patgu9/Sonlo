@@ -33,6 +33,7 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         static let selectedInputDeviceName = "sonlo.settings.selectedInputDeviceName"
         static let monitorSpeakers = "sonlo.settings.monitorSpeakers"
         static let hotkeyPreset = "sonlo.settings.hotkeyPreset"
+        static let hideHUDWhenIdle = "sonlo.settings.hideHUDWhenIdle"
     }
 
     private let userDefaults: UserDefaults
@@ -53,11 +54,14 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         let rawPreset = userDefaults.string(forKey: Keys.hotkeyPreset) ?? HotkeyPreset.optionSpace.rawValue
         let hotkeyPreset = HotkeyPreset(rawValue: rawPreset) ?? .optionSpace
 
+        let hideHUDWhenIdle = userDefaults.bool(forKey: Keys.hideHUDWhenIdle)
+
         return PersistedSettings(
             targetLanguage: targetLanguage,
             selectedInputDeviceName: selectedInputDeviceName,
             monitorSpeakers: monitorSpeakers,
-            hotkeyPreset: hotkeyPreset
+            hotkeyPreset: hotkeyPreset,
+            hideHUDWhenIdle: hideHUDWhenIdle
         )
     }
 
@@ -73,5 +77,6 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
 
         userDefaults.set(settings.monitorSpeakers, forKey: Keys.monitorSpeakers)
         userDefaults.set(settings.hotkeyPreset.rawValue, forKey: Keys.hotkeyPreset)
+        userDefaults.set(settings.hideHUDWhenIdle, forKey: Keys.hideHUDWhenIdle)
     }
 }

@@ -1,44 +1,47 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
 import SwiftUI
 
-private final class NonActivatingHUDPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-}
-
 @MainActor
-public final class FloatingHUDController: NSObject {
+public final class FloatingHUDController: NSObject, NSWindowDelegate {
     private let model: AppModel
-    private var cancellables: Set<AnyCancellable> = []
+    private var hostingView: NSHostingView<FloatingHUDView>?
+    private var hasPositionedPanel = false
+    private var anchorBottomCenter: NSPoint?
+    private var isProgrammaticallyMoving = false
 
     public private(set) var panel: NSPanel?
 
     public init(model: AppModel) {
         self.model = model
         super.init()
-        bindModel()
+        startObserving()
     }
 
-    private func bindModel() {
-        Publishers.CombineLatest4(
-            model.$isSessionRunning,
-            model.$transportState,
-            model.$transcript,
-            model.$isPTTPressed
-        )
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _, _, _, _ in
-            self?.syncVisibility()
+    private func startObserving() {
+        withObservationTracking {
+            _ = model.hudPresentationMode
+            _ = model.statusLabel
+            _ = model.transportState
+            _ = model.targetLanguage
+            _ = model.hotkeyPreset
+            _ = model.transcript
+            _ = model.connectionDegradedMessage
+            _ = model.isPTTPressed
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncVisibility()
+                self.startObserving()
+            }
         }
-        .store(in: &cancellables)
     }
 
     public func syncVisibility() {
         if model.shouldShowHUD {
             let hudPanel = ensurePanel()
-            positionPanelIfNeeded(hudPanel)
+            updatePanelLayout(hudPanel)
             hudPanel.orderFrontRegardless()
         } else {
             hide()
@@ -54,9 +57,11 @@ public final class FloatingHUDController: NSObject {
             return existing
         }
 
-        let hostingView = NSHostingView(rootView: FloatingHUDView(model: model))
+        let host = NSHostingView(rootView: FloatingHUDView(model: model))
+        self.hostingView = host
+
         let created = NonActivatingHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 112),
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 36),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -70,19 +75,47 @@ public final class FloatingHUDController: NSObject {
         created.isMovableByWindowBackground = true
         created.isReleasedWhenClosed = false
         created.hidesOnDeactivate = false
-        created.contentView = hostingView
+        created.delegate = self
+        created.contentView = host
 
         self.panel = created
         return created
     }
 
-    private func positionPanelIfNeeded(_ panel: NSPanel) {
-        guard !panel.isVisible else { return }
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let visibleFrame = screen.visibleFrame
-        let size = panel.frame.size
-        let originX = visibleFrame.midX - (size.width / 2)
-        let originY = visibleFrame.minY + 42
-        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
+    private func updatePanelLayout(_ panel: NSPanel) {
+        guard let hostingView else { return }
+        hostingView.rootView = FloatingHUDView(model: model)
+        hostingView.layoutSubtreeIfNeeded()
+
+        let fitting = hostingView.fittingSize
+        let width = min(max(ceil(fitting.width), 140), SonloDesignTokens.hudMaxWidth)
+        let height = max(ceil(fitting.height), 28)
+
+        if !hasPositionedPanel {
+            if let screen = NSScreen.main ?? NSScreen.screens.first {
+                let visibleFrame = screen.visibleFrame
+                anchorBottomCenter = NSPoint(x: visibleFrame.midX, y: visibleFrame.minY + 42)
+            } else {
+                anchorBottomCenter = NSPoint(x: 400, y: 42)
+            }
+            hasPositionedPanel = true
+        }
+
+        let anchor = anchorBottomCenter ?? NSPoint(x: panel.frame.midX, y: panel.frame.minY)
+        let frame = NSRect(
+            x: round(anchor.x - (width / 2)),
+            y: round(anchor.y),
+            width: width,
+            height: height
+        )
+
+        isProgrammaticallyMoving = true
+        panel.setFrame(frame, display: true)
+        isProgrammaticallyMoving = false
+    }
+
+    public func windowDidMove(_ notification: Notification) {
+        guard !isProgrammaticallyMoving, let panel else { return }
+        anchorBottomCenter = NSPoint(x: panel.frame.midX, y: panel.frame.minY)
     }
 }

@@ -1,9 +1,12 @@
 import AppKit
 import Foundation
+import Observation
 import SwiftUI
 
 @MainActor
-public final class SettingsWindowController: NSObject, NSWindowDelegate {
+public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
+    private static let toolbarIdentifier = NSToolbar.Identifier("dev.sonlo.settings.toolbar")
+
     private let model: AppModel
     public let uiState = SettingsTransientState()
     private let activateApplication: @MainActor () -> Void
@@ -20,6 +23,19 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.model = model
         self.activateApplication = activateApplication
         super.init()
+        startObservingSelection()
+    }
+
+    private func startObservingSelection() {
+        withObservationTracking {
+            _ = model.selectedSection
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncWindowChrome()
+                self.startObservingSelection()
+            }
+        }
     }
 
     @discardableResult
@@ -30,6 +46,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         model.refreshPermissionStatus()
 
         let targetWindow = ensureWindow()
+        syncWindowChrome()
         scheduleDeviceRefresh()
         if targetWindow.isMiniaturized {
             targetWindow.deminiaturize(nil)
@@ -47,18 +64,33 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let hostingView = NSHostingView(rootView: SettingsRootView(model: model, uiState: uiState))
         let created = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 820, height: 580),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: SonloDesignTokens.settingsDefaultWidth,
+                height: SonloDesignTokens.settingsDefaultHeight
+            ),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        created.title = "Sonlo 设置"
-        created.titleVisibility = .hidden
-        created.titlebarAppearsTransparent = true
-        created.toolbarStyle = .unified
-        created.isMovableByWindowBackground = true
+
+        let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.selectedItemIdentifier = model.selectedSection.toolbarItemIdentifier
+
+        created.toolbar = toolbar
+        created.toolbarStyle = .preference
+        created.titleVisibility = .visible
+        created.title = model.selectedSection.title
         created.isReleasedWhenClosed = false
-        created.minSize = NSSize(width: 720, height: 500)
+        created.minSize = NSSize(
+            width: SonloDesignTokens.settingsMinWidth,
+            height: SonloDesignTokens.settingsMinHeight
+        )
         created.contentView = hostingView
         created.delegate = self
         created.center()
@@ -67,12 +99,66 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         return created
     }
 
+    private func syncWindowChrome() {
+        guard let window else { return }
+        let section = model.selectedSection
+        window.title = section.title
+        if window.toolbar?.selectedItemIdentifier != section.toolbarItemIdentifier {
+            window.toolbar?.selectedItemIdentifier = section.toolbarItemIdentifier
+        }
+    }
+
     private func scheduleDeviceRefresh() {
         guard deviceRefreshTask == nil else { return }
         deviceRefreshTask = Task { @MainActor [weak self] in
             defer { self?.deviceRefreshTask = nil }
             await self?.model.refreshDevices()
         }
+    }
+
+    @objc private func handleToolbarItemSelection(_ sender: NSToolbarItem) {
+        guard let section = SettingsSection.allCases.first(where: {
+            $0.toolbarItemIdentifier == sender.itemIdentifier
+        }) else {
+            return
+        }
+        model.selectedSection = section
+        syncWindowChrome()
+    }
+
+    public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsSection.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsSection.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    public func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsSection.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    public func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let section = SettingsSection.allCases.first(where: {
+            $0.toolbarItemIdentifier == itemIdentifier
+        }) else {
+            return nil
+        }
+
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = section.title
+        item.paletteLabel = section.title
+        item.image = NSImage(
+            systemSymbolName: section.symbolName,
+            accessibilityDescription: section.title
+        )
+        item.target = self
+        item.action = #selector(handleToolbarItemSelection(_:))
+        return item
     }
 
     public func windowDidDeminiaturize(_ notification: Notification) {
@@ -84,5 +170,9 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         uiState.clearSensitiveDraft()
         sender.orderOut(nil)
         return false
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        uiState.clearSensitiveDraft()
     }
 }

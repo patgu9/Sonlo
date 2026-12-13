@@ -150,6 +150,27 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func settingsWindowKeepsSizesAfterLayoutAcrossSections() async {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .general)
+        defer { window.close() }
+
+        for section in SettingsSection.allCases {
+            model.selectedSection = section
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            await withCheckedContinuation { continuation in
+                RunLoop.main.perform { continuation.resume() }
+            }
+            #expect(window.frame.size == NSSize(width: 820, height: 600))
+            #expect(window.minSize == NSSize(width: 700, height: 460))
+            #expect(window.contentMinSize == NSSize(width: 700, height: 460))
+        }
+    }
+
+    @MainActor
     @Test func settingsFormUsesFullDetailWidthBeforeNativeGroupInsets() throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }

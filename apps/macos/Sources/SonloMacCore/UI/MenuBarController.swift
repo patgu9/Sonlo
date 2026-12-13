@@ -8,7 +8,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private let onOpenSettings: @MainActor (SettingsSection?) -> Void
     private let onCheckForUpdates: @MainActor () -> Void
     private let onQuit: @MainActor () -> Void
-    private let activateApplication: @MainActor () -> Void
+    private var deviceRefreshTask: Task<Void, Never>?
+
+    private var microphoneMenuItem: NSMenuItem?
+    private var languageMenuItem: NSMenuItem?
+    private let microphoneSubmenu: NSMenu = NSMenu(title: "输入麦克风")
+    private let languageSubmenu: NSMenu = NSMenu(title: "目标语言")
 
     public private(set) var statusItem: NSStatusItem?
     public let menu: NSMenu = NSMenu()
@@ -25,12 +30,25 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     ) {
         self.model = model
         self.onOpenSettings = onOpenSettingsSection
-        self.onCheckForUpdates = onCheckForUpdates ?? {}
+        self.onCheckForUpdates = onCheckForUpdates ?? {
+            activateApplication()
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "当前已是最新版本"
+            alert.informativeText = "当前已为最新版本，暂未接入自动更新服务。"
+            alert.addButton(withTitle: "好")
+            _ = alert.runModal()
+        }
         self.onQuit = onQuit
-        self.activateApplication = activateApplication
         super.init()
+
         menu.autoenablesItems = false
         menu.delegate = self
+        microphoneSubmenu.autoenablesItems = false
+        languageSubmenu.autoenablesItems = false
+
+        rebuildMenu()
+        startObserving()
     }
 
     public convenience init(
@@ -56,25 +74,389 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         )
     }
 
-    public func installStatusItem() {}
-
-    public func dismissMenu() {}
-
-    public func handlePrimaryStartOrStopAction() {}
-
-    public func handleOpenSettings(section: SettingsSection? = nil) {
-        _ = section
+    public func installStatusItem() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.menu = menu
+        self.statusItem = item
+        updateStatusIcon()
+        rebuildMenu()
     }
 
-    public func handleCheckForUpdates() {}
+    public func dismissMenu() {
+        menu.cancelTracking()
+        isMenuOpen = false
+    }
 
-    public func handleQuit() {}
+    public func handlePrimaryStartOrStopAction() {
+        if model.isSessionRunning {
+            model.stopSession()
+            updateStatusIcon()
+            if !isMenuOpen {
+                rebuildMenu()
+            }
+            return
+        }
+
+        if let missingSection = model.requestStartOrRouteToSetup() {
+            dismissMenu()
+            onOpenSettings(missingSection)
+            return
+        }
+
+        updateStatusIcon()
+        if !isMenuOpen {
+            rebuildMenu()
+        }
+    }
+
+    public func handleOpenSettings(section: SettingsSection? = nil) {
+        dismissMenu()
+        onOpenSettings(section)
+    }
+
+    public func handleCheckForUpdates() {
+        dismissMenu()
+        onCheckForUpdates()
+    }
+
+    public func handleQuit() {
+        dismissMenu()
+        model.handleSystemSafetyEvent(.appWillTerminate)
+        onQuit()
+    }
 
     public func menuWillOpen(_ menu: NSMenu) {
-        _ = menu
+        guard menu === self.menu else { return }
+        isMenuOpen = true
+        model.refreshPermissionStatus()
+        scheduleDeviceRefresh()
+        rebuildMenu()
     }
 
     public func menuDidClose(_ menu: NSMenu) {
-        _ = menu
+        guard menu === self.menu else { return }
+        isMenuOpen = false
+        rebuildMenu()
+    }
+
+    private func startObserving() {
+        withObservationTracking {
+            _ = model.transportState
+            _ = model.statusLabel
+            _ = model.isSessionRunning
+            _ = model.isPTTPressed
+            _ = model.targetLanguage
+            _ = model.selectedInputDeviceName
+            _ = model.monitorSpeakers
+            _ = model.hotkeyRegistered
+            _ = model.hasAPIKey
+            _ = model.microphonePermission
+            _ = model.deviceSnapshot
+            _ = model.connectionDegradedMessage
+            _ = model.lastErrorMessage
+            _ = model.needsSessionRestartForAudioChange
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateStatusIcon()
+                if self.isMenuOpen {
+                    self.updateMicrophoneSubmenuInPlace()
+                } else {
+                    self.rebuildMenu()
+                }
+                self.startObserving()
+            }
+        }
+    }
+
+    private func scheduleDeviceRefresh() {
+        guard deviceRefreshTask == nil else { return }
+        deviceRefreshTask = Task { @MainActor [weak self] in
+            defer { self?.deviceRefreshTask = nil }
+            await self?.model.refreshDevices()
+        }
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        let presentation = MenuBarPresentation.make(from: model)
+        let image = NSImage(systemSymbolName: presentation.statusSymbolName, accessibilityDescription: "Sonlo 实时语音翻译")
+            ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "Sonlo")
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = "Sonlo · \(model.statusLabel)"
+    }
+
+    private func updateMicrophoneSubmenuInPlace() {
+        let presentation = MenuBarPresentation.make(from: model)
+        microphoneMenuItem?.title = presentation.microphoneRootTitle
+        populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
+    }
+
+    private func rebuildMenu() {
+        let presentation = MenuBarPresentation.make(from: model)
+
+        // Detach persistent submenus before clearing top-level items so AppKit clears supermenu links first.
+        microphoneMenuItem?.submenu = nil
+        languageMenuItem?.submenu = nil
+        menu.removeAllItems()
+
+        let openSettingsItem = NSMenuItem(
+            title: "打开 Sonlo…",
+            action: #selector(handleOpenSettingsAction(_:)),
+            keyEquivalent: ","
+        )
+        openSettingsItem.keyEquivalentModifierMask = [.command]
+        openSettingsItem.target = self
+        openSettingsItem.identifier = MenuBarItemIdentifier.openSettings
+        menu.addItem(openSettingsItem)
+
+        let toggleSessionItem = NSMenuItem(
+            title: presentation.primarySessionTitle,
+            action: #selector(handleToggleSessionAction(_:)),
+            keyEquivalent: ""
+        )
+        toggleSessionItem.target = self
+        toggleSessionItem.identifier = MenuBarItemIdentifier.toggleSession
+        menu.addItem(toggleSessionItem)
+
+        for attention in presentation.attentionItems {
+            switch attention {
+            case .restartSessionForAudioChange:
+                let item = NSMenuItem(
+                    title: "重启会话以生效",
+                    action: #selector(handleRestartSessionAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.identifier = MenuBarItemIdentifier.restartSession
+                menu.addItem(item)
+
+            case let .missingPrerequisite(prerequisite):
+                let item = NSMenuItem(
+                    title: "待完成：\(prerequisite.title)…",
+                    action: #selector(handlePrerequisiteAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = prerequisite.rawValue
+                item.identifier = MenuBarItemIdentifier.prerequisite(prerequisite)
+                menu.addItem(item)
+
+            case let .alertNotice(summary):
+                let item = NSMenuItem(
+                    title: "提示：\(summary)",
+                    action: #selector(handleAlertNoticeAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.identifier = MenuBarItemIdentifier.alertNotice
+                menu.addItem(item)
+            }
+        }
+
+        menu.addItem(.separator())
+
+        populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
+        let micRootItem = NSMenuItem(title: presentation.microphoneRootTitle, action: nil, keyEquivalent: "")
+        micRootItem.identifier = MenuBarItemIdentifier.microphoneMenu
+        micRootItem.submenu = microphoneSubmenu
+        microphoneMenuItem = micRootItem
+        menu.addItem(micRootItem)
+
+        populateLanguageSubmenu(languageSubmenu)
+        let languageRootItem = NSMenuItem(title: presentation.languageRootTitle, action: nil, keyEquivalent: "")
+        languageRootItem.identifier = MenuBarItemIdentifier.languageMenu
+        languageRootItem.submenu = languageSubmenu
+        languageMenuItem = languageRootItem
+        menu.addItem(languageRootItem)
+
+        menu.addItem(.separator())
+
+        let checkForUpdatesItem = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(handleCheckForUpdatesAction(_:)),
+            keyEquivalent: ""
+        )
+        checkForUpdatesItem.target = self
+        checkForUpdatesItem.identifier = MenuBarItemIdentifier.checkForUpdates
+        menu.addItem(checkForUpdatesItem)
+
+        let quitItem = NSMenuItem(
+            title: "退出 Sonlo",
+            action: #selector(handleQuitAction(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        quitItem.target = self
+        quitItem.identifier = MenuBarItemIdentifier.quit
+        menu.addItem(quitItem)
+    }
+
+    private func populateMicrophoneSubmenu(_ submenu: NSMenu, with options: [MenuBarMicrophoneOption]) {
+        submenu.removeAllItems()
+
+        for option in options {
+            switch option {
+            case let .systemDefault(isSelected):
+                let item = NSMenuItem(
+                    title: "跟随系统默认麦克风",
+                    action: #selector(handleSelectSystemDefaultMicrophone(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.identifier = MenuBarItemIdentifier.microphoneSystemDefault
+                item.state = isSelected ? .on : .off
+                submenu.addItem(item)
+
+            case let .physical(name, isDefault, isSelected):
+                let item = NSMenuItem(
+                    title: isDefault ? "\(name)（默认）" : name,
+                    action: #selector(handleSelectPhysicalMicrophone(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = name
+                item.state = isSelected ? .on : .off
+                submenu.addItem(item)
+
+            case let .offline(name):
+                let item = NSMenuItem(
+                    title: "\(name)（离线）",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                item.state = .on
+                item.isEnabled = false
+                submenu.addItem(item)
+            }
+        }
+
+        submenu.addItem(.separator())
+
+        let refreshItem = NSMenuItem(
+            title: "刷新设备列表",
+            action: #selector(handleRefreshDevicesAction(_:)),
+            keyEquivalent: ""
+        )
+        refreshItem.target = self
+        refreshItem.identifier = MenuBarItemIdentifier.refreshDevices
+        submenu.addItem(refreshItem)
+    }
+
+    private func populateLanguageSubmenu(_ submenu: NSMenu) {
+        submenu.removeAllItems()
+
+        for language in LanguageCatalog.quickMenuLanguages {
+            let item = NSMenuItem(
+                title: language.menuDisplayTitle,
+                action: #selector(handleSelectTargetLanguage(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = language.code
+            item.state = (language.code == model.targetLanguage) ? .on : .off
+            submenu.addItem(item)
+        }
+
+        if !LanguageCatalog.quickMenuCodes.contains(model.targetLanguage),
+           let current = LanguageCatalog.language(for: model.targetLanguage)
+        {
+            submenu.addItem(.separator())
+            let currentItem = NSMenuItem(
+                title: current.menuDisplayTitle,
+                action: #selector(handleSelectTargetLanguage(_:)),
+                keyEquivalent: ""
+            )
+            currentItem.target = self
+            currentItem.representedObject = current.code
+            currentItem.state = .on
+            submenu.addItem(currentItem)
+        }
+
+        submenu.addItem(.separator())
+
+        let moreLanguagesItem = NSMenuItem(
+            title: "更多语言…",
+            action: #selector(handleMoreLanguagesAction(_:)),
+            keyEquivalent: ""
+        )
+        moreLanguagesItem.target = self
+        moreLanguagesItem.identifier = MenuBarItemIdentifier.moreLanguages
+        submenu.addItem(moreLanguagesItem)
+    }
+
+    @objc private func handleOpenSettingsAction(_ sender: Any?) {
+        handleOpenSettings(section: nil)
+    }
+
+    @objc private func handleToggleSessionAction(_ sender: Any?) {
+        handlePrimaryStartOrStopAction()
+    }
+
+    @objc private func handleRestartSessionAction(_ sender: Any?) {
+        model.restartSessionIfRunning()
+        updateStatusIcon()
+        if !isMenuOpen {
+            rebuildMenu()
+        }
+    }
+
+    @objc private func handlePrerequisiteAction(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let prerequisite = SetupPrerequisite(rawValue: rawValue)
+        else {
+            return
+        }
+        handleOpenSettings(section: prerequisite.targetSection)
+    }
+
+    @objc private func handleAlertNoticeAction(_ sender: Any?) {
+        handleOpenSettings(section: nil)
+    }
+
+    @objc private func handleSelectSystemDefaultMicrophone(_ sender: Any?) {
+        model.setSelectedInputDevice(nil)
+        if isMenuOpen {
+            updateMicrophoneSubmenuInPlace()
+        } else {
+            rebuildMenu()
+        }
+    }
+
+    @objc private func handleSelectPhysicalMicrophone(_ sender: NSMenuItem) {
+        guard let deviceName = sender.representedObject as? String else { return }
+        model.setSelectedInputDevice(deviceName)
+        if isMenuOpen {
+            updateMicrophoneSubmenuInPlace()
+        } else {
+            rebuildMenu()
+        }
+    }
+
+    @objc private func handleRefreshDevicesAction(_ sender: Any?) {
+        scheduleDeviceRefresh()
+    }
+
+    @objc private func handleSelectTargetLanguage(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String else { return }
+        model.setTargetLanguage(code)
+        updateStatusIcon()
+        if !isMenuOpen {
+            rebuildMenu()
+        }
+    }
+
+    @objc private func handleMoreLanguagesAction(_ sender: Any?) {
+        handleOpenSettings(section: .general)
+    }
+
+    @objc private func handleCheckForUpdatesAction(_ sender: Any?) {
+        handleCheckForUpdates()
+    }
+
+    @objc private func handleQuitAction(_ sender: Any?) {
+        handleQuit()
     }
 }

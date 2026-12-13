@@ -32,6 +32,8 @@ public enum MenuBarMicrophoneOption: Equatable, Sendable {
 }
 
 public struct MenuBarPresentation: Equatable, Sendable {
+    private static let maxAlertNoticeLength = 42
+
     public let primarySessionTitle: String
     public let statusSymbolName: String
     public let attentionItems: [MenuBarAttentionItem]
@@ -62,14 +64,83 @@ public struct MenuBarPresentation: Equatable, Sendable {
 
     @MainActor
     public static func make(from model: AppModel) -> MenuBarPresentation {
-        _ = model
+        let primarySessionTitle = model.isSessionRunning ? "停止翻译会话" : "启动翻译会话"
+
+        let statusSymbolName: String
+        if model.transportState.isLiveSpeaking || model.isPTTPressed {
+            statusSymbolName = "waveform.badge.mic"
+        } else if model.isSessionRunning {
+            statusSymbolName = "waveform.circle.fill"
+        } else {
+            statusSymbolName = "waveform"
+        }
+
+        var attentionItems: [MenuBarAttentionItem] = []
+        if model.needsSessionRestartForAudioChange {
+            attentionItems.append(.restartSessionForAudioChange)
+        }
+        for prerequisite in model.missingPrerequisites {
+            attentionItems.append(.missingPrerequisite(prerequisite))
+        }
+        if let summary = formatAlertSummary(model.connectionDegradedMessage)
+            ?? formatAlertSummary(model.lastErrorMessage)
+        {
+            attentionItems.append(.alertNotice(summary))
+        }
+
+        let physicalMics = model.physicalMics
+        let selectedMic = model.selectedInputDeviceName
+        let isSelectedMicOffline: Bool
+        if let selectedMic, model.deviceSnapshot != nil {
+            isSelectedMicOffline = !physicalMics.contains(where: { $0.name == selectedMic })
+        } else {
+            isSelectedMicOffline = false
+        }
+
+        let microphoneRootTitle: String
+        if let selectedMic {
+            microphoneRootTitle = isSelectedMicOffline ? "\(selectedMic)（离线）" : selectedMic
+        } else if let defaultMic = model.deviceSnapshot?.physicalMics.first(where: \.isDefault) {
+            microphoneRootTitle = "\(defaultMic.name)（默认）"
+        } else {
+            microphoneRootTitle = "跟随系统默认麦克风"
+        }
+
+        var microphoneOptions: [MenuBarMicrophoneOption] = [
+            .systemDefault(isSelected: selectedMic == nil),
+        ]
+        for mic in physicalMics {
+            microphoneOptions.append(
+                .physical(
+                    name: mic.name,
+                    isDefault: mic.isDefault,
+                    isSelected: selectedMic == mic.name
+                )
+            )
+        }
+        if let selectedMic, isSelectedMicOffline {
+            microphoneOptions.append(.offline(name: selectedMic))
+        }
+
         return MenuBarPresentation(
-            primarySessionTitle: "",
-            statusSymbolName: "",
-            attentionItems: [],
-            microphoneRootTitle: "",
-            microphoneOptions: [],
-            languageRootTitle: ""
+            primarySessionTitle: primarySessionTitle,
+            statusSymbolName: statusSymbolName,
+            attentionItems: attentionItems,
+            microphoneRootTitle: microphoneRootTitle,
+            microphoneOptions: microphoneOptions,
+            languageRootTitle: LanguageCatalog.displayName(for: model.targetLanguage)
         )
+    }
+
+    static func formatAlertSummary(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let singleLine = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !singleLine.isEmpty else { return nil }
+        guard singleLine.count > maxAlertNoticeLength else { return singleLine }
+        return String(singleLine.prefix(maxAlertNoticeLength)).trimmingCharacters(in: .whitespaces) + "…"
     }
 }

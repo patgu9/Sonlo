@@ -280,3 +280,12 @@ final class FakeLingerTimerScheduler: LingerTimerScheduling {
         action()
     }
 }
+
+@MainActor
+final class FakeHotkeyConflictChecker: HotkeyConflictChecking {
+    var conflicts: [HotkeyBinding: HotkeyConflict] = [:]
+
+    func checkConflict(for binding: HotkeyBinding) -> HotkeyConflict? {
+        conflicts[binding]
+    }
+}

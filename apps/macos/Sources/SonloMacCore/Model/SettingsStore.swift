@@ -4,6 +4,7 @@ public struct PersistedSettings: Equatable, Sendable {
     public var targetLanguage: String
     public var selectedInputDeviceName: String?
     public var monitorSpeakers: Bool
+    public var hotkeyBinding = HotkeyPreset.optionSpace.binding
     public var hotkeyPreset: HotkeyPreset
     public var hideHUDWhenIdle: Bool
 
@@ -12,6 +13,7 @@ public struct PersistedSettings: Equatable, Sendable {
         selectedInputDeviceName: String? = nil,
         monitorSpeakers: Bool = false,
         hotkeyPreset: HotkeyPreset = .optionSpace,
+        hotkeyBinding: HotkeyBinding? = nil,
         hideHUDWhenIdle: Bool = false
     ) {
         self.targetLanguage = targetLanguage

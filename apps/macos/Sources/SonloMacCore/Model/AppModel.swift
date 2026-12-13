@@ -17,6 +17,22 @@ public final class AppModel {
     public private(set) var targetLanguage: String
     public private(set) var selectedInputDeviceName: String?
     public private(set) var monitorSpeakers: Bool
+    public private(set) var hotkeyBinding = HotkeyPreset.optionSpace.binding
+    public private(set) var hotkeyConflict: HotkeyConflict?
+    public private(set) var presetConflicts: [HotkeyPreset: HotkeyConflict] = [:]
+    public private(set) var hotkeyRecordingStatus: HotkeyRecordingStatus = .idle
+    public var isRecordingHotkey: Bool { false }
+
+    public func setHotkeyBinding(_ binding: HotkeyBinding) {}
+    public func beginHotkeyRecording() {}
+    public func updateRecordingModifierSymbols(_ symbols: [String]) {}
+    public func handleRecordedKeyCandidate(_ candidate: HotkeyBinding) {}
+    public func confirmPendingHotkeyWarning() {}
+    public func retryHotkeyRecording() {}
+    public func cancelHotkeyRecording() {}
+    public func refreshHotkeyConflicts() {}
+    public func recheckAndRebindHotkey() {}
+
     public private(set) var hotkeyPreset: HotkeyPreset
     public private(set) var hideHUDWhenIdle: Bool
     public private(set) var hotkeyRegistered: Bool = false
@@ -142,6 +158,7 @@ public final class AppModel {
         keychainStore: any KeychainStoring = SystemKeychainStore(),
         microphonePermissionProvider: any MicrophonePermissionProviding = SystemMicrophonePermissionProvider(),
         hotkeyController: any HotkeyControlling = CarbonHotkeyController(),
+        hotkeyConflictChecker: any HotkeyConflictChecking = SystemHotkeyConflictChecker(),
         engineClient: any EngineClientControlling = ProcessEngineClient(),
         lingerTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
         captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration

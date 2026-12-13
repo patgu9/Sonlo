@@ -165,3 +165,8 @@ private final class APIKeyWindow: NSWindow {
         close()
     }
 }
+
+extension SettingsWindowController {
+    public func windowDidBecomeKey(_ notification: Notification) {}
+    public func windowDidResignKey(_ notification: Notification) {}
+}

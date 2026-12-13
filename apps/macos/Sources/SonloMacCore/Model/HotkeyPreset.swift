@@ -61,3 +61,8 @@ public enum HotkeyPreset: String, CaseIterable, Codable, Identifiable, Sendable 
         keycapSymbols.joined(separator: " ")
     }
 }
+
+extension HotkeyPreset {
+    public var binding: HotkeyBinding { HotkeyBinding(keyCode: keyCode, carbonModifiers: carbonModifiers) }
+    public init?(matching binding: HotkeyBinding) { return nil }
+}

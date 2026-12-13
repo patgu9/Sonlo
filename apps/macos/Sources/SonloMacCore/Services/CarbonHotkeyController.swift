@@ -168,3 +168,8 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
         self.callbackBox = nil
     }
 }
+
+public enum HotkeyRegistrationResult: Equatable, Sendable {
+    case registered
+    case failed(osStatus: Int32)
+}

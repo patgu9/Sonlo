@@ -10,6 +10,8 @@ public final class MenuBarController: NSObject {
     private var cancellables: Set<AnyCancellable> = []
 
     public private(set) var statusItem: NSStatusItem?
+    public private(set) var popover: NSPopover?
+    public var isPopoverShown: Bool { false }
     public let menu: NSMenu = NSMenu()
 
     public init(
@@ -153,11 +155,25 @@ public final class MenuBarController: NSObject {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let quitItem = NSMenuItem(title: "退出 Sonlo", action: #selector(handleQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Sonlo", action: #selector(handleQuitMenuItem), keyEquivalent: "q")
         quitItem.keyEquivalentModifierMask = [.command]
         quitItem.target = self
         menu.addItem(quitItem)
     }
+
+    public func togglePopover() {}
+
+    public func openPopover() {}
+
+    public func closePopover() {}
+
+    public func handlePrimaryStartOrStopAction() {}
+
+    public func handleOpenSettings(section: SettingsSection? = nil) {
+        _ = section
+    }
+
+    public func handleQuit() {}
 
     @objc private func handleToggleSession() {
         if model.isSessionRunning {
@@ -167,7 +183,7 @@ public final class MenuBarController: NSObject {
 
         model.refreshPermissionStatus()
         if model.microphonePermission != .authorized {
-            onOpenSettings(.permissionsAndDevices)
+            onOpenSettings(.audio)
             return
         }
 
@@ -188,14 +204,14 @@ public final class MenuBarController: NSObject {
     }
 
     @objc private func handleOpenAudioSettings() {
-        onOpenSettings(.audioAndLanguage)
+        onOpenSettings(.audio)
     }
 
     @objc private func handleOpenSettings() {
         onOpenSettings(nil)
     }
 
-    @objc private func handleQuit() {
+    @objc private func handleQuitMenuItem() {
         model.handleSystemSafetyEvent(.appWillTerminate)
         onQuit()
     }

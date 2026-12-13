@@ -92,16 +92,16 @@ struct UILifecycleTests {
         #expect(activationCount == 1)
         #expect(controller.window === firstWindow)
 
-        let secondWindow = controller.openSettings(section: .permissionsAndDevices)
+        let secondWindow = controller.openSettings(section: .audio)
         #expect(secondWindow === firstWindow)
-        #expect(model.selectedSection == .permissionsAndDevices)
+        #expect(model.selectedSection == .audio)
         #expect(activationCount == 2)
 
         try #require(firstWindow.isReleasedWhenClosed == false)
         firstWindow.close()
-        let reopenedWindow = controller.openSettings(section: .overview)
+        let reopenedWindow = controller.openSettings(section: .general)
         #expect(reopenedWindow === firstWindow)
-        #expect(model.selectedSection == .overview)
+        #expect(model.selectedSection == .general)
         #expect(activationCount == 3)
         reopenedWindow.close()
     }
@@ -339,13 +339,13 @@ struct UILifecycleTests {
             #expect(coordinator.settingsWindowController.window != nil)
             #expect(coordinator.settingsWindowController.window?.isVisible == true)
             #expect(activationCount == 1)
-            #expect(model.selectedSection == .permissionsAndDevices)
+            #expect(model.selectedSection == .audio)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
             #expect(model.isSessionRunning == false)
         }
 
-        // Case 2: Denied mic permission (.denied) -> opens .permissionsAndDevices, no mic request, no start.
+        // Case 2: Denied mic permission (.denied) -> opens .audio, no mic request, no start.
         do {
             let (model, ephemeral, engine, mic) = makeIsolatedModel(apiKey: "test-key", micState: .denied)
             defer { ephemeral.cleanup() }
@@ -366,7 +366,7 @@ struct UILifecycleTests {
 
             #expect(coordinator.settingsWindowController.window != nil)
             #expect(activationCount == 1)
-            #expect(model.selectedSection == .permissionsAndDevices)
+            #expect(model.selectedSection == .audio)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
             #expect(model.isSessionRunning == false)
@@ -448,7 +448,7 @@ struct UILifecycleTests {
         #expect(model.deviceSnapshot == nil)
 
         // Opening settings must query devices and populate deviceSnapshot.
-        let window = controller.openSettings(section: .permissionsAndDevices)
+        let window = controller.openSettings(section: .audio)
         defer { window.close() }
 
         await waitForCondition { engine.snapshotState().queryCount >= 1 && model.deviceSnapshot != nil }
@@ -497,7 +497,7 @@ struct UILifecycleTests {
                 aecCapability: .macOsVoiceProcessingIo
             )
         )
-        _ = controller.openSettings(section: .audioAndLanguage)
+        _ = controller.openSettings(section: .general)
         await waitForCondition { engine.snapshotState().queryCount >= 3 && model.physicalMics.count == 3 }
         #expect(engine.snapshotState().queryCount == 3)
         #expect(model.virtualMicReady == true)

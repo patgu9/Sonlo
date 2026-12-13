@@ -2,41 +2,6 @@ import AppKit
 import Combine
 import Foundation
 
-public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
-    case overview
-    case audioAndLanguage
-    case apiKey
-    case permissionsAndDevices
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .overview:
-            return "总览"
-        case .audioAndLanguage:
-            return "音频与语言"
-        case .apiKey:
-            return "接口与密钥"
-        case .permissionsAndDevices:
-            return "权限与设备"
-        }
-    }
-
-    public var symbolName: String {
-        switch self {
-        case .overview:
-            return "waveform.circle"
-        case .audioAndLanguage:
-            return "mic.and.signal.meter"
-        case .apiKey:
-            return "key.fill"
-        case .permissionsAndDevices:
-            return "checkmark.shield"
-        }
-    }
-}
-
 public struct TranscriptState: Equatable, Sendable {
     public var turnGen: UInt64
     public var inputText: String
@@ -132,13 +97,17 @@ public enum SessionFailureMapper {
 
 @MainActor
 public final class AppModel: ObservableObject {
-    @Published public var selectedSection: SettingsSection = .overview
+    public static let defaultCaptionLingerDuration: TimeInterval = 6.0
+
+    @Published public var selectedSection: SettingsSection = .general
 
     @Published public private(set) var targetLanguage: String
     @Published public private(set) var selectedInputDeviceName: String?
     @Published public private(set) var monitorSpeakers: Bool
     @Published public private(set) var hotkeyPreset: HotkeyPreset
+    @Published public private(set) var hideHUDWhenIdle: Bool = false
     @Published public private(set) var hotkeyRegistered: Bool = false
+    @Published public private(set) var isCaptionLingering: Bool = false
 
     @Published public private(set) var hasAPIKey: Bool = false
     @Published public private(set) var microphonePermission: MicrophoneAuthorizationState = .notDetermined
@@ -163,12 +132,34 @@ public final class AppModel: ObservableObject {
     private let microphonePermissionProvider: any MicrophonePermissionProviding
     private let hotkeyController: any HotkeyControlling
     private let engineClient: any EngineClientControlling
+    private let lingerTimerScheduler: any LingerTimerScheduling
+    private let captionLingerDuration: TimeInterval
 
     private var activeSession: (any EngineSessionHandling)?
     private var activeSessionID: UUID?
 
+    public var hudPresentationMode: HUDPresentationMode {
+        isSessionRunning && transportState.isSessionActive ? .liveCaption : .hidden
+    }
+
     public var shouldShowHUD: Bool {
-        isSessionRunning && transportState.isSessionActive
+        hudPresentationMode != .hidden
+    }
+
+    public var needsSessionRestartForAudioChange: Bool {
+        false
+    }
+
+    public var missingPrerequisites: [SetupPrerequisite] {
+        []
+    }
+
+    public var firstMissingPrerequisiteSection: SettingsSection? {
+        nil
+    }
+
+    public var needsAudioOutputAdvisory: Bool {
+        false
     }
 
     public var virtualMicReady: Bool {
@@ -188,13 +179,17 @@ public final class AppModel: ObservableObject {
         keychainStore: any KeychainStoring = SystemKeychainStore(),
         microphonePermissionProvider: any MicrophonePermissionProviding = SystemMicrophonePermissionProvider(),
         hotkeyController: any HotkeyControlling = CarbonHotkeyController(),
-        engineClient: any EngineClientControlling = ProcessEngineClient()
+        engineClient: any EngineClientControlling = ProcessEngineClient(),
+        lingerTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration
     ) {
         self.settingsStore = settingsStore
         self.keychainStore = keychainStore
         self.microphonePermissionProvider = microphonePermissionProvider
         self.hotkeyController = hotkeyController
         self.engineClient = engineClient
+        self.lingerTimerScheduler = lingerTimerScheduler
+        self.captionLingerDuration = captionLingerDuration
 
         let persisted = settingsStore.load()
         self.targetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
@@ -268,6 +263,16 @@ public final class AppModel: ObservableObject {
         monitorSpeakers = enabled
         persistSettings()
     }
+
+    public func setHideHUDWhenIdle(_ hidden: Bool) {
+        _ = hidden
+    }
+
+    public func requestStartOrRouteToSetup() -> SettingsSection? {
+        nil
+    }
+
+    public func restartSessionIfRunning() {}
 
     public func setHotkeyPreset(_ preset: HotkeyPreset) {
         if isPTTPressed {

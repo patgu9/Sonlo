@@ -244,3 +244,30 @@ struct EphemeralUserDefaults {
         defaults.removePersistentDomain(forName: suiteName)
     }
 }
+
+@MainActor
+final class FakeLingerTimerScheduler: LingerTimerScheduling {
+    private(set) var scheduledDurations: [TimeInterval] = []
+    private(set) var cancelCount: Int = 0
+    private var pendingAction: (@MainActor () -> Void)?
+
+    var hasPendingTimer: Bool {
+        pendingAction != nil
+    }
+
+    func schedule(after seconds: TimeInterval, action: @escaping @MainActor () -> Void) {
+        scheduledDurations.append(seconds)
+        pendingAction = action
+    }
+
+    func cancel() {
+        cancelCount += 1
+        pendingAction = nil
+    }
+
+    func fire() {
+        guard let action = pendingAction else { return }
+        pendingAction = nil
+        action()
+    }
+}

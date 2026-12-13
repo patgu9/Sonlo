@@ -5,17 +5,20 @@ public struct PersistedSettings: Equatable, Sendable {
     public var selectedInputDeviceName: String?
     public var monitorSpeakers: Bool
     public var hotkeyPreset: HotkeyPreset
+    public var hideHUDWhenIdle: Bool
 
     public init(
         targetLanguage: String = LanguageCatalog.defaultCode,
         selectedInputDeviceName: String? = nil,
         monitorSpeakers: Bool = false,
-        hotkeyPreset: HotkeyPreset = .optionSpace
+        hotkeyPreset: HotkeyPreset = .optionSpace,
+        hideHUDWhenIdle: Bool = false
     ) {
         self.targetLanguage = targetLanguage
         self.selectedInputDeviceName = selectedInputDeviceName
         self.monitorSpeakers = monitorSpeakers
         self.hotkeyPreset = hotkeyPreset
+        self.hideHUDWhenIdle = hideHUDWhenIdle
     }
 }
 

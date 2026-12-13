@@ -5,7 +5,7 @@ import SwiftUI
 @MainActor
 public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let model: AppModel
-    private let uiState = SettingsTransientState()
+    public let uiState = SettingsTransientState()
     private let activateApplication: @MainActor () -> Void
     private var deviceRefreshTask: Task<Void, Never>?
 

@@ -241,14 +241,12 @@ public struct SettingsRootView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         switch model.selectedSection {
-                        case .overview:
+                        case .general:
                             OverviewSectionView(model: model)
-                        case .audioAndLanguage:
+                        case .audio:
                             AudioLanguageSectionView(model: model, uiState: uiState)
                         case .apiKey:
                             APIKeySectionView(model: model, uiState: uiState)
-                        case .permissionsAndDevices:
-                            PermissionsDevicesSectionView(model: model)
                         }
                     }
                     .padding(.horizontal, 26)
@@ -358,11 +356,11 @@ private struct SidebarView: View {
 
     private func attentionDotColor(for section: SettingsSection) -> Color? {
         switch section {
-        case .overview, .audioAndLanguage:
+        case .general:
             return nil
         case .apiKey:
             return model.hasAPIKey ? nil : SonloPalette.warnAmber
-        case .permissionsAndDevices:
+        case .audio:
             if model.microphonePermission != .authorized {
                 return SonloPalette.warnAmber
             }
@@ -589,7 +587,7 @@ private struct OverviewSectionView: View {
                     subtitle: "当前状态：\(model.microphonePermission.chineseLabel)"
                 ) {
                     Button {
-                        model.selectedSection = .permissionsAndDevices
+                        model.selectedSection = .audio
                     } label: {
                         StatusPill(
                             text: model.microphonePermission.chineseLabel,
@@ -608,7 +606,7 @@ private struct OverviewSectionView: View {
                     subtitle: virtualMicSummaryText
                 ) {
                     Button {
-                        model.selectedSection = .permissionsAndDevices
+                        model.selectedSection = .audio
                     } label: {
                         StatusPill(
                             text: virtualMicPillText,

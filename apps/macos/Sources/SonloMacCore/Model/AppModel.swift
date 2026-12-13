@@ -256,8 +256,11 @@ public final class AppModel: ObservableObject {
     }
 
     public func setSelectedInputDevice(_ deviceName: String?) {
-        let cleaned = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        selectedInputDeviceName = (cleaned?.isEmpty == false) ? cleaned : nil
+        if let deviceName, !deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selectedInputDeviceName = deviceName
+        } else {
+            selectedInputDeviceName = nil
+        }
         persistSettings()
     }
 

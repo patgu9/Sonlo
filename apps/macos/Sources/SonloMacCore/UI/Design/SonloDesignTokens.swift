@@ -12,7 +12,6 @@ enum SonloDesignTokens {
     static let hudCompactCornerRadius: CGFloat = 20
     static let hudExpandedCornerRadius: CGFloat = 16
     static let bannerCornerRadius: CGFloat = 10
-    static let keycapCornerRadius: CGFloat = 6
 
     static let statusDotSize: CGFloat = 8
     static let statusHaloSize: CGFloat = 14

@@ -4,8 +4,8 @@ import Observation
 import SwiftUI
 
 @MainActor
-public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
-    private static let toolbarIdentifier = NSToolbar.Identifier("dev.sonlo.settings.toolbar")
+public final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private var keyEditor: NSWindow?
 
     private let model: AppModel
     public let uiState = SettingsTransientState()
@@ -58,16 +58,51 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolb
     }
 
     @discardableResult
-    public func openAPIKeyWindow() -> NSWindow { NSWindow() }
+    public func openAPIKeyWindow() -> NSWindow {
+        let editor: NSWindow
+        if let keyEditor {
+            editor = keyEditor
+        } else {
+            editor = APIKeyWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 190),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            editor.title = "Gemini Live · API 密钥"
+            editor.isReleasedWhenClosed = false
+            editor.delegate = self
+            editor.contentView = NSHostingView(rootView: APIKeyEditorView(
+                uiState: uiState,
+                save: { [weak self] in self?.saveAPIKeyDraft() },
+                cancel: { [weak editor] in editor?.close() }
+            ))
+            editor.center()
+            keyEditor = editor
+        }
+        activateApplication()
+        editor.makeKeyAndOrderFront(nil)
+        return editor
+    }
 
-    func saveAPIKeyDraft() {}
+    func saveAPIKeyDraft() {
+        guard let keyEditor, uiState.canSaveDraft else { return }
+        if model.saveAPIKey(uiState.draftAPIKey) {
+            keyEditor.close()
+        } else {
+            uiState.saveError = model.lastErrorMessage
+        }
+    }
 
     private func ensureWindow() -> NSWindow {
         if let existing = window {
             return existing
         }
 
-        let hostingView = NSHostingView(rootView: SettingsRootView(model: model, uiState: uiState))
+        let hostingView = NSHostingView(rootView: SettingsRootView(model: model) { [weak self] in
+            self?.openAPIKeyWindow()
+        })
+        hostingView.sizingOptions = []
         let created = NSWindow(
             contentRect: NSRect(
                 x: 0,
@@ -75,21 +110,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolb
                 width: SonloDesignTokens.settingsDefaultWidth,
                 height: SonloDesignTokens.settingsDefaultHeight
             ),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
 
-        let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
-        toolbar.delegate = self
-        toolbar.displayMode = .iconAndLabel
-        toolbar.allowsUserCustomization = false
-        toolbar.autosavesConfiguration = false
-        toolbar.selectedItemIdentifier = model.selectedSection.toolbarItemIdentifier
-
-        created.toolbar = toolbar
-        created.toolbarStyle = .preference
-        created.titleVisibility = .visible
+        created.titlebarAppearsTransparent = true
+        created.titleVisibility = .hidden
+        created.titlebarSeparatorStyle = .none
         created.title = model.selectedSection.title
         created.isReleasedWhenClosed = false
         created.minSize = NSSize(
@@ -105,12 +133,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolb
     }
 
     private func syncWindowChrome() {
-        guard let window else { return }
-        let section = model.selectedSection
-        window.title = section.title
-        if window.toolbar?.selectedItemIdentifier != section.toolbarItemIdentifier {
-            window.toolbar?.selectedItemIdentifier = section.toolbarItemIdentifier
-        }
+        window?.title = model.selectedSection.title
     }
 
     private func scheduleDeviceRefresh() {
@@ -121,63 +144,23 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolb
         }
     }
 
-    @objc private func handleToolbarItemSelection(_ sender: NSToolbarItem) {
-        guard let section = SettingsSection.allCases.first(where: {
-            $0.toolbarItemIdentifier == sender.itemIdentifier
-        }) else {
-            return
-        }
-        model.selectedSection = section
-        syncWindowChrome()
-    }
-
-    public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        SettingsSection.allCases.map(\.toolbarItemIdentifier)
-    }
-
-    public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        SettingsSection.allCases.map(\.toolbarItemIdentifier)
-    }
-
-    public func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        SettingsSection.allCases.map(\.toolbarItemIdentifier)
-    }
-
-    public func toolbar(
-        _ toolbar: NSToolbar,
-        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        guard let section = SettingsSection.allCases.first(where: {
-            $0.toolbarItemIdentifier == itemIdentifier
-        }) else {
-            return nil
-        }
-
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        item.label = section.title
-        item.paletteLabel = section.title
-        item.image = NSImage(
-            systemSymbolName: section.symbolName,
-            accessibilityDescription: section.title
-        )
-        item.target = self
-        item.action = #selector(handleToolbarItemSelection(_:))
-        return item
-    }
-
     public func windowDidDeminiaturize(_ notification: Notification) {
         model.refreshPermissionStatus()
         scheduleDeviceRefresh()
     }
 
-    public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        uiState.clearSensitiveDraft()
-        sender.orderOut(nil)
-        return false
-    }
-
     public func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === keyEditor {
+            keyEditor = nil
+        } else {
+            keyEditor?.close()
+        }
         uiState.clearSensitiveDraft()
+    }
+}
+
+private final class APIKeyWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) {
+        close()
     }
 }

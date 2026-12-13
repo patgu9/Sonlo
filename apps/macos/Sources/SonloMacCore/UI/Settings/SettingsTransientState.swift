@@ -6,13 +6,17 @@ import Observation
 public final class SettingsTransientState: CustomDebugStringConvertible {
     public var draftAPIKey: String = ""
 
-    var canSaveDraft: Bool { false }
+    var canSaveDraft: Bool {
+        !draftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var saveError: String?
 
     public init() {}
 
     public func clearSensitiveDraft() {
         draftAPIKey = ""
+        saveError = nil
     }
 
     public nonisolated var debugDescription: String {

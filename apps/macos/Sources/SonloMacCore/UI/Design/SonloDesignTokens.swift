@@ -1,10 +1,11 @@
 import SwiftUI
 
 enum SonloDesignTokens {
-    static let settingsDefaultWidth: CGFloat = 540
-    static let settingsDefaultHeight: CGFloat = 460
-    static let settingsMinWidth: CGFloat = 500
-    static let settingsMinHeight: CGFloat = 440
+    static let settingsDefaultWidth: CGFloat = 820
+    static let settingsDefaultHeight: CGFloat = 600
+    static let settingsMinWidth: CGFloat = 700
+    static let settingsMinHeight: CGFloat = 460
+    static let sidebarWidth: CGFloat = 198
 
     static let hudMaxWidth: CGFloat = 420
     static let hudLiveContentWidth: CGFloat = 396

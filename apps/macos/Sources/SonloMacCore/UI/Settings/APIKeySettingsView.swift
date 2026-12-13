@@ -2,63 +2,76 @@ import SwiftUI
 
 struct APIKeySettingsView: View {
     let model: AppModel
-    @Bindable var uiState: SettingsTransientState
-
-    private var canSaveDraft: Bool {
-        !uiState.draftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    let openEditor: () -> Void
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("钥匙串状态") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Gemini Live").fontWeight(.medium)
+                        Text("Google")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
                     Label(
-                        model.hasAPIKey ? "已保存在钥匙串" : "未配置",
-                        systemImage: model.hasAPIKey ? "lock.shield.fill" : "exclamationmark.triangle.fill"
+                        model.hasAPIKey ? "已存入钥匙串" : "未配置",
+                        systemImage: model.hasAPIKey ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
                     )
                     .foregroundStyle(model.hasAPIKey ? .green : .orange)
+                    Button(model.hasAPIKey ? "替换密钥…" : "添加密钥…", action: openEditor)
                 }
-
-                SecureField(
-                    model.hasAPIKey ? "输入新密钥以替换已存密钥" : "粘贴 Gemini API 密钥",
-                    text: $uiState.draftAPIKey
-                )
-
-                HStack {
-                    Button("保存到钥匙串", action: saveAPIKey)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!canSaveDraft)
-
-                    Button("删除已存密钥", role: .destructive, action: deleteAPIKey)
-                        .disabled(!model.hasAPIKey)
+                if model.hasAPIKey {
+                    LabeledContent("API 密钥") {
+                        Button("删除已存密钥", role: .destructive, action: model.deleteAPIKey)
+                    }
                 }
             } header: {
-                Text("Gemini API 密钥")
+                Text("实时翻译")
             } footer: {
-                Text("密钥仅加密保存在本机 macOS 系统钥匙串中，界面不会显示已保存的密钥内容，也不会写入偏好设置或日志。")
+                Text("使用你自己的 Google API 密钥。密钥仅保存在本机系统钥匙串中，不会显示在界面上或写入偏好设置和日志。")
             }
 
-            Section {
-                Text("启动翻译会话后，仅在按住快捷键说话时将语音发送至 Gemini Live 进行实时翻译。请求使用您自己的 API 密钥，可能产生相应的 API 费用。")
+            Section("隐私与计费") {
+                Text("启动会话后，仅在按住快捷键说话时将语音发送至 Gemini Live 进行实时翻译。Google 可能按你的 API 用量收费。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-            } header: {
-                Text("隐私与计费说明")
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .formStyle(.grouped)
     }
+}
 
-    private func saveAPIKey() {
-        let draft = uiState.draftAPIKey
-        model.saveAPIKey(draft)
-        if model.hasAPIKey {
-            uiState.clearSensitiveDraft()
+struct APIKeyEditorView: View {
+    @Bindable var uiState: SettingsTransientState
+    let save: () -> Void
+    let cancel: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Google API 密钥").font(.headline)
+            SecureField("粘贴 Gemini API 密钥", text: $uiState.draftAPIKey)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+            if let error = uiState.saveError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+            Spacer()
+            HStack {
+                Spacer()
+                Button("取消", action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("保存到钥匙串", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!uiState.canSaveDraft)
+            }
         }
-    }
-
-    private func deleteAPIKey() {
-        uiState.clearSensitiveDraft()
-        model.deleteAPIKey()
+        .padding(20)
+        .frame(width: 420, height: 190)
+        .onAppear { focused = true }
     }
 }

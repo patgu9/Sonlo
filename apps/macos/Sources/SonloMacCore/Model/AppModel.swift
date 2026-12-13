@@ -252,19 +252,22 @@ public final class AppModel {
         }
     }
 
-    public func saveAPIKey(_ rawKey: String) {
+    @discardableResult
+    public func saveAPIKey(_ rawKey: String) -> Bool {
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             lastErrorMessage = "请输入有效的 Gemini API 密钥。"
-            return
+            return false
         }
         do {
             try keychainStore.saveAPIKey(trimmed)
             hasAPIKey = keychainStore.hasAPIKey()
             lastErrorMessage = nil
             lastNoticeMessage = "Gemini API 密钥已安全保存至系统钥匙串。"
+            return true
         } catch {
             lastErrorMessage = "保存密钥至钥匙串失败，请稍后重试。"
+            return false
         }
     }
 

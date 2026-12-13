@@ -56,7 +56,6 @@ struct GeneralSettingsView: View {
                 Text("开启后，会话待机时不显示胶囊提示条；开始说话、收到字幕或网络不稳定时仍会自动显示。")
             }
         }
-        .formStyle(.grouped)
         .sheet(isPresented: $isShowingLanguagePicker) {
             LanguagePickerSheetView(model: model)
         }

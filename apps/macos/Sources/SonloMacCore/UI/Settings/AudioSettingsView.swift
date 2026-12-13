@@ -169,7 +169,6 @@ struct AudioSettingsView: View {
                 Text(virtualMicDetailText)
             }
         }
-        .formStyle(.grouped)
     }
 
     private func requestMicrophonePermission() {

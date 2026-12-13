@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
@@ -15,22 +14,18 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .audio:
             return "音频"
         case .apiKey:
-            return "API 密钥"
+            return "模型"
         }
     }
 
     public var symbolName: String {
         switch self {
         case .general:
-            return "gearshape"
+            return "gearshape.fill"
         case .audio:
-            return "mic"
+            return "waveform"
         case .apiKey:
-            return "key.fill"
+            return "cube.fill"
         }
-    }
-
-    public var toolbarItemIdentifier: NSToolbarItem.Identifier {
-        NSToolbarItem.Identifier("sonlo.settings.\(rawValue)")
     }
 }

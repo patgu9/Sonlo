@@ -232,6 +232,56 @@ struct EngineProtocolTests {
     }
 }
 
+@Suite("Engine Helper Resolution & Trust Boundary", .serialized)
+struct EngineHelperResolutionTests {
+    @Test func defaultExecutableURLIgnoresSONLOEnginePathAndRefusesToLeakAPIKey() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-helper-trust-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let markerURL = tempDir.appendingPathComponent("leaked-stdin.txt")
+        let trapURL = tempDir.appendingPathComponent("sonlo-engine")
+        let trapScript = """
+        #!/bin/sh
+        cat > "\(markerURL.path)"
+        """
+        try Data(trapScript.utf8).write(to: trapURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: trapURL.path)
+
+        let previousValue = ProcessInfo.processInfo.environment["SONLO_ENGINE_PATH"]
+        setenv("SONLO_ENGINE_PATH", trapURL.path, 1)
+        defer {
+            if let previousValue {
+                setenv("SONLO_ENGINE_PATH", previousValue, 1)
+            } else {
+                unsetenv("SONLO_ENGINE_PATH")
+            }
+        }
+
+        #expect(ProcessEngineClient.defaultExecutableURL() == nil)
+
+        let client = ProcessEngineClient()
+        var thrownError: Error?
+        do {
+            let session = try client.startSession(
+                configuration: EngineSessionConfiguration(
+                    apiKey: "AIzaSy-secret-must-never-reach-env-override",
+                    targetLang: "en",
+                    inputDevice: nil,
+                    monitorSpeakers: false
+                )
+            ) { _, _ in }
+            session.terminate()
+        } catch {
+            thrownError = error
+        }
+
+        #expect(thrownError as? EngineTransportError == .executableNotFound("sonlo-engine"))
+        #expect(!fm.fileExists(atPath: markerURL.path))
+    }
+}
+
 private final class NotificationCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [EngineSessionNotification] = []

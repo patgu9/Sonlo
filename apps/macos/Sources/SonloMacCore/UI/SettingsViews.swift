@@ -655,7 +655,7 @@ private struct OverviewSectionView: View {
         }
         return snapshot.virtualMicReady
             ? "已就绪，可在 Zoom、Google Meet、Teams 中选择「Sonlo Virtual Mic」"
-            : "未安装虚拟麦克风驱动；可先开启扬声器监听，或前往「权限与设备」查看指引"
+            : "虚拟麦克风未就绪。可先开启扬声器监听，或前往「权限与设备」查看指引"
     }
 
     private var virtualMicPillText: String {
@@ -855,7 +855,7 @@ private struct APIKeySectionView: View {
                     title: "密钥存储状态",
                     subtitle: model.hasAPIKey
                         ? "已安全保存在系统钥匙串中。为保护隐私，界面不会显示已保存的密钥内容。"
-                        : "尚未保存 Gemini API 密钥，保存后即可启动翻译会话。"
+                        : "尚未保存 Gemini API 密钥。"
                 ) {
                     StatusPill(
                         text: model.hasAPIKey ? "已保存在钥匙串" : "未配置",
@@ -903,7 +903,7 @@ private struct APIKeySectionView: View {
                     icon: "checkmark.seal",
                     iconColor: .secondary,
                     title: "仅保存在本机系统钥匙串",
-                    subtitle: "密钥受 macOS 系统钥匙串加密保护，仅在您启动会话时用于本机实时翻译，不会写入普通配置文件或日志。"
+                    subtitle: "密钥受 macOS 系统钥匙串加密保护，启动会话时用于连接 Gemini，不会写入普通配置文件或日志。"
                 ) {
                     EmptyView()
                 }

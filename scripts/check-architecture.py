@@ -1130,6 +1130,10 @@ def _struct_body_bounds(code: str, after_name: int) -> tuple[int, int] | None:
 
 
 def check_secret_debug_redaction(root: Path, errors: list[str]) -> None:
+    for rel, text, code in swift_sources(root):
+        check_swift_redaction(rel, code, errors)
+        check_swift_defaults(rel, text, code, errors)
+
     for rs_file in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = rs_file.relative_to(root).as_posix()
         prod_code = strip_comments_and_strings(split_prod_and_test_code(rs_file.read_text(encoding="utf-8"))[0])
@@ -1278,6 +1282,101 @@ def check_macos_concurrency(root: Path, errors: list[str]) -> None:
         if root == ROOT and observed[key] < entry.max_count:
             errors.append(
                 f"{rel}: stale ALLOWED_SWIFT_UNCHECKED_SENDABLE entry for {spelling}. Reduce max_count to {observed[key]} or remove the entry."
+            )
+
+
+SWIFT_SECRET = re.compile(
+    r"api_?key|secret|password|(?:auth|access|bearer)_?token|resumption_?handle|endpoint_?url", re.I
+)
+
+
+def delimited_bodies(code: str, pattern: str) -> Iterator[tuple[re.Match[str], str]]:
+    """The pattern consumes the opening delimiter in masked source."""
+    for match in re.finditer(pattern, code):
+        end = closing_delimiter_index(code, match.end() - 1)
+        if end is not None:
+            yield match, code[match.end() : end]
+
+
+def swift_members(body: str) -> str:
+    """Exclude nested types, method locals and computed property bodies."""
+    parts = []
+    pos = 0
+    while (start := body.find("{", pos)) >= 0:
+        end = closing_delimiter_index(body, start)
+        if end is None:
+            break
+        parts.extend((body[pos : start + 1], mask_source(body[start + 1 : end])))
+        pos = end
+    return "".join(parts) + body[pos:]
+
+
+def swift_sensitive_fields(members: str) -> Iterator[str]:
+    for prop in re.finditer(r"\b(?:let|var)\s+(\w+)\s*([:=])", members):
+        if not SWIFT_SECRET.search(prop[1]):
+            continue
+        if prop[2] == ":" and re.match(
+            r"\s*(?:Bool\b|\([^)]*\)\s*->|[^={;\n}]*\{(?!\s*(?:willSet|didSet)\b))", members[prop.end() :]
+        ):
+            continue
+        yield prop[1]
+    for case, args in delimited_bodies(members, r"\bcase\s+(\w+)\s*\("):
+        if SWIFT_SECRET.search(case[1]) and not re.fullmatch(r"\s*Bool\??\s*", args):
+            yield case[1]
+        for field in re.finditer(r"\b(\w+)\s*:(?!\s*Bool\b)", args):
+            if SWIFT_SECRET.search(field[1]):
+                yield field[1]
+
+
+def check_swift_redaction(rel: str, code: str, errors: list[str]) -> None:
+    declarations = list(delimited_bodies(code, r"\b(struct|class|actor|enum|extension)\s+(\w+)\b([^{}]*)\{"))
+    for decl, body in declarations:
+        fields = set(swift_sensitive_fields(swift_members(body)))
+        if not fields:
+            continue
+        protocols = set()
+        descriptions = {}
+        for other, contents in declarations:
+            if other[2] != decl[2] or (other != decl and other[1] != "extension"):
+                continue
+            protocols.update(re.findall(r"\bCustom(?:Debug)?StringConvertible\b", other[3]))
+            for prop in re.finditer(
+                r"\bvar\s+(debugDescription|description)\s*:\s*String\s*\{", swift_members(contents)
+            ):
+                end = closing_delimiter_index(contents, prop.end() - 1)
+                descriptions[prop[1]] = contents[prop.end() : end]
+        valid = ("CustomDebugStringConvertible" in protocols and "debugDescription" in descriptions) or (
+            "CustomStringConvertible" in protocols and "description" in descriptions
+        )
+        for field in sorted(fields):
+            if not valid or any(re.search(rf"\b{field}\b", value) for value in descriptions.values()):
+                errors.append(
+                    f"{rel}: {decl[2]} holds {field}. Implement redacting CustomDebugStringConvertible "
+                    "without interpolating the field, as in EngineSessionConfiguration, EngineCommand, "
+                    "StartCommandPayload and SettingsTransientState."
+                )
+
+
+def check_swift_defaults(rel: str, text: str, code: str, errors: list[str]) -> None:
+    if (
+        "UserDefaults" not in code
+        and not re.search(r"\b(?:userDefaults|defaults)\b", code)
+        and not rel.endswith("/SettingsStore.swift")
+    ):
+        return
+    literals = strip_swift_comments_and_strings(text, keep_strings=True)
+    receivers = {"UserDefaults", "userDefaults", "defaults"}
+    receivers.update(re.findall(r"\b(\w+)\s*(?::\s*|=\s*)UserDefaults\b", code))
+    receiver = r"\b(?:" + "|".join(sorted(receivers)) + r")(?:\s*\.\s*standard|\s*\([^()]*\)\??)?"
+    spans = [(m.start(), m.end() + len(args)) for m, args in delimited_bodies(code, receiver + r"\s*\.\s*\w+\s*\(")]
+    for key in re.finditer(r"\bstatic\s+(?:let|var)\s+\w+[^=\n]*=", code):
+        spans.append((key.start(), literals.find("\n", key.end()) if "\n" in literals[key.end() :] else len(code)))
+    for start, end in spans:
+        if SWIFT_SECRET.search(literals[start:end]):
+            line = code.count("\n", 0, start) + 1
+            errors.append(
+                f"{rel}:{line}: Keep secrets out of UserDefaults. Use SystemKeychainStore in "
+                f"{MAC_CORE}/Services/KeychainStore.swift."
             )
 
 

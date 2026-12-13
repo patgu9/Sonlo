@@ -45,6 +45,9 @@ jobs:
       - name: Run offline test suite (--no-default-features)
         run: cargo test --workspace --no-default-features --locked
 
+      - name: Run macOS Swift offline test suite
+        run: swift test --package-path apps/macos --scratch-path target/swift-macos
+
   windows-build-and-test:
     name: Build, Clippy & Offline Tests (Windows)
     runs-on: windows-latest

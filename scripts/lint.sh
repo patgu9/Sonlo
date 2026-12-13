@@ -27,22 +27,22 @@ done
 
 cd "${ROOT}"
 
-echo "[lint] 1/8 Rust formatting (rustfmt)..."
+echo "[lint] 1/9 Rust formatting (rustfmt)..."
 if [[ "${FIX_MODE}" == "true" ]]; then
   cargo fmt --all
 fi
 cargo fmt --all -- --check
 
-echo "[lint] 2/8 Rust static analysis (clippy, default features)..."
+echo "[lint] 2/9 Rust static analysis (clippy, default features)..."
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "[lint] 3/8 Rust static analysis (clippy, --no-default-features)..."
+echo "[lint] 3/9 Rust static analysis (clippy, --no-default-features)..."
 cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
-echo "[lint] 4/8 Rust cross-target static analysis (clippy, x86_64-pc-windows-msvc)..."
+echo "[lint] 4/9 Rust cross-target static analysis (clippy, x86_64-pc-windows-msvc)..."
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    echo "[lint]   note: running on Windows host; host Clippy steps 2/8 and 3/8 already checked Windows."
+    echo "[lint]   note: running on Windows host; host Clippy steps 2/9 and 3/9 already checked Windows."
     ;;
   *)
     INSTALLED_TARGETS=""
@@ -125,13 +125,14 @@ case "$(uname -s)" in
     ;;
 esac
 
-echo "[lint] 5/8 Rust documentation links & warnings (rustdoc)..."
+echo "[lint] 5/9 Rust documentation links & warnings (rustdoc)..."
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
 
-echo "[lint] 6/8 Shell & Python scripts..."
+echo "[lint] 6/9 Shell & Python scripts..."
 SHELL_SCRIPTS=(
   "scripts/lint.sh"
   "scripts/verify-licenses.sh"
+  "apps/macos/build.sh"
   "drivers/macos-blackhole/build-custom-blackhole.sh"
   "drivers/macos-blackhole/install-transaction.sh"
 )
@@ -169,10 +170,17 @@ else
   echo "[lint]   note: ruff not found; skipping Python lint."
 fi
 
-echo "[lint] 7/8 GPL-3.0-only license compliance and driver boundary..."
+echo "[lint] 7/9 GPL-3.0-only license compliance and driver boundary..."
 ./scripts/verify-licenses.sh
 
-echo "[lint] 8/8 Workspace architecture, crate boundaries, and test hygiene..."
+echo "[lint] 8/9 Workspace architecture, crate boundaries, and test hygiene..."
 python3 scripts/check-architecture.py
+
+echo "[lint] 9/9 macOS Swift build (including tests)..."
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo "[lint]   note: skipping Swift build check (macOS only)."
+elif [[ -f apps/macos/Package.swift ]]; then
+  swift build --package-path apps/macos --build-tests --scratch-path "${ROOT}/target/swift-macos" -Xswiftc -warnings-as-errors
+fi
 
 echo "[lint] OK: All lint, formatting, rustdoc, script, license, and architecture gates passed."

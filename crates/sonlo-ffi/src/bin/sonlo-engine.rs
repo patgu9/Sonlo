@@ -2,16 +2,116 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use zeroize::Zeroizing;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use sonlo_ffi::{
     FfiAppEvent, FfiDeviceSnapshot, FfiError, FfiSessionConfig, NativeAppEngine, NativeEventSink,
 };
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
+enum HelperCommand {
+    Devices,
+    Start {
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        api_key: Zeroizing<String>,
+        target_lang: String,
+        #[serde(default)]
+        input_device: Option<String>,
+        #[serde(default)]
+        monitor_speakers: bool,
+    },
+    Down,
+    Up,
+    Lock,
+    Stop,
+}
+
+impl fmt::Debug for HelperCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Devices => f.write_str("Devices"),
+            Self::Start {
+                api_key: _,
+                target_lang,
+                input_device,
+                monitor_speakers,
+            } => f
+                .debug_struct("Start")
+                .field("api_key", &"<redacted>")
+                .field("target_lang", target_lang)
+                .field("input_device", input_device)
+                .field("monitor_speakers", monitor_speakers)
+                .finish(),
+            Self::Down => f.write_str("Down"),
+            Self::Up => f.write_str("Up"),
+            Self::Lock => f.write_str("Lock"),
+            Self::Stop => f.write_str("Stop"),
+        }
+    }
+}
+
+fn deserialize_zeroizing_string<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+#[derive(Serialize)]
+struct DevicesResponse {
+    devices: FfiDeviceSnapshot,
+}
+
+#[derive(Serialize)]
+struct FailureResponse<'a> {
+    failure: &'a str,
+}
+
+struct JsonLineWriter<W: Write> {
+    out: Mutex<W>,
+}
+
+impl<W: Write> JsonLineWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            out: Mutex::new(writer),
+        }
+    }
+
+    fn write_json<T: Serialize>(&self, payload: &T) {
+        let Ok(encoded) = serde_json::to_string(payload) else {
+            return;
+        };
+        if let Ok(mut guard) = self.out.lock() {
+            let _ = guard.write_all(encoded.as_bytes());
+            let _ = guard.write_all(b"\n");
+            let _ = guard.flush();
+        }
+    }
+
+    fn write_failure(&self, code: &str) {
+        self.write_json(&FailureResponse { failure: code });
+    }
+}
+
+struct StdoutEventSink<W: Write> {
+    writer: Arc<JsonLineWriter<W>>,
+}
+
+impl<W: Write + Send + 'static> NativeEventSink for StdoutEventSink<W> {
+    fn on_event(&self, event: FfiAppEvent) {
+        let sanitized = sanitize_event(event);
+        self.writer.write_json(&sanitized);
+    }
+}
 
 trait EngineFacade {
     fn inspect_devices(&self) -> Result<FfiDeviceSnapshot, FfiError>;
@@ -58,36 +158,189 @@ impl EngineFacade for NativeAppEngine {
     }
 }
 
-fn resolve_manifest_path_near_exe(_exe_path: &Path) -> Option<PathBuf> {
+fn ffi_error_code(err: &FfiError) -> &'static str {
+    match err {
+        FfiError::AlreadyRunning => "already_running",
+        FfiError::NotRunning => "not_running",
+        FfiError::InvalidConfig(_) => "invalid_config",
+        FfiError::Runtime(_) => "runtime_error",
+        FfiError::Audio(_) => "audio_error",
+    }
+}
+
+fn resolve_manifest_path_near_exe(exe_path: &Path) -> Option<PathBuf> {
+    const REL_MANIFEST: &str = "drivers/macos-blackhole/generated/device-manifest.json";
+    let exe_dir = exe_path.parent()?;
+    for candidate in [
+        exe_dir.join("device-manifest.json"),
+        exe_dir.join(REL_MANIFEST),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(contents_dir) = exe_dir.parent() {
+        for candidate in [
+            contents_dir.join("Resources/device-manifest.json"),
+            contents_dir.join("Resources").join(REL_MANIFEST),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for ancestor in exe_dir.ancestors().skip(1) {
+        let candidate = ancestor.join(REL_MANIFEST);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     None
 }
 
-fn sanitize_event(event: FfiAppEvent) -> FfiAppEvent {
-    event
+fn ensure_manifest_env() {
+    let has_env = std::env::var_os("SONLO_DEVICE_MANIFEST_PATH").is_some_and(|v| !v.is_empty());
+    if has_env {
+        return;
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(manifest_path) = resolve_manifest_path_near_exe(&exe_path) {
+            std::env::set_var("SONLO_DEVICE_MANIFEST_PATH", manifest_path);
+        }
+    }
 }
 
-fn run_session_loop<E, R, W>(engine: &E, reader: R, writer: W)
+fn sanitize_event(event: FfiAppEvent) -> FfiAppEvent {
+    match event {
+        FfiAppEvent::Error { .. } => FfiAppEvent::Error {
+            message: "session_error".to_string(),
+        },
+        FfiAppEvent::ConnectionStatus { degraded, .. } => FfiAppEvent::ConnectionStatus {
+            degraded,
+            message: if degraded {
+                "connection_degraded".to_string()
+            } else {
+                "reconnected".to_string()
+            },
+        },
+        other => other,
+    }
+}
+
+fn run_session_loop<E, R, W>(engine: &E, mut reader: R, writer: W)
 where
     E: EngineFacade,
     R: BufRead,
     W: Write + Send + 'static,
 {
-    let _ = (
-        engine,
-        reader,
-        writer,
-        E::inspect_devices,
-        E::start_session,
-        E::ptt_down,
-        E::ptt_up,
-        E::on_screen_lock,
-        E::stop_session,
-    );
+    let line_writer = Arc::new(JsonLineWriter::new(writer));
+    let mut raw_line = Zeroizing::new(Vec::<u8>::new());
+    let mut session_started = false;
+
+    loop {
+        raw_line.zeroize();
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) | Err(_) => {
+                if session_started {
+                    let _ = engine.stop_session();
+                }
+                break;
+            }
+            Ok(_) => {}
+        }
+
+        let Ok(text) = std::str::from_utf8(&raw_line) else {
+            line_writer.write_failure("invalid_command");
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(cmd) = serde_json::from_str::<HelperCommand>(trimmed) else {
+            line_writer.write_failure("invalid_command");
+            continue;
+        };
+
+        match cmd {
+            HelperCommand::Devices => match engine.inspect_devices() {
+                Ok(devices) => line_writer.write_json(&DevicesResponse { devices }),
+                Err(err) => line_writer.write_failure(ffi_error_code(&err)),
+            },
+            HelperCommand::Start {
+                api_key,
+                target_lang,
+                input_device,
+                monitor_speakers,
+            } => {
+                if session_started {
+                    line_writer.write_failure("already_running");
+                    continue;
+                }
+                let normalized_input =
+                    input_device.and_then(|name| (!name.trim().is_empty()).then_some(name));
+                let config = FfiSessionConfig {
+                    pipeline: None,
+                    system_prompt: None,
+                    terms_prompt: None,
+                    provider: "gemini".to_string(),
+                    model: None,
+                    endpoint_url: None,
+                    target_lang,
+                    source_lang: None,
+                    input_device: normalized_input,
+                    aec_mode: "auto".to_string(),
+                    monitor_speakers,
+                    mock_local: false,
+                };
+                let sink: Arc<dyn NativeEventSink> = Arc::new(StdoutEventSink {
+                    writer: Arc::clone(&line_writer),
+                });
+                match engine.start_session(config, api_key, sink) {
+                    Ok(()) => session_started = true,
+                    Err(err) => line_writer.write_failure(ffi_error_code(&err)),
+                }
+            }
+            HelperCommand::Down => {
+                if let Err(err) = engine.ptt_down() {
+                    line_writer.write_failure(ffi_error_code(&err));
+                }
+            }
+            HelperCommand::Up => {
+                if let Err(err) = engine.ptt_up() {
+                    line_writer.write_failure(ffi_error_code(&err));
+                }
+            }
+            HelperCommand::Lock => {
+                if let Err(err) = engine.on_screen_lock() {
+                    if !matches!(err, FfiError::NotRunning) {
+                        line_writer.write_failure(ffi_error_code(&err));
+                    }
+                }
+                if let Err(err) = engine.stop_session() {
+                    if !matches!(err, FfiError::NotRunning) {
+                        line_writer.write_failure(ffi_error_code(&err));
+                    }
+                }
+                break;
+            }
+            HelperCommand::Stop => {
+                if let Err(err) = engine.stop_session() {
+                    if !matches!(err, FfiError::NotRunning) {
+                        line_writer.write_failure(ffi_error_code(&err));
+                    }
+                }
+                break;
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
-    let _ = (resolve_manifest_path_near_exe, sanitize_event);
+    ensure_manifest_env();
     let Ok(engine) = NativeAppEngine::new() else {
+        JsonLineWriter::new(io::stdout()).write_failure("engine_init_failed");
         return ExitCode::FAILURE;
     };
     run_session_loop(&engine, io::stdin().lock(), io::stdout());
@@ -116,13 +369,13 @@ mod tests {
             Self(Arc::new(Mutex::new(Vec::new())))
         }
 
-        fn into_string(&self) -> String {
+        fn contents(&self) -> String {
             let bytes = self.0.lock().expect("buffer lock").clone();
             String::from_utf8(bytes).expect("stdout must be valid UTF-8")
         }
 
         fn json_lines(&self) -> Vec<Value> {
-            self.into_string()
+            self.contents()
                 .lines()
                 .map(|line| {
                     serde_json::from_str(line).expect("each stdout line must be valid JSON")
@@ -432,7 +685,7 @@ mod tests {
             }
         );
 
-        let raw_stdout = out.into_string();
+        let raw_stdout = out.contents();
         assert!(
             !raw_stdout.contains("secret-gemini-key-999"),
             "stdout must never leak API key: {raw_stdout}"
@@ -467,6 +720,28 @@ mod tests {
         assert_eq!(mic_cfg.provider, "gemini");
         assert_eq!(mic_cfg.aec_mode, "auto");
         assert!(!mic_cfg.mock_local);
+
+        let engine_blank_mic = FakeEngine::new();
+        let input_blank_mic = concat!(
+            "{\"cmd\":\"start\",\"api_key\":\"k3\",\"target_lang\":\"en\",\"input_device\":\"   \",\"monitor_speakers\":false}\n",
+            "{\"cmd\":\"stop\"}\n"
+        );
+        run_session_loop(
+            &engine_blank_mic,
+            Cursor::new(input_blank_mic.as_bytes()),
+            SharedBuffer::new(),
+        );
+        assert_eq!(engine_blank_mic.started_configs()[0].input_device, None);
+
+        let cmd = HelperCommand::Start {
+            api_key: Zeroizing::new("debug-secret-key".into()),
+            target_lang: "en".into(),
+            input_device: None,
+            monitor_speakers: false,
+        };
+        let rendered = format!("{cmd:?}");
+        assert!(!rendered.contains("debug-secret-key"));
+        assert!(rendered.contains("<redacted>"));
     }
 
     /// [TC-FFI-014]
@@ -492,7 +767,7 @@ mod tests {
         let out = SharedBuffer::new();
         run_session_loop(&engine, Cursor::new(raw_input.as_slice()), out.clone());
 
-        let raw_stdout = out.into_string();
+        let raw_stdout = out.contents();
         for forbidden in ["LEAK_ME_", "ws://evil", "xx-invalid"] {
             assert!(
                 !raw_stdout.contains(forbidden),
@@ -525,7 +800,7 @@ mod tests {
             Cursor::new(b"{\"cmd\":\"devices\"}\n{\"cmd\":\"down\"}\n".as_slice()),
             fake_out.clone(),
         );
-        let fake_raw = fake_out.into_string();
+        let fake_raw = fake_out.contents();
         assert!(!fake_raw.contains("secret_token_"));
         assert_eq!(
             fake_out.json_lines(),
@@ -567,7 +842,7 @@ mod tests {
 
         run_session_loop(&engine, Cursor::new(input.as_bytes()), out.clone());
 
-        let raw = out.into_string();
+        let raw = out.contents();
         for forbidden in [
             "TOP_SECRET_",
             "api.example.com",
@@ -722,7 +997,7 @@ mod tests {
                 idle_out.clone(),
             );
             assert!(
-                idle_out.into_string().is_empty(),
+                idle_out.contents().is_empty(),
                 "idle shutdown command `{idle_cmd}` should not emit failure"
             );
         }

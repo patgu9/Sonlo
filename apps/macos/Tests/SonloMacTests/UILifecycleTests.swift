@@ -645,6 +645,67 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func menuBarOpenPreservesMicrophoneSubmenuItemIdentityOnUnrelatedStateChanges() async throws {
+        let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+
+        let controller = MenuBarController(
+            model: model,
+            onOpenSettingsSection: { _ in },
+            onCheckForUpdates: {},
+            onQuit: {}
+        )
+
+        controller.menuWillOpen(controller.menu)
+        #expect(controller.isMenuOpen == true)
+
+        let micMenuItem = try #require(
+            findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)
+        )
+        let micSubmenu = try #require(micMenuItem.submenu)
+
+        await waitForCondition {
+            engine.snapshotState().queryCount >= 1
+                && micMenuItem.title == "MacBook Pro Microphone（默认）"
+        }
+
+        let itemsBeforeUnrelatedChanges = micSubmenu.items
+        #expect(!itemsBeforeUnrelatedChanges.isEmpty)
+
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        hotkey.simulatePress()
+
+        await waitForCondition {
+            model.isSessionRunning && model.statusLabel == "已就绪（静音）" && model.isPTTPressed
+        }
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        #expect(controller.isMenuOpen == true)
+        #expect(micMenuItem.title == "MacBook Pro Microphone（默认）")
+        let itemsAfterUnrelatedChanges = micSubmenu.items
+        #expect(itemsAfterUnrelatedChanges.count == itemsBeforeUnrelatedChanges.count)
+        for (before, after) in zip(itemsBeforeUnrelatedChanges, itemsAfterUnrelatedChanges) {
+            #expect(before === after)
+        }
+
+        model.setSelectedInputDevice("USB Studio Mic")
+        await waitForCondition {
+            micMenuItem.title == "USB Studio Mic"
+        }
+        let selectedUSBItem = try #require(
+            micSubmenu.items.first { ($0.representedObject as? String) == "USB Studio Mic" }
+        )
+        #expect(selectedUSBItem.state == .on)
+
+        controller.menuDidClose(controller.menu)
+        #expect(controller.isMenuOpen == false)
+    }
+
+    @MainActor
     @Test func menuBarStartRoutesMissingPrerequisitesAndChecklistItemsOpenMatchingTabs() throws {
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(

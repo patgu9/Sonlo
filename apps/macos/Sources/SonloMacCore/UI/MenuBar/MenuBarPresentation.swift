@@ -50,10 +50,10 @@ public struct MenuBarPresentation: Equatable, Sendable {
     public let languageRootTitle: String
 
     public init(
-        statusHeaderTitle: String = "",
-        statusToolTip: String = "",
-        primarySessionSymbolName: String = "",
-        modelRootTitle: String = "",
+        statusHeaderTitle: String,
+        statusToolTip: String,
+        primarySessionSymbolName: String,
+        modelRootTitle: String,
         primarySessionTitle: String,
         statusSymbolName: String,
         attentionItems: [MenuBarAttentionItem],
@@ -80,6 +80,15 @@ public struct MenuBarPresentation: Equatable, Sendable {
 
     @MainActor
     public static func make(from model: AppModel) -> MenuBarPresentation {
+        let statusHeaderTitle: String
+        if model.isSessionRunning {
+            statusHeaderTitle = "Sonlo · \(model.statusLabel)"
+        } else if !model.missingPrerequisites.isEmpty {
+            statusHeaderTitle = "Sonlo · 待完成配置"
+        } else {
+            statusHeaderTitle = "Sonlo · 未启动"
+        }
+        let languageRootTitle = "翻译至\(LanguageCatalog.shortDisplayName(for: model.targetLanguage))"
         let primarySessionTitle = model.isSessionRunning ? "停止翻译会话" : "启动翻译会话"
 
         let statusSymbolName: String
@@ -115,11 +124,11 @@ public struct MenuBarPresentation: Equatable, Sendable {
 
         let microphoneRootTitle: String
         if let selectedMic {
-            microphoneRootTitle = isSelectedMicOffline ? "\(selectedMic)（离线）" : selectedMic
+            microphoneRootTitle = isSelectedMicOffline ? "麦克风：\(selectedMic)（离线）" : "麦克风：\(selectedMic)"
         } else if let defaultMic = model.deviceSnapshot?.physicalMics.first(where: \.isDefault) {
-            microphoneRootTitle = "\(defaultMic.name)（默认）"
+            microphoneRootTitle = "麦克风：\(defaultMic.name)（默认）"
         } else {
-            microphoneRootTitle = "跟随系统默认麦克风"
+            microphoneRootTitle = "麦克风：跟随系统默认"
         }
 
         var microphoneOptions: [MenuBarMicrophoneOption] = [
@@ -139,12 +148,16 @@ public struct MenuBarPresentation: Equatable, Sendable {
         }
 
         return MenuBarPresentation(
+            statusHeaderTitle: statusHeaderTitle,
+            statusToolTip: "\(statusHeaderTitle) · \(languageRootTitle)",
+            primarySessionSymbolName: model.isSessionRunning ? "stop.fill" : "play.fill",
+            modelRootTitle: "翻译服务：\(model.defaultModel?.title ?? "未配置")",
             primarySessionTitle: primarySessionTitle,
             statusSymbolName: statusSymbolName,
             attentionItems: attentionItems,
             microphoneRootTitle: microphoneRootTitle,
             microphoneOptions: microphoneOptions,
-            languageRootTitle: LanguageCatalog.displayName(for: model.targetLanguage)
+            languageRootTitle: languageRootTitle
         )
     }
 

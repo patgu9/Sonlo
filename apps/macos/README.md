@@ -5,10 +5,10 @@ GPL-3.0-only native macOS menu bar app built with **SwiftPM + SwiftUI + AppKit**
 ## Highlights
 
 - **Quiet Menu Bar Launch**: Starts in `.accessory` (`LSUIElement`) mode with a template waveform status icon (`waveform` idle, `waveform.circle.fill` active, `waveform.badge.mic` live speaking), no Dock icon, and no automatic microphone permission prompts or audio capture on startup.
-- **Native Menu Bar Dropdown (`NSMenu`)**: Minimalist 3-group native macOS status bar menu for daily meeting control (configuration switches such as speaker monitor, hotkey, and idle HUD visibility stay in Settings):
-  - **Session & Attention Group**: **打开 Sonlo…** (`⌘,`), **启动/停止翻译会话** toggle, plus conditional attention items when needed (mid-session **重启会话以生效**, missing-prerequisite setup items routing directly to the matching Settings page `音频` → `模型` → `通用`, and concise alert notices).
-  - **Translation, audio and language**. **翻译服务** lists enabled models and marks the default. Choose **管理模型…** to open **模型**. Other controls include the **输入麦克风 >** submenu (preserving exact physical device names verbatim, offline device suffix, and **刷新设备列表**, updated in place while open) and **目标语言 >** submenu (13 quick languages backed by `crates/sonlo-core/src/languages.rs`, active non-quick language when selected, plus **更多语言…** opening Settings).
-  - **App Actions Group**: Mocked **检查更新…** notice and **退出 Sonlo** (`⌘Q`) with safety teardown.
+- **Native Menu Bar Dropdown (`NSMenu`)** uses three groups with native section headers and template SF Symbols. The status icon tooltip shows the session status and target language.
+  - **Session** starts with `Sonlo · <状态>` and **启动翻译会话** or **停止翻译会话**. When needed, the menu offers **重启会话以生效**, setup links to **音频**, **模型**, or **通用**, and brief alerts.
+  - **翻译配置** shows `翻译至<语言> >`, `翻译服务：<模型> >`, and `麦克风：<设备> >`. The language submenu lists 13 quick choices, the current language if outside that list, and **更多语言…**. The service submenu marks the default model and links to **管理模型…**. The microphone submenu preserves exact device names, marks default and offline devices, and offers **刷新设备列表**.
+  - **App actions** include **打开 Sonlo…** (`⌘,`), **检查更新…** (mock notice), and **退出 Sonlo** (`⌘Q`) with safety teardown.
 - **Settings** uses one reusable foreground window (820×600 pt, minimum 700×460 pt). A full-height sidebar selects one of three pages. The window title follows the selection.
   - **通用**: Global push-to-talk hotkey preset & keycap preview, searchable full BCP-47 language picker sheet (with native empty-search state), and idle HUD visibility toggle.
   - **音频**: Microphone authorization status/request/System Settings deep-link, physical microphone selection (preserving exact device names verbatim with loopback warning), speaker monitor toggle, output route & AEC capability, and `Sonlo Virtual Mic` readiness check with collapsible setup guide and Audio MIDI Setup launcher.

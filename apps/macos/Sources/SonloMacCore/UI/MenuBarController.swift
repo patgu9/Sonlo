@@ -11,6 +11,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var deviceRefreshTask: Task<Void, Never>?
     private var needsRebuildAfterMenuClose = false
 
+    private var statusHeaderItem: NSMenuItem?
+    private var renderedTargetLanguage: String?
     private var microphoneMenuItem: NSMenuItem?
     private let modelSubmenu = NSMenu(title: "翻译服务")
     private var modelMenuItem: NSMenuItem?
@@ -158,13 +160,21 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.updateStatusIcon()
+                let presentation = MenuBarPresentation.make(from: self.model)
+                self.updateStatusIcon(using: presentation)
                 if self.isMenuOpen {
                     self.needsRebuildAfterMenuClose = true
-                    self.updateMicrophoneSubmenuInPlace()
+                    if self.statusHeaderItem?.title != presentation.statusHeaderTitle {
+                        self.statusHeaderItem?.title = presentation.statusHeaderTitle
+                    }
+                    if self.modelMenuItem?.title != presentation.modelRootTitle {
+                        self.modelMenuItem?.title = presentation.modelRootTitle
+                    }
+                    self.updateLanguageSubmenuInPlace(using: presentation)
+                    self.updateMicrophoneSubmenuInPlace(using: presentation)
                     self.updateModelSubmenu()
                 } else {
-                    self.rebuildMenu()
+                    self.rebuildMenu(using: presentation)
                 }
                 self.startObserving()
             }
@@ -179,18 +189,24 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func updateStatusIcon() {
-        guard let button = statusItem?.button else { return }
-        let presentation = MenuBarPresentation.make(from: model)
-        let image = NSImage(systemSymbolName: presentation.statusSymbolName, accessibilityDescription: "Sonlo 实时语音翻译")
-            ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "Sonlo")
+    private func menuSymbolImage(_ symbolName: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
         image?.isTemplate = true
-        button.image = image
-        button.toolTip = "Sonlo · \(model.statusLabel)"
+        return image
     }
 
-    private func updateMicrophoneSubmenuInPlace() {
-        let presentation = MenuBarPresentation.make(from: model)
+    private func updateStatusIcon(using snapshot: MenuBarPresentation? = nil) {
+        guard let button = statusItem?.button else { return }
+        let presentation = snapshot ?? MenuBarPresentation.make(from: model)
+        let image = NSImage(systemSymbolName: presentation.statusSymbolName, accessibilityDescription: presentation.statusToolTip)
+            ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: presentation.statusToolTip)
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = presentation.statusToolTip
+    }
+
+    private func updateMicrophoneSubmenuInPlace(using snapshot: MenuBarPresentation? = nil) {
+        let presentation = snapshot ?? MenuBarPresentation.make(from: model)
         if presentation.microphoneRootTitle == renderedMicrophoneRootTitle,
            presentation.microphoneOptions == renderedMicrophoneOptions
         {
@@ -201,9 +217,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
     }
 
-    private func rebuildMenu() {
+    private func rebuildMenu(using snapshot: MenuBarPresentation? = nil) {
         needsRebuildAfterMenuClose = false
-        let presentation = MenuBarPresentation.make(from: model)
+        let presentation = snapshot ?? MenuBarPresentation.make(from: model)
 
         // Detach persistent submenus before clearing top-level items so AppKit clears supermenu links first.
         microphoneMenuItem?.submenu = nil
@@ -211,15 +227,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         modelMenuItem?.submenu = nil
         menu.removeAllItems()
 
-        let openSettingsItem = NSMenuItem(
-            title: "打开 Sonlo…",
-            action: #selector(handleOpenSettingsAction(_:)),
-            keyEquivalent: ","
-        )
-        openSettingsItem.keyEquivalentModifierMask = [.command]
-        openSettingsItem.target = self
-        openSettingsItem.identifier = MenuBarItemIdentifier.openSettings
-        menu.addItem(openSettingsItem)
+        let statusHeader = NSMenuItem.sectionHeader(title: presentation.statusHeaderTitle)
+        statusHeader.identifier = MenuBarItemIdentifier.statusHeader
+        statusHeaderItem = statusHeader
+        menu.addItem(statusHeader)
 
         let toggleSessionItem = NSMenuItem(
             title: presentation.primarySessionTitle,
@@ -227,6 +238,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             keyEquivalent: ""
         )
         toggleSessionItem.target = self
+        toggleSessionItem.image = menuSymbolImage(presentation.primarySessionSymbolName)
         toggleSessionItem.identifier = MenuBarItemIdentifier.toggleSession
         menu.addItem(toggleSessionItem)
 
@@ -239,6 +251,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     keyEquivalent: ""
                 )
                 item.target = self
+                item.image = menuSymbolImage("arrow.triangle.2.circlepath")
                 item.identifier = MenuBarItemIdentifier.restartSession
                 menu.addItem(item)
 
@@ -250,6 +263,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 )
                 item.target = self
                 item.representedObject = prerequisite.rawValue
+                item.image = menuSymbolImage(prerequisite.symbolName)
                 item.identifier = MenuBarItemIdentifier.prerequisite(prerequisite)
                 menu.addItem(item)
 
@@ -260,6 +274,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     keyEquivalent: ""
                 )
                 item.target = self
+                item.image = menuSymbolImage("exclamationmark.triangle")
                 item.identifier = MenuBarItemIdentifier.alertNotice
                 menu.addItem(item)
             }
@@ -267,28 +282,47 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
-        let micRootItem = NSMenuItem(title: presentation.microphoneRootTitle, action: nil, keyEquivalent: "")
-        micRootItem.identifier = MenuBarItemIdentifier.microphoneMenu
-        micRootItem.submenu = microphoneSubmenu
-        microphoneMenuItem = micRootItem
-        renderedMicrophoneRootTitle = presentation.microphoneRootTitle
-        menu.addItem(micRootItem)
+        let configurationHeader = NSMenuItem.sectionHeader(title: "翻译配置")
+        configurationHeader.identifier = MenuBarItemIdentifier.configurationHeader
+        menu.addItem(configurationHeader)
 
         populateLanguageSubmenu(languageSubmenu)
         let languageRootItem = NSMenuItem(title: presentation.languageRootTitle, action: nil, keyEquivalent: "")
+        languageRootItem.image = menuSymbolImage("globe")
         languageRootItem.identifier = MenuBarItemIdentifier.languageMenu
         languageRootItem.submenu = languageSubmenu
         languageMenuItem = languageRootItem
         menu.addItem(languageRootItem)
 
         updateModelSubmenu()
-        let modelRoot = NSMenuItem(title: modelSubmenu.title, action: nil, keyEquivalent: "")
+        let modelRoot = NSMenuItem(title: presentation.modelRootTitle, action: nil, keyEquivalent: "")
+        modelRoot.image = menuSymbolImage("sparkles")
+        modelRoot.identifier = MenuBarItemIdentifier.modelMenu
         modelRoot.submenu = modelSubmenu
         modelMenuItem = modelRoot
         menu.addItem(modelRoot)
 
+        populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
+        let micRootItem = NSMenuItem(title: presentation.microphoneRootTitle, action: nil, keyEquivalent: "")
+        micRootItem.image = menuSymbolImage("mic")
+        micRootItem.identifier = MenuBarItemIdentifier.microphoneMenu
+        micRootItem.submenu = microphoneSubmenu
+        microphoneMenuItem = micRootItem
+        renderedMicrophoneRootTitle = presentation.microphoneRootTitle
+        menu.addItem(micRootItem)
+
         menu.addItem(.separator())
+
+        let openSettingsItem = NSMenuItem(
+            title: "打开 Sonlo…",
+            action: #selector(handleOpenSettingsAction(_:)),
+            keyEquivalent: ","
+        )
+        openSettingsItem.keyEquivalentModifierMask = [.command]
+        openSettingsItem.target = self
+        openSettingsItem.image = menuSymbolImage("gearshape")
+        openSettingsItem.identifier = MenuBarItemIdentifier.openSettings
+        menu.addItem(openSettingsItem)
 
         let checkForUpdatesItem = NSMenuItem(
             title: "检查更新…",
@@ -296,6 +330,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             keyEquivalent: ""
         )
         checkForUpdatesItem.target = self
+        checkForUpdatesItem.image = menuSymbolImage("arrow.clockwise")
         checkForUpdatesItem.identifier = MenuBarItemIdentifier.checkForUpdates
         menu.addItem(checkForUpdatesItem)
 
@@ -326,6 +361,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             let manage = modelSubmenu.addItem(
                 withTitle: "管理模型…", action: #selector(manageModels), keyEquivalent: ""
             )
+            manage.identifier = MenuBarItemIdentifier.manageModels
             manage.target = self
         }
         for item in modelSubmenu.items {
@@ -396,7 +432,28 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         renderedMicrophoneOptions = options
     }
 
+    private func updateLanguageSubmenuInPlace(using snapshot: MenuBarPresentation? = nil) {
+        let target = model.targetLanguage
+        let title = snapshot?.languageRootTitle ?? MenuBarPresentation.make(from: model).languageRootTitle
+        guard renderedTargetLanguage != target || languageMenuItem?.title != title else { return }
+        languageMenuItem?.title = title
+        if let previous = renderedTargetLanguage,
+           LanguageCatalog.quickMenuCodes.contains(previous),
+           LanguageCatalog.quickMenuCodes.contains(target),
+           !languageSubmenu.items.isEmpty
+        {
+            for item in languageSubmenu.items {
+                guard let code = item.representedObject as? String else { continue }
+                item.state = code == target ? .on : .off
+            }
+            renderedTargetLanguage = target
+        } else {
+            populateLanguageSubmenu(languageSubmenu)
+        }
+    }
+
     private func populateLanguageSubmenu(_ submenu: NSMenu) {
+        renderedTargetLanguage = model.targetLanguage
         submenu.removeAllItems()
 
         for language in LanguageCatalog.quickMenuLanguages {
@@ -500,6 +557,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         updateStatusIcon()
         if isMenuOpen {
             needsRebuildAfterMenuClose = true
+            updateLanguageSubmenuInPlace()
         } else {
             rebuildMenu()
         }

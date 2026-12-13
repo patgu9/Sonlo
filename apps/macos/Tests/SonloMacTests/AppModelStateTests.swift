@@ -1015,44 +1015,104 @@ extension AppModelStateTests {
 }
 
 extension AppModelStateTests {
-    @MainActor @Test func recordingFnWithoutPermissionPersistsStopsAndRecovers() throws {
+    @MainActor @Test func fnDenialAndRegistrationRacesPreserveF8AndRunningSession() throws {
         let ephemeral = EphemeralUserDefaults()
         defer { ephemeral.cleanup() }
         let store = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
         let engine = FakeEngineClient()
         let hotkey = FakeHotkeyController()
         let permission = FakeModifierMonitoringPermissionProvider()
+        let checker = FakeHotkeyConflictChecker()
         hotkey.fnPermission = permission
         let model = AppModel(
             settingsStore: store,
             keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
-            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            hotkeyConflictChecker: checker,
             modifierPermissionProvider: permission,
             engineClient: engine
         )
         #expect(!model.hotkeyRegistered && model.hotkeyConflict == .permissionRequired)
         #expect(model.lastErrorMessage == nil && permission.opens == 0)
-        let custom = HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)
-        model.setHotkeyBinding(custom)
+        model.refreshFnPermission()
+        #expect(!model.fnAuthorized)
+        let f8 = HotkeyBinding(keyCode: 100, carbonModifiers: 0)
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(f8)
+        #expect(model.hotkeyRecordingStatus == .idle && store.load().hotkeyBinding == f8)
+        #expect(permission.opens == 0)
         model.startSession()
+        defer { model.stopSession() }
         let session = try #require(engine.snapshotState().sessions.first)
+        model.openHotkeyPermissionSettings()
+        let warning = HotkeyConflict(kind: .fnSystemAction(actionName: "听写"), severity: .warning, message: "听写")
+        checker.conflicts[.fn] = warning
+
+        func expectF8() {
+            #expect(model.hotkeyBinding == f8 && store.load().hotkeyBinding == f8)
+            #expect(model.hotkeyRegistered && model.hotkeyRecordingStatus == .idle)
+            #expect(model.isSessionRunning && !session.commands().contains(.stop))
+            #expect(model.lastErrorMessage == nil && permission.opens == 1)
+            hotkey.simulatePress()
+            #expect(model.isPTTPressed)
+            hotkey.simulateRelease()
+        }
+
         model.beginHotkeyRecording()
         model.handleRecordedKeyCandidate(.fn)
-        #expect(model.hotkeyBinding == .fn && store.load().hotkeyBinding == .fn)
-        #expect(!model.isRecordingHotkey && !model.hotkeyRegistered)
-        #expect(model.hotkeyConflict == .permissionRequired && !model.canStartSession)
-        #expect(session.commands().contains(.stop) && !model.isSessionRunning)
-        model.openHotkeyPermissionSettings()
-        #expect(permission.opens == 1)
-        model.recheckAndRebindHotkey()
-        #expect(model.lastErrorMessage != nil)
+        expectF8()
+        model.resetHotkeyToDefault()
+        expectF8()
+        model.setHotkeyBinding(.fn)
+        expectF8()
+
         permission.authorized = true
-        model.recheckAndRebindHotkey()
-        #expect(model.hotkeyRegistered && model.hotkeyConflict == nil)
-        #expect(model.lastErrorMessage == nil && hotkey.registeredBindings.last == .fn)
-        model.setHotkeyBinding(custom)
+        model.refreshFnPermission()
+        #expect(model.fnAuthorized)
+        expectF8()
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(.fn)
+        #expect(model.hotkeyRecordingStatus == .pendingWarningConfirmation(candidate: .fn, conflict: warning))
+        model.retryHotkeyRecording()
+        #expect(model.hotkeyRecordingStatus == .listening(liveModifierSymbols: []))
+        #expect(store.load().hotkeyBinding == f8)
+        model.handleRecordedKeyCandidate(.fn)
+        permission.authorized = false
+        model.confirmPendingHotkeyWarning()
+        #expect(!model.fnAuthorized)
+        expectF8()
+
+        hotkey.onBeforeRegister = { if $0.isFnKey { permission.authorized = false } }
+        permission.authorized = true
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(.fn)
+        model.confirmPendingHotkeyWarning()
+        #expect(!permission.authorized && !model.fnAuthorized)
+        expectF8()
+
+        checker.conflicts.removeAll()
+        permission.authorized = true
+        model.resetHotkeyToDefault()
+        #expect(!permission.authorized && !model.fnAuthorized)
+        expectF8()
+        hotkey.onBeforeRegister = nil
+        permission.authorized = true
+        checker.conflicts[.fn] = warning
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(.fn)
+        model.confirmPendingHotkeyWarning()
+        #expect(model.hotkeyBinding == .fn && store.load().hotkeyBinding == .fn)
+        #expect(hotkey.registeredBindings.last == .fn && model.hotkeyConflict == warning)
+        #expect(model.isSessionRunning && permission.opens == 1)
+        model.setHotkeyBinding(f8)
+        model.resetHotkeyToDefault()
+        #expect(model.hotkeyRecordingStatus == .pendingWarningConfirmation(candidate: .fn, conflict: warning))
+        #expect(store.load().hotkeyBinding == f8)
+        model.cancelHotkeyRecording()
+        expectF8()
+        checker.conflicts.removeAll()
+        model.setHotkeyBinding(f8)
         model.resetHotkeyToDefault()
         #expect(model.hotkeyBinding == .fn && store.load().hotkeyBinding == .fn)
         #expect(hotkey.registeredBindings.last == .fn)

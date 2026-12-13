@@ -55,6 +55,7 @@ struct UILifecycleTests {
         store: InMemoryKeychainStore? = nil,
         micState: MicrophoneAuthorizationState = .authorized,
         hotkeySucceeds: Bool = true,
+        fnPermission: FakeModifierMonitoringPermissionProvider? = nil,
         checker: FakeHotkeyConflictChecker = FakeHotkeyConflictChecker()
     ) -> (AppModel, EphemeralUserDefaults, FakeEngineClient, FakeMicrophonePermissionProvider, FakeHotkeyController) {
         let ephemeral = EphemeralUserDefaults()
@@ -62,12 +63,16 @@ struct UILifecycleTests {
         let mic = FakeMicrophonePermissionProvider(state: micState)
         let hotkey = FakeHotkeyController()
         hotkey.shouldSucceed = hotkeySucceeds
+        let permission = fnPermission ?? FakeModifierMonitoringPermissionProvider()
+        if fnPermission == nil { permission.authorized = true }
+        hotkey.fnPermission = permission
         let model = AppModel(
             settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
             keychainStore: store ?? InMemoryKeychainStore(initialKey: apiKey),
             microphonePermissionProvider: mic,
             hotkeyController: hotkey,
             hotkeyConflictChecker: checker,
+            modifierPermissionProvider: permission,
             engineClient: engine
         )
         return (model, ephemeral, engine, mic, hotkey)
@@ -1494,10 +1499,9 @@ extension UILifecycleTests {
     }
 
     @MainActor @Test func settingsRebindsFnAfterReturningFromSystemSettings() {
-        let (model, ephemeral, _, _, hotkey) = makeIsolatedModel()
-        defer { ephemeral.cleanup() }
         let permission = FakeModifierMonitoringPermissionProvider()
-        hotkey.fnPermission = permission
+        let (model, ephemeral, _, _, hotkey) = makeIsolatedModel(fnPermission: permission)
+        defer { ephemeral.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
         defer { window.orderOut(nil) }
@@ -1508,13 +1512,50 @@ extension UILifecycleTests {
         ]
         for transition in transitions {
             permission.authorized = false
-            model.setHotkeyBinding(.fn)
+            model.refreshFnPermission()
+            #expect(!model.fnAuthorized)
             #expect(!model.hotkeyRegistered && model.hotkeyConflict == .permissionRequired)
             permission.authorized = true
             transition()
+            #expect(model.fnAuthorized && permission.opens == 0)
             #expect(model.hotkeyRegistered && model.hotkeyConflict == nil)
             #expect(hotkey.registeredBindings.last == .fn)
             #expect(model.lastErrorMessage == nil)
+        }
+    }
+
+    @MainActor @Test func recorderAllowsFieldAndWarningClicksAndForwardsOutsideClick() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 120),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        final class ClickTarget: NSView {
+            var clicked = false
+            override func mouseDown(with event: NSEvent) { clicked = true }
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        }
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        let root = try #require(window.contentView)
+        let outside = ClickTarget(frame: NSRect(x: 200, y: 0, width: 80, height: 40))
+        root.addSubview(outside)
+        let field = NSView(frame: NSRect(x: 0, y: 0, width: 80, height: 40))
+        let actions = NSView(frame: NSRect(x: 100, y: 0, width: 80, height: 40))
+        root.addSubview(field)
+        root.addSubview(actions)
+        let monitor = HotkeyRecorderMonitor()
+        monitor.field = field
+        monitor.warningActions = actions
+        var cancelled = false
+        monitor.start(onKeyDown: { _ in }, onModifiers: { _ in }, onCancel: { cancelled = true })
+        defer { monitor.stop() }
+        for x in [20, 120, 220] {
+            let event = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: NSPoint(x: x, y: 20), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            NSApplication.shared.sendEvent(event)
+            #expect(cancelled == (x == 220))
+            #expect(outside.clicked == (x == 220))
         }
     }
 

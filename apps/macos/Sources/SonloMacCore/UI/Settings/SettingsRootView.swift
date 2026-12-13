@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsRootView: View {
     let model: AppModel
     let openAPIKeyWindow: () -> Void
+    @FocusState private var focusedSection: SettingsSection?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -48,6 +49,7 @@ struct SettingsRootView: View {
                 let selected = model.selectedSection == section
                 Button {
                     model.selectedSection = section
+                    focusedSection = section
                 } label: {
                     HStack(spacing: 9) {
                         Image(systemName: section.symbolName)
@@ -65,6 +67,7 @@ struct SettingsRootView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focused($focusedSection, equals: section)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
             Spacer()

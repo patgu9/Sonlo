@@ -263,6 +263,7 @@ struct UILifecycleTests {
             backing: .buffered,
             defer: false
         )
+        scratchWindow.isReleasedWhenClosed = false
         defer { scratchWindow.close() }
 
         let searchField = NSTextField(frame: NSRect(x: 10, y: 60, width: 280, height: 24))

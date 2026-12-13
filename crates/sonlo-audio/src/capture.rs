@@ -666,6 +666,113 @@ mod tests {
         ));
     }
 
+    /// [TC-AUD-063] Exact selection matches only the exact qualified mic and never falls back when offline.
+    #[test]
+    fn physical_mic_exact_selection_rejects_prefix_and_offline_fallback() {
+        let manifest = load_device_manifest().expect("valid manifest fixture");
+        let self_mic = input(
+            &manifest.main_device_uid,
+            &manifest.visible_device_name,
+            false,
+        );
+        let usb_pro = input("usb-pro", "USB Mic Pro", true);
+        let usb = input("usb", "USB Mic", false);
+
+        let qualified =
+            qualify_input_devices(&[self_mic.clone(), usb_pro.clone(), usb.clone()], &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::ExactName("USB Mic".into()))
+            ),
+            Ok(&usb)
+        );
+        assert!(matches!(
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::ExactName("usb mic".into()))
+            ),
+            Err(SonloError::Audio(_))
+        ));
+
+        let offline = qualify_input_devices(&[self_mic, usb_pro], &manifest);
+        let Err(SonloError::Audio(message)) = select_qualified_physical_mic(
+            &offline,
+            Some(&MicSelector::ExactName("USB Mic".into())),
+        ) else {
+            panic!("offline exact mic must fail instead of selecting a prefix match or default");
+        };
+        assert!(message.contains("USB Mic Pro"));
+        assert!(!message.contains(&manifest.hidden_writer_name));
+
+        assert!(matches!(
+            select_qualified_physical_mic(
+                &offline,
+                Some(&MicSelector::ExactName(
+                    manifest.visible_device_name.clone()
+                )),
+            ),
+            Err(SonloError::Audio(_))
+        ));
+    }
+
+    /// [TC-AUD-064] Exact selection rejects duplicate qualified names instead of picking arbitrarily.
+    #[test]
+    fn physical_mic_exact_selection_rejects_duplicate_qualified_names() {
+        let manifest = load_device_manifest().expect("valid manifest fixture");
+        let first = input("usb-1", "USB Mic", true);
+        let second = input("usb-2", "USB Mic", false);
+        let builtin = input("builtin", "Built-in Mic", false);
+
+        let duplicate = qualify_input_devices(&[first.clone(), second, builtin.clone()], &manifest);
+        assert!(matches!(
+            select_qualified_physical_mic(
+                &duplicate,
+                Some(&MicSelector::ExactName("USB Mic".into()))
+            ),
+            Err(SonloError::Audio(_))
+        ));
+        assert_eq!(
+            select_qualified_physical_mic(
+                &duplicate,
+                Some(&MicSelector::ExactName("Built-in Mic".into())),
+            ),
+            Ok(&builtin)
+        );
+
+        let unique = qualify_input_devices(&[first.clone(), builtin], &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(&unique, Some(&MicSelector::ExactName("USB Mic".into()))),
+            Ok(&first)
+        );
+    }
+
+    /// [TC-AUD-065] Partial CLI selection preserves case-insensitive substring matching.
+    #[test]
+    fn physical_mic_partial_selection_preserves_substring_matching() {
+        let manifest = load_device_manifest().expect("valid manifest fixture");
+        let usb_pro = input("usb-pro", "USB Mic Pro", false);
+        let usb = input("usb", "USB Mic", false);
+
+        let qualified = qualify_input_devices(&[usb_pro.clone(), usb], &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::NameContains("usb mic".into())),
+            ),
+            Ok(&usb_pro)
+        );
+
+        let offline = qualify_input_devices(std::slice::from_ref(&usb_pro), &manifest);
+        assert_eq!(
+            select_qualified_physical_mic(
+                &offline,
+                Some(&MicSelector::NameContains("usb mic".into())),
+            ),
+            Ok(&usb_pro)
+        );
+    }
+
     /// [TC-AUD-058] VPIO capture gate keeps `MuteOutput` disabled across startup and transitions.
     #[cfg(target_os = "macos")]
     #[test]

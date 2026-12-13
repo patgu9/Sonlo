@@ -1,6 +1,31 @@
 import Foundation
 @testable import SonloMacCore
 
+final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedKey: String?
+
+    init(initialKey: String? = nil) {
+        self.storedKey = initialKey
+    }
+
+    func saveAPIKey(_ apiKey: String) throws {
+        lock.withLock { storedKey = apiKey }
+    }
+
+    func loadAPIKey() throws -> String? {
+        lock.withLock { storedKey }
+    }
+
+    func deleteAPIKey() throws {
+        lock.withLock { storedKey = nil }
+    }
+
+    func hasAPIKey() -> Bool {
+        lock.withLock { !(storedKey ?? "").isEmpty }
+    }
+}
+
 final class FakeMicrophonePermissionProvider: MicrophonePermissionProviding, @unchecked Sendable {
     private let lock = NSLock()
     var state: MicrophoneAuthorizationState

@@ -13,7 +13,7 @@ public protocol KeychainStoring: Sendable {
     func hasAPIKey() -> Bool
 }
 
-public final class SystemKeychainStore: KeychainStoring, @unchecked Sendable {
+public final class SystemKeychainStore: KeychainStoring {
     public let service: String
     public let account: String
 
@@ -92,30 +92,5 @@ public final class SystemKeychainStore: KeychainStoring, @unchecked Sendable {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         return status == errSecSuccess
-    }
-}
-
-public final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedKey: String?
-
-    public init(initialKey: String? = nil) {
-        self.storedKey = initialKey
-    }
-
-    public func saveAPIKey(_ apiKey: String) throws {
-        lock.withLock { storedKey = apiKey }
-    }
-
-    public func loadAPIKey() throws -> String? {
-        lock.withLock { storedKey }
-    }
-
-    public func deleteAPIKey() throws {
-        lock.withLock { storedKey = nil }
-    }
-
-    public func hasAPIKey() -> Bool {
-        lock.withLock { !(storedKey ?? "").isEmpty }
     }
 }

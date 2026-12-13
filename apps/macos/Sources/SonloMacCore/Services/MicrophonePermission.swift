@@ -28,7 +28,7 @@ public protocol MicrophonePermissionProviding: Sendable {
     func openSystemSettings()
 }
 
-public final class SystemMicrophonePermissionProvider: MicrophonePermissionProviding, @unchecked Sendable {
+public final class SystemMicrophonePermissionProvider: MicrophonePermissionProviding {
     public init() {}
 
     public func authorizationState() -> MicrophoneAuthorizationState {

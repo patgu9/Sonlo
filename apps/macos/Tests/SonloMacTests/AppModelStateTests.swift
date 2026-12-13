@@ -18,6 +18,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
             microphonePermissionProvider: mic,
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -41,6 +42,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -107,6 +109,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -160,6 +163,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -191,6 +195,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: nil),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -204,6 +209,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .denied),
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -225,6 +231,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -279,6 +286,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -351,6 +359,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -386,6 +395,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -448,6 +458,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -492,6 +503,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -572,6 +584,7 @@ struct AppModelStateTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -627,6 +640,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -667,6 +681,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -726,6 +741,7 @@ struct AppModelStateTests {
             keychainStore: InMemoryKeychainStore(initialKey: "valid-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine,
             lingerTimerScheduler: lingerScheduler
         )
@@ -880,5 +896,113 @@ struct AppModelStateTests {
         text.unicodeScalars.contains { scalar in
             (0x4E00 ... 0x9FFF).contains(scalar.value)
         }
+    }
+}
+
+extension AppModelStateTests {
+    @MainActor @Test func recordingSuspendsHeldShortcutAndRestoresItWithoutStoppingSession() throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            engineClient: engine
+        )
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        hotkey.simulatePress()
+        model.beginHotkeyRecording()
+        #expect(session.commands() == [.down, .up])
+        #expect(model.isSessionRunning && model.hotkeyRegistered)
+        #expect(!model.isPTTPressed)
+        #expect(hotkey.unregisterCount == 1)
+        hotkey.simulatePress()
+        #expect(!model.isPTTPressed)
+        model.updateRecordingModifierSymbols(["⌃"])
+        #expect(model.hotkeyRecordingStatus == .listening(liveModifierSymbols: ["⌃"]))
+        model.cancelHotkeyRecording()
+        #expect(!model.isRecordingHotkey)
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed)
+        model.beginHotkeyRecording()
+        model.handleSystemSafetyEvent(.screenLocked)
+        #expect(!model.isRecordingHotkey && !model.isSessionRunning)
+        #expect(session.commands().last == .lock)
+        model.beginHotkeyRecording()
+        model.handleSystemSafetyEvent(.appWillTerminate)
+        #expect(!model.hotkeyRegistered && !model.isRecordingHotkey)
+    }
+
+    @MainActor @Test func recordingCommitsOnlyAfterValidationConfirmationAndRegistration() {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+        let store = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let hotkey = FakeHotkeyController()
+        let checker = FakeHotkeyConflictChecker()
+        let model = AppModel(
+            settingsStore: store,
+            keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            hotkeyConflictChecker: checker,
+            engineClient: FakeEngineClient()
+        )
+        let candidate = HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)
+        let old = HotkeyPreset.optionSpace.binding
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(.init(keyCode: 56, carbonModifiers: 512))
+        #expect(model.hotkeyRecordingStatus == .listening(liveModifierSymbols: []))
+        model.handleRecordedKeyCandidate(.init(keyCode: 0, carbonModifiers: 0))
+        if case .validationError = model.hotkeyRecordingStatus {} else { Issue.record("Expected validation error") }
+        let blocked = HotkeyConflict(kind: .appShortcut(menuTitle: "菜单"), severity: .blocking, message: "冲突")
+        checker.conflicts[candidate] = blocked
+        model.handleRecordedKeyCandidate(candidate)
+        #expect(model.hotkeyRecordingStatus == .blockingConflict(candidate: candidate, conflict: blocked))
+        #expect(model.hotkeyBinding == old && store.load().hotkeyBinding == old)
+        model.retryHotkeyRecording()
+        #expect(model.hotkeyRecordingStatus == .listening(liveModifierSymbols: []))
+        let warning = HotkeyConflict(kind: .systemSymbolicHotKey(actionName: nil), severity: .warning, message: "系统")
+        checker.conflicts[candidate] = warning
+        model.handleRecordedKeyCandidate(candidate)
+        #expect(model.hotkeyRecordingStatus == .pendingWarningConfirmation(candidate: candidate, conflict: warning))
+        #expect(store.load().hotkeyBinding == old)
+        hotkey.shouldSucceed = false
+        model.confirmPendingHotkeyWarning()
+        #expect(model.hotkeyRecordingStatus == .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: -9878)))
+        #expect(model.hotkeyBinding == old && store.load().hotkeyBinding == old)
+        hotkey.shouldSucceed = true
+        model.cancelHotkeyRecording()
+        #expect(model.hotkeyRegistered && model.hotkeyBinding == old)
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(candidate)
+        model.confirmPendingHotkeyWarning()
+        #expect(model.hotkeyBinding == candidate && store.load().hotkeyBinding == candidate)
+        #expect(model.hotkeyConflict == warning && model.canStartSession)
+        #expect(!model.isRecordingHotkey)
+        model.beginHotkeyRecording()
+        hotkey.shouldSucceed = false
+        model.handleRecordedKeyCandidate(HotkeyPreset.f5.binding)
+        #expect(model.hotkeyRecordingStatus == .blockingConflict(candidate: HotkeyPreset.f5.binding, conflict: .registrationFailed(osStatus: -9878)))
+        #expect(store.load().hotkeyBinding == candidate)
+        hotkey.shouldSucceed = true
+        model.cancelHotkeyRecording()
+        #expect(model.hotkeyRegistered && model.hotkeyBinding == candidate)
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(HotkeyPreset.f5.binding)
+        #expect(model.hotkeyPreset == .f5 && model.hotkeyConflict == nil)
+        #expect(store.load().hotkeyPreset == .f5 && !model.isRecordingHotkey)
+        hotkey.shouldSucceed = false
+        model.setHotkeyPreset(.controlSpace)
+        model.refreshHotkeyConflicts()
+        #expect(model.hotkeyConflict?.kind == .registrationFailed(osStatus: -9878))
+        #expect(!model.canStartSession)
+        hotkey.shouldSucceed = true
+        model.recheckAndRebindHotkey()
+        #expect(model.canStartSession && model.lastErrorMessage == nil && model.hotkeyConflict == nil)
     }
 }

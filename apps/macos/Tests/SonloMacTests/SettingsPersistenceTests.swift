@@ -20,6 +20,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: engine
         )
 
@@ -47,6 +48,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: FakeEngineClient()
         )
 
@@ -75,6 +77,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: FakeEngineClient()
         )
 
@@ -87,6 +90,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: reloadedEngine
         )
 
@@ -105,6 +109,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: blankEngine
         )
 
@@ -135,6 +140,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: FakeEngineClient()
         )
 
@@ -150,6 +156,7 @@ struct SettingsPersistenceTests {
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
             engineClient: FakeEngineClient()
         )
         #expect(reloaded.hideHUDWhenIdle == true)
@@ -157,5 +164,35 @@ struct SettingsPersistenceTests {
         reloaded.setHideHUDWhenIdle(false)
         #expect(reloaded.hideHUDWhenIdle == false)
         #expect(settingsStore.load().hideHUDWhenIdle == false)
+    }
+}
+
+extension SettingsPersistenceTests {
+    @MainActor @Test func customBindingMigratesAndFallsBackToLegacyPreset() throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+        let defaults = ephemeral.defaults
+        let store = UserDefaultsSettingsStore(userDefaults: defaults)
+        let legacy = "sonlo.settings.hotkeyPreset"
+        let custom = "sonlo.settings.customHotkey"
+        defaults.set("controlSpace", forKey: legacy)
+        #expect(store.load().hotkeyBinding == HotkeyPreset.controlSpace.binding)
+        defaults.set(Data("broken".utf8), forKey: custom)
+        #expect(store.load().hotkeyBinding == HotkeyPreset.controlSpace.binding)
+        defaults.set(try JSONEncoder().encode(HotkeyBinding(keyCode: 0, carbonModifiers: 0)), forKey: custom)
+        #expect(store.load().hotkeyBinding == HotkeyPreset.controlSpace.binding)
+        let binding = HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)
+        store.save(PersistedSettings(hotkeyBinding: binding))
+        #expect(defaults.object(forKey: legacy) == nil)
+        #expect(defaults.data(forKey: custom) != nil)
+        defaults.set("f5", forKey: legacy)
+        #expect(store.load().hotkeyBinding == binding)
+        #expect(store.load().hotkeyPreset == nil)
+        defaults.set(try JSONEncoder().encode(HotkeyPreset.optionCommandSpace.binding), forKey: custom)
+        let restored = store.load()
+        #expect(restored.hotkeyPreset == .optionCommandSpace)
+        store.save(restored)
+        #expect(defaults.object(forKey: custom) == nil)
+        #expect(defaults.string(forKey: legacy) == "optionCommandSpace")
     }
 }

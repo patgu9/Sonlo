@@ -10,7 +10,8 @@ struct UILifecycleTests {
         apiKey: String? = "test-key",
         store: InMemoryKeychainStore? = nil,
         micState: MicrophoneAuthorizationState = .authorized,
-        hotkeySucceeds: Bool = true
+        hotkeySucceeds: Bool = true,
+        checker: FakeHotkeyConflictChecker = FakeHotkeyConflictChecker()
     ) -> (AppModel, EphemeralUserDefaults, FakeEngineClient, FakeMicrophonePermissionProvider, FakeHotkeyController) {
         let ephemeral = EphemeralUserDefaults()
         let engine = FakeEngineClient()
@@ -22,6 +23,7 @@ struct UILifecycleTests {
             keychainStore: store ?? InMemoryKeychainStore(initialKey: apiKey),
             microphonePermissionProvider: mic,
             hotkeyController: hotkey,
+            hotkeyConflictChecker: checker,
             engineClient: engine
         )
         return (model, ephemeral, engine, mic, hotkey)
@@ -1385,5 +1387,82 @@ struct UILifecycleTests {
             return nil
         }
         #expect(fallbackSummaries == [SessionFailureMapper.chineseMessage(forSafeCode: "upstream_error")])
+    }
+}
+
+extension UILifecycleTests {
+    @MainActor @Test func settingsRefreshWarningsAndCancelRecordingAcrossWindowTransitions() {
+        let checker = FakeHotkeyConflictChecker()
+        let (model, ephemeral, _, _, _) = makeIsolatedModel(checker: checker)
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let warning = HotkeyConflict(kind: .systemSymbolicHotKey(actionName: nil), severity: .warning, message: "冲突")
+        checker.conflicts[model.hotkeyBinding] = warning
+        let window = controller.openSettings(section: .general)
+        defer { window.orderOut(nil) }
+        #expect(model.hotkeyConflict == warning && model.presetConflicts[.optionSpace] == warning)
+        checker.conflicts.removeAll()
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        #expect(model.hotkeyConflict == nil && model.presetConflicts.isEmpty)
+        checker.conflicts[model.hotkeyBinding] = warning
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        #expect(model.hotkeyConflict == warning)
+        model.beginHotkeyRecording()
+        #expect(model.isRecordingHotkey)
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+        #expect(!model.isRecordingHotkey)
+        model.beginHotkeyRecording()
+        model.selectedSection = .general
+        #expect(model.isRecordingHotkey)
+        checker.conflicts.removeAll()
+        model.selectedSection = .audio
+        #expect(model.selectedSection == .audio && !model.isRecordingHotkey)
+        #expect(model.hotkeyRegistered && model.hotkeyConflict == nil)
+
+        model.selectedSection = .general
+        let editor = controller.openAPIKeyWindow()
+        model.beginHotkeyRecording()
+        checker.conflicts[model.hotkeyBinding] = warning
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: editor))
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: editor))
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: editor))
+        #expect(model.isRecordingHotkey && model.hotkeyConflict == nil)
+        editor.close()
+        #expect(model.isRecordingHotkey && model.hotkeyConflict == nil)
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+        #expect(!model.isRecordingHotkey)
+    }
+}
+
+extension UILifecycleTests {
+    @MainActor @Test func cancellingRecordingWhileUnboundKeepsErrorBannerHidden() {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel(hotkeySucceeds: false)
+        defer { ephemeral.cleanup() }
+        #expect(!model.hotkeyRegistered && model.lastErrorMessage == nil)
+        model.beginHotkeyRecording()
+        #expect(model.isRecordingHotkey)
+        model.cancelHotkeyRecording()
+        #expect(!model.isRecordingHotkey && !model.hotkeyRegistered)
+        #expect(model.hotkeyConflict?.kind == .registrationFailed(osStatus: -9878))
+        #expect(model.lastErrorMessage == nil)
+    }
+
+    @MainActor @Test func recorderMonitorCapturesKeysAndBareEscapeOnlyWhileActive() throws {
+        let monitor = HotkeyRecorderMonitor()
+        defer { monitor.stop() }
+        var captured: [HotkeyBinding] = []
+        var cancelled = false
+        monitor.start(onKeyDown: { captured.append($0) }, onModifiers: { _ in }, onCancel: { cancelled = true })
+        let event = try makeKeyEvent(characters: "k", modifiers: [.control, .shift], keyCode: 40)
+        NSApplication.shared.sendEvent(event)
+        #expect(captured == [HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)])
+        NSApplication.shared.sendEvent(try makeKeyEvent(characters: "\u{1b}", modifiers: .option, keyCode: 53))
+        #expect(!cancelled)
+        #expect(captured.last == HotkeyBinding(keyCode: 53, carbonModifiers: 0x800))
+        NSApplication.shared.sendEvent(try makeKeyEvent(characters: "\u{1b}", modifiers: [], keyCode: 53))
+        #expect(cancelled)
+        monitor.stop()
+        NSApplication.shared.sendEvent(event)
+        #expect(captured.count == 2)
     }
 }

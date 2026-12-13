@@ -39,6 +39,7 @@ final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
     @MainActor private(set) var registeredPresets: [HotkeyPreset] = []
     @MainActor private(set) var unregisterCount: Int = 0
     @MainActor var shouldSucceed: Bool = true
+    @MainActor var onBeforeRegister: (@MainActor (HotkeyPreset) -> Void)?
     @MainActor private var onPressed: (@MainActor () -> Void)?
     @MainActor private var onReleased: (@MainActor () -> Void)?
 
@@ -48,6 +49,10 @@ final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
         onPressed: @escaping @MainActor () -> Void,
         onReleased: @escaping @MainActor () -> Void
     ) -> Bool {
+        onBeforeRegister?(preset)
+        if self.onPressed != nil || self.onReleased != nil {
+            unregister()
+        }
         guard shouldSucceed else { return false }
         registeredPresets.append(preset)
         self.onPressed = onPressed
@@ -101,6 +106,7 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
     private let lock = NSLock()
     private(set) var sentCommands: [EngineCommand] = []
     private(set) var terminateCount: Int = 0
+    private var sendErrorProvider: (@Sendable (EngineCommand) -> Error?)?
     private let notificationHandler: @Sendable (UUID, EngineSessionNotification) -> Void
 
     init(
@@ -111,8 +117,21 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
         self.notificationHandler = notificationHandler
     }
 
+    func setSendErrorProvider(_ provider: (@Sendable (EngineCommand) -> Error?)?) {
+        lock.withLock { sendErrorProvider = provider }
+    }
+
     func send(_ command: EngineCommand) throws {
-        lock.withLock { sentCommands.append(command) }
+        let error = lock.withLock { () -> Error? in
+            if let error = sendErrorProvider?(command) {
+                return error
+            }
+            sentCommands.append(command)
+            return nil
+        }
+        if let error {
+            throw error
+        }
     }
 
     func terminate() {
@@ -121,6 +140,10 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
 
     func commands() -> [EngineCommand] {
         lock.withLock { sentCommands }
+    }
+
+    func terminationCount() -> Int {
+        lock.withLock { terminateCount }
     }
 
     func emit(_ notification: EngineSessionNotification) {

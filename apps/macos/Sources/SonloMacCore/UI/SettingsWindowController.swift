@@ -102,7 +102,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         let hostingView = NSHostingView(rootView: SettingsRootView(model: model) { [weak self] in
             self?.openAPIKeyWindow()
         })
-        hostingView.sizingOptions = []
+        hostingView.safeAreaRegions = []
+        hostingView.sizingOptions = [.minSize]
         let created = NSWindow(
             contentRect: NSRect(
                 x: 0,

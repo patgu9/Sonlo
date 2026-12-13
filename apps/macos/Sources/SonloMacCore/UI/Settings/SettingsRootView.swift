@@ -35,6 +35,10 @@ struct SettingsRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
         }
+        .frame(
+            minWidth: SonloDesignTokens.settingsMinWidth,
+            minHeight: SonloDesignTokens.settingsMinHeight
+        )
         .ignoresSafeArea(.container, edges: .top)
     }
 

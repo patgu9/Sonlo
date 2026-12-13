@@ -1,0 +1,198 @@
+import Foundation
+@testable import SonloMacCore
+
+final class FakeMicrophonePermissionProvider: MicrophonePermissionProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    var state: MicrophoneAuthorizationState
+    var grantOnRequest: Bool
+    private(set) var requestCallCount: Int = 0
+    private(set) var openSettingsCallCount: Int = 0
+
+    init(state: MicrophoneAuthorizationState = .authorized, grantOnRequest: Bool = true) {
+        self.state = state
+        self.grantOnRequest = grantOnRequest
+    }
+
+    func authorizationState() -> MicrophoneAuthorizationState {
+        lock.withLock { state }
+    }
+
+    func requestAccess() async -> Bool {
+        lock.withLock {
+            requestCallCount += 1
+            if grantOnRequest {
+                state = .authorized
+                return true
+            } else {
+                state = .denied
+                return false
+            }
+        }
+    }
+
+    func openSystemSettings() {
+        lock.withLock { openSettingsCallCount += 1 }
+    }
+}
+
+final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
+    @MainActor private(set) var registeredPresets: [HotkeyPreset] = []
+    @MainActor private(set) var unregisterCount: Int = 0
+    @MainActor var shouldSucceed: Bool = true
+    @MainActor private var onPressed: (@MainActor () -> Void)?
+    @MainActor private var onReleased: (@MainActor () -> Void)?
+
+    @MainActor
+    func register(
+        preset: HotkeyPreset,
+        onPressed: @escaping @MainActor () -> Void,
+        onReleased: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard shouldSucceed else { return false }
+        registeredPresets.append(preset)
+        self.onPressed = onPressed
+        self.onReleased = onReleased
+        return true
+    }
+
+    @MainActor
+    func unregister() {
+        unregisterCount += 1
+        onPressed = nil
+        onReleased = nil
+    }
+
+    @MainActor
+    func simulatePress() {
+        onPressed?()
+    }
+
+    @MainActor
+    func simulateRelease() {
+        onReleased?()
+    }
+}
+
+final class FakeLifecycleMonitor: SystemLifecycleMonitoring {
+    @MainActor private var handler: (@MainActor (SystemSafetyEvent) -> Void)?
+    @MainActor private(set) var started: Bool = false
+    @MainActor private(set) var stopped: Bool = false
+
+    @MainActor
+    func start(handler: @escaping @MainActor (SystemSafetyEvent) -> Void) {
+        started = true
+        self.handler = handler
+    }
+
+    @MainActor
+    func stop() {
+        stopped = true
+        handler = nil
+    }
+
+    @MainActor
+    func emit(_ event: SystemSafetyEvent) {
+        handler?(event)
+    }
+}
+
+final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable {
+    let sessionID: UUID
+    private let lock = NSLock()
+    private(set) var sentCommands: [EngineCommand] = []
+    private(set) var terminateCount: Int = 0
+    private let notificationHandler: @Sendable (UUID, EngineSessionNotification) -> Void
+
+    init(
+        sessionID: UUID = UUID(),
+        notificationHandler: @escaping @Sendable (UUID, EngineSessionNotification) -> Void
+    ) {
+        self.sessionID = sessionID
+        self.notificationHandler = notificationHandler
+    }
+
+    func send(_ command: EngineCommand) throws {
+        lock.withLock { sentCommands.append(command) }
+    }
+
+    func terminate() {
+        lock.withLock { terminateCount += 1 }
+    }
+
+    func commands() -> [EngineCommand] {
+        lock.withLock { sentCommands }
+    }
+
+    func emit(_ notification: EngineSessionNotification) {
+        notificationHandler(sessionID, notification)
+    }
+}
+
+final class FakeEngineClient: EngineClientControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    var devicesResult: Result<FfiDeviceSnapshot, Error>
+    var startError: Error?
+    private(set) var queryDevicesCallCount: Int = 0
+    private(set) var startedConfigurations: [EngineSessionConfiguration] = []
+    private(set) var sessions: [FakeEngineSessionHandle] = []
+
+    init(
+        snapshot: FfiDeviceSnapshot = FfiDeviceSnapshot(
+            platform: .macOs,
+            physicalMics: [
+                FfiAudioDevice(uid: "mic-1", name: "MacBook Pro Microphone", isDefault: true),
+                FfiAudioDevice(uid: "mic-2", name: "USB Studio Mic", isDefault: false),
+            ],
+            virtualMicReady: true,
+            defaultMicLoopback: false,
+            outputRoute: .headphones,
+            aecCapability: .macOsVoiceProcessingIo
+        )
+    ) {
+        self.devicesResult = .success(snapshot)
+    }
+
+    func queryDevices() async throws -> FfiDeviceSnapshot {
+        let result = lock.withLock { () -> Result<FfiDeviceSnapshot, Error> in
+            queryDevicesCallCount += 1
+            return devicesResult
+        }
+        return try result.get()
+    }
+
+    func startSession(
+        configuration: EngineSessionConfiguration,
+        onNotification: @escaping @Sendable (UUID, EngineSessionNotification) -> Void
+    ) throws -> any EngineSessionHandling {
+        try lock.withLock {
+            if let startError {
+                throw startError
+            }
+            startedConfigurations.append(configuration)
+            let handle = FakeEngineSessionHandle(notificationHandler: onNotification)
+            sessions.append(handle)
+            return handle
+        }
+    }
+
+    func snapshotState() -> (queryCount: Int, configs: [EngineSessionConfiguration], sessions: [FakeEngineSessionHandle]) {
+        lock.withLock { (queryDevicesCallCount, startedConfigurations, sessions) }
+    }
+}
+
+struct EphemeralUserDefaults {
+    let suiteName: String
+    let defaults: UserDefaults
+
+    init() {
+        let suite = "dev.sonlo.macos.tests.\(UUID().uuidString)"
+        self.suiteName = suite
+        let ud = UserDefaults(suiteName: suite)!
+        ud.removePersistentDomain(forName: suite)
+        self.defaults = ud
+    }
+
+    func cleanup() {
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+}

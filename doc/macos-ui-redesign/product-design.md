@@ -27,7 +27,7 @@ When a Sonlo macOS user opens the app to set up or join a live multilingual meet
 
 ### Value over alternatives
 
-Compared with the earlier four-page dashboard or a dense custom popover card, pairing a minimalist native macOS menu bar dropdown (exposing only daily meeting controls and device/language submenus) with a compact three-page native Settings window and adaptive Floating HUD removes duplicate controls, eliminates custom popover focus quirks, shortens first-time setup to one guided path, and gives macOS users native system styling across Light and Dark appearances.
+Compared with the earlier four-page dashboard or a dense custom popover card, pairing a minimalist native macOS menu bar dropdown (exposing only daily meeting controls and device, language and translation submenus) with a compact three-page native Settings window and adaptive Floating HUD removes duplicate controls, eliminates custom popover focus quirks, shortens first-time setup to one guided path, and gives macOS users native system styling across Light and Dark appearances.
 
 ## Solution design
 
@@ -98,7 +98,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 
 > To start or stop live translation and switch input microphone or target language quickly during a meeting without visual clutter,
 > as a macOS Sonlo user,
-> I want a minimalist native macOS menu bar dropdown with cascading device and language submenus.
+> I want a minimalist native macOS menu bar dropdown with cascading device, language and translation submenus.
 
 - **Related success criteria.** `SC1`, `SC2`, `SC5`
 - **Boundaries and dependencies.** Requires quiet startup (menu bar only), Settings page routing, and exact physical microphone name preservation. Uses native `NSStatusItem.menu` (`NSMenu`) with `NSMenuDelegate`.
@@ -113,7 +113,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **F1-AC9.** Group 2 includes a cascading **输入麦克风** submenu (`>`) whose root title displays the active microphone: the selected physical microphone name verbatim (appending `（离线）` when absent from the loaded snapshot), or `<defaultMicName>（默认）` when following system default and a default physical mic is known, or `跟随系统默认麦克风` before a snapshot loads. The submenu lists `跟随系统默认麦克风`, all detected physical microphones (exact verbatim names preserved, default tagged `（默认）`, active selection marked `.on`), an offline item if a saved device is unplugged, a separator, and **刷新设备列表**. Selecting a device updates `selectedInputDeviceName` and persists it; if a session is running and audio config now differs (`needsSessionRestartForAudioChange == true`), Group 1 exposes an actionable **重启会话以生效** item.
 - **F1-AC10.** The native menu follows a 3-group layout with separators:
   - Group 1: **打开 Sonlo…** (`⌘,`, opens reusable Settings window), **启动翻译会话** / **停止翻译会话**, plus conditional attention items only when needed (**重启会话以生效**, missing prerequisite items, or a concise clickable error/degraded notice opening Settings).
-  - Group 2: **输入麦克风** submenu (`>`) and **目标语言** submenu (`>`). The menu omits `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, and live transcript previews.
+  - Group 2 includes **输入麦克风**, **目标语言** and **翻译服务** submenus. **翻译服务** lists enabled models, checks the default and opens **模型** through **管理模型…**. The menu omits `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, and live transcript previews.
   - Group 3: **检查更新…** (invokes a mocked update-check handler presenting a non-destructive up-to-date notice, with no version label row) and **退出 Sonlo** (`⌘Q`, runs synchronous safety teardown `.appWillTerminate` before terminating).
 
 #### Key examples
@@ -129,7 +129,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | F1-E9: Footer quit safety | F1-AC10 | Session running with `isPTTPressed == true` | User triggers **退出 Sonlo** (`⌘Q`) | Safety teardown sends `lock` command to engine, unregisters hotkey, hides HUD, and invokes application termination. |
 | F1-E10: Microphone submenu verbatim switch & restart item | F1-AC9 | Session running; device snapshot contains `"  USB Mic  "` | User selects `"  USB Mic  "` in microphone submenu | `selectedInputDeviceName` persists verbatim as `"  USB Mic  "`; menu root title shows `"  USB Mic  "`; Group 1 exposes **重启会话以生效** which restarts the running session. |
 | F1-E11: Mock check for updates without version row | F1-AC10 | Ready idle menu | User inspects Group 3 and triggers **检查更新…** | No version number row exists in the menu; mocked update-check callback is invoked once without starting a session or opening Settings. |
-| F1-E12: Minimalist menu excludes Settings-only controls | F1-AC10 | Ready idle menu with all prerequisites met | User inspects top-level menu items | Menu contains only the 3 clean groups (`打开 Sonlo…`, `启动翻译会话`, separator, microphone submenu, language submenu, separator, `检查更新…`, `退出 Sonlo`) with zero toggle switches, zero keycaps, and zero transcript rows. |
+| F1-E12: Minimalist menu excludes Settings-only controls | F1-AC10 | Ready idle menu with all prerequisites met | User inspects top-level menu items | Menu contains only the 3 clean groups (`打开 Sonlo…`, `启动翻译会话`, separator, microphone, language and translation service submenus, separator, `检查更新…`, `退出 Sonlo`) with zero toggle switches, zero keycaps, and zero transcript rows. |
 
 ---
 
@@ -150,8 +150,10 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **F2-AC2.** Opening or deminiaturizing the Settings window refreshes microphone permission status (read-only) and triggers a non-blocking device snapshot query. Closing the window hides it without releasing reuse and clears any unsaved API key draft.
 - **F2-AC3.** The `通用` page uses native grouped form rows for: (a) Push-to-talk hotkey preset selection with keycap preview and conflict warning when the hotkey is unbound; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (default `false`).
 - **F2-AC4.** The `音频` page uses native grouped form rows for: (a) Microphone permission status with **请求权限** (only when not yet determined), **打开系统设置** (when denied or restricted), and refresh button; (b) Input microphone picker (`跟随系统默认麦克风`, all physical mics with exact name preservation, offline label for missing saved device) plus loopback warning when the system default input is a virtual device; (c) `扬声器监听` toggle plus current output route and echo cancellation status; (d) inline **重启会话以生效** prompt when input mic or speaker monitor changed during a running session; and (e) `Sonlo Virtual Mic` status, refresh check, **打开音频 MIDI 设置**, and a collapsible setup guide disclosure shown when virtual mic is not ready.
-- **F2-AC5.** The `模型` page (internal route `.apiKey`) lists Google Gemini Live, Keychain status, privacy and usage costs. Show **删除已存密钥** only for a stored key. **添加密钥…** and **替换密钥…** open or focus one separate, closable window with a secure field. Never display the stored key. Disable **保存到钥匙串** for blank or whitespace-only input. A failed write shows an error in the editor and keeps the draft for retry, including during replacement. Success, Cancel, Esc or closing either window clears the draft and closes the editor.
+- **F2-AC5.** The `模型` page (internal route `.apiKey`) lists Gemini Live and Gemini Live Translate in separate rows with one shared Google key, Keychain status, privacy and usage costs. Show **删除已存密钥** only for a stored key. **添加密钥…** and **替换密钥…** open or focus one separate, closable window with a secure field. Never display the stored key. Disable **保存到钥匙串** for blank or whitespace-only input. A failed write shows an error in the editor and keeps the draft for retry, including during replacement. Success, Cancel, Esc or closing either window clears the draft and closes the editor.
 - **F2-AC6.** Standard Edit shortcuts (`⌘Z`, `⇧⌘Z`, `⌘X`, `⌘C`, `⌘V`, `⌘A`), App shortcuts (`⌘,`, `⌘Q`), and Window shortcuts (`⌘W`, `⌘M`) work via the app main menu and active text field responder in all text and secure inputs.
+- **F2-AC7.** Each row shows the provider, settings and an enable switch. With no key, enabling a model opens the key editor. Enable it only after a successful save. Keep the key when disabling a model.
+- **F2-AC8.** Mark one enabled model **默认** and show **设为默认** on other enabled rows. Settings and **翻译服务** save the same selection. Changing it restarts an active session once. Block changes during push-to-talk and require another default before disabling the current one.
 
 #### Key examples
 
@@ -163,6 +165,10 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | F2-E4: API key blank rejection | F2-AC5 | Gemini Live editor open; `draftAPIKey == "   "` | User inspects **保存到钥匙串** button | Button is disabled; Keychain state remains unchanged. |
 | F2-E5: API key save and draft wipe | F2-AC5 | Gemini Live editor open; `draftAPIKey == "AIza-demo-key"` | User clicks **保存到钥匙串** | Key saved to Keychain; `hasAPIKey == true`; `draftAPIKey` immediately cleared to `""`; secret text never shown on screen. |
 | F2-E6: Main menu paste in SecureField | F2-AC6 | Settings window key; `SecureField` is First Responder | User presses `⌘V` and `⌘A` | First Responder handles paste and select-all cleanly through app main menu actions. |
+| F2-E7 | F2-AC7 | No Google key | Enable Live Translate, cancel, then retry and save | Cancel leaves both off. Saving enables Live Translate. |
+| F2-E8 | F2-AC7, F2-AC8 | Both enabled, Live selected | Select Live Translate in Settings, turn off Live and reopen the app | Only Live Translate appears in the service menu and remains checked. The key remains stored. |
+| F2-E9 | F2-AC8 | Both enabled, Live selected | Hold push-to-talk and select Live Translate in the menu, then release and retry | The first attempt leaves Live running. The second restarts once and marks Live Translate as default in Settings. |
+| F2-E10 | F2-AC8 | Live selected | Try to turn off Live | Live stays enabled and selected. |
 
 ---
 

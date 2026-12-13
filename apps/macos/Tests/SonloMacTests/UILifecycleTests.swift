@@ -6,6 +6,50 @@ import Testing
 @Suite("UI Lifecycle & Window Reuse", .serialized)
 struct UILifecycleTests {
     @MainActor
+    @Test func settingsSidebarClickMovesFocusFromGeneral() async throws {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .general)
+        defer { window.close() }
+        let host = try #require(window.contentView)
+        window.display()
+
+        func focusedFrame() throws -> NSRect {
+            let focused = try #require(window.firstResponder as? NSView)
+            return focused.convert(focused.bounds, to: nil)
+        }
+
+        let general = NSPoint(x: 65, y: host.bounds.height - 70)
+        let audio = NSPoint(x: general.x, y: general.y - 40)
+        let apiKey = NSPoint(x: audio.x, y: audio.y - 40)
+        try #require(try focusedFrame().contains(general))
+
+        for (section, point) in [(SettingsSection.audio, audio), (.apiKey, apiKey)] {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+                window.sendEvent(event)
+            }
+            await Task.yield()
+            window.display()
+            #expect(model.selectedSection == section)
+            let frame = try focusedFrame()
+            #expect(frame.contains(point))
+        }
+
+        window.selectPreviousKeyView(nil)
+        window.display()
+        let previous = try focusedFrame()
+        #expect(previous.contains(audio))
+        #expect(model.selectedSection == .apiKey)
+    }
+
+    @MainActor
     private func makeIsolatedModel(
         apiKey: String? = "test-key",
         store: InMemoryKeychainStore? = nil,

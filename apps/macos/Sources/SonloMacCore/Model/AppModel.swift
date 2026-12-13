@@ -27,6 +27,7 @@ public final class AppModel {
     public var isRecordingHotkey: Bool { hotkeyRecordingStatus != .idle }
     public private(set) var hideHUDWhenIdle: Bool
     public private(set) var fnAuthorized = false
+    var showFnPermissionAlert = false
     public private(set) var hotkeyRegistered: Bool = false
     public private(set) var isCaptionLingering: Bool = false
 
@@ -308,8 +309,17 @@ public final class AppModel {
     private func canRecord(_ candidate: HotkeyBinding) -> Bool {
         guard candidate.isFnKey else { return true }
         fnAuthorized = modifierPermissionProvider.isAuthorized()
-        if !fnAuthorized { cancelHotkeyRecording() }
-        return fnAuthorized
+        guard fnAuthorized else {
+            rejectUnauthorizedFn()
+            return false
+        }
+        return true
+    }
+
+    private func rejectUnauthorizedFn() {
+        fnAuthorized = false
+        cancelHotkeyRecording()
+        showFnPermissionAlert = true
     }
 
     public func resetHotkeyToDefault() {
@@ -374,8 +384,7 @@ public final class AppModel {
     private func applyRecordedHotkey(_ candidate: HotkeyBinding, warning: HotkeyConflict?) {
         switch register(candidate) {
         case .permissionRequired:
-            fnAuthorized = false
-            cancelHotkeyRecording()
+            rejectUnauthorizedFn()
         case let .failed(status):
             hotkeyRecordingStatus = .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: status))
         case .registered:

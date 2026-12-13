@@ -50,6 +50,12 @@ struct GeneralSettingsView: View {
             }
         }
         .onAppear(perform: model.refreshFnPermission)
+        .alert("使用 Fn 需要授权", isPresented: $model.showFnPermissionAlert) {
+            Button("去授权", action: model.openHotkeyPermissionSettings)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("Sonlo 需要辅助功能权限才能在其他应用中检测 Fn 键。请在系统设置 → 隐私与安全性 → 辅助功能中启用 Sonlo。")
+        }
         .sheet(isPresented: $isShowingLanguagePicker) {
             LanguagePickerSheetView(model: model)
         }

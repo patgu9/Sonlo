@@ -215,13 +215,19 @@ private struct SimpleCommandPayload: Encodable {
     let cmd: String
 }
 
-struct StartCommandPayload: Encodable {
+struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
     let cmd: String = "start"
     let apiKey: String
     let targetLang: String
     let inputDevice: String?
     let monitorSpeakers: Bool
     let pipeline: TranslationModel?
+
+    var debugDescription: String {
+        let mic = inputDevice ?? "null"
+        let model = pipeline?.rawValue ?? "null"
+        return "StartCommandPayload(cmd: \(cmd), apiKey: <redacted>, targetLang: \(targetLang), inputDevice: \(mic), monitorSpeakers: \(monitorSpeakers), pipeline: \(model))"
+    }
 
     enum CodingKeys: String, CodingKey {
         case cmd

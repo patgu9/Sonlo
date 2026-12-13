@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugStringConvertible {
@@ -62,6 +63,8 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     private let ioQueue: DispatchQueue
     private let onNotification: @Sendable (UUID, EngineSessionNotification) -> Void
 
+    private let queueKey = DispatchSpecificKey<Void>()
+    private var stdoutSource: DispatchSourceRead?
     private var lineBuffer = JSONLineBuffer()
     private var stdinClosed = false
     private var stdoutClosed = false
@@ -88,22 +91,12 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard let self else {
-                handle.readabilityHandler = nil
-                return
-            }
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                self.ioQueue.async {
-                    self.handleStdoutEOFOnQueue()
-                }
-            } else {
-                self.ioQueue.async {
-                    self.handleStdoutChunkOnQueue(chunk)
-                }
-            }
+        ioQueue.setSpecific(key: queueKey, value: ())
+        let stdout = stdoutPipe.fileHandleForReading
+        let fd = stdout.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else {
+            throw EngineTransportError.launchFailed(String(cString: strerror(errno)))
         }
 
         process.terminationHandler = { [weak self] proc in
@@ -115,9 +108,17 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
         }
 
         do {
-            try process.run()
+            try ioQueue.sync {
+                try process.run()
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+                source.setEventHandler { [weak self] in
+                    self?.drainStdoutOnQueue()
+                }
+                source.setCancelHandler { try? stdout.close() }
+                stdoutSource = source
+                source.resume()
+            }
         } catch {
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
             process.terminationHandler = nil
             throw EngineTransportError.launchFailed(error.localizedDescription)
         }
@@ -131,7 +132,8 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     }
 
     deinit {
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stdoutSource?.cancel()
+        terminateProcess()
     }
 
     func send(_ command: EngineCommand) throws {
@@ -154,12 +156,17 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     }
 
     func terminate() {
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            self.closeStdinOnQueue()
-            if self.process.isRunning {
-                self.process.terminate()
-            }
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            terminateProcess()
+        } else {
+            ioQueue.sync { terminateProcess() }
+        }
+    }
+
+    private func terminateProcess() {
+        closeStdinOnQueue()
+        if process.isRunning {
+            process.terminate()
         }
     }
 
@@ -169,7 +176,32 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
         try? stdinPipe.fileHandleForWriting.close()
     }
 
+    private func drainStdoutOnQueue() {
+        guard !stdoutClosed else { return }
+        let fd = stdoutPipe.fileHandleForReading.fileDescriptor
+        var info = stat()
+        var remaining = fstat(fd, &info) == 0 ? max(1, Int(info.st_size)) : Int.max
+        var buffer = [UInt8](repeating: 0, count: min(remaining, 16_384))
+        while remaining > 0 {
+            let count = buffer.withUnsafeMutableBytes {
+                Darwin.read(fd, $0.baseAddress, min(remaining, $0.count))
+            }
+            if count > 0 {
+                remaining -= count
+                handleStdoutChunkOnQueue(Data(buffer.prefix(count)))
+            } else if count < 0 && errno == EINTR {
+                continue
+            } else {
+                if count == 0 || errno != EAGAIN {
+                    handleStdoutEOFOnQueue()
+                }
+                return
+            }
+        }
+    }
+
     private func handleStdoutChunkOnQueue(_ chunk: Data) {
+        guard !stdoutClosed, !emittedTermination else { return }
         let lines = lineBuffer.append(chunk)
         for line in lines {
             deliverDecodedLineOnQueue(line)
@@ -182,23 +214,16 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
         if let trailing = lineBuffer.finish() {
             deliverDecodedLineOnQueue(trailing)
         }
-        try? stdoutPipe.fileHandleForReading.close()
+        stdoutSource?.cancel()
         emitTerminationIfReadyOnQueue()
     }
 
     private func handleProcessTerminatedOnQueue(exitCode: Int32) {
-        terminationExitCode = exitCode
         closeStdinOnQueue()
-        if !stdoutClosed {
-            // Drain any remaining bytes synchronously after process exit so no final lines are lost.
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            if let remaining = try? stdoutPipe.fileHandleForReading.readToEnd(), !remaining.isEmpty {
-                handleStdoutChunkOnQueue(remaining)
-            }
-            handleStdoutEOFOnQueue()
-        } else {
-            emitTerminationIfReadyOnQueue()
-        }
+        drainStdoutOnQueue()
+        handleStdoutEOFOnQueue()
+        terminationExitCode = exitCode
+        emitTerminationIfReadyOnQueue()
     }
 
     private func deliverDecodedLineOnQueue(_ line: Data) {

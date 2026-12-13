@@ -11,7 +11,7 @@ struct SettingsRootView: View {
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 Text(model.selectedSection.title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.headline)
                     .accessibilityAddTraits(.isHeader)
                     .padding(.horizontal, 20)
                     .frame(height: 52)

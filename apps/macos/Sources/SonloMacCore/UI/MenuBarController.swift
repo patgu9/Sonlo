@@ -9,6 +9,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private let onCheckForUpdates: @MainActor () -> Void
     private let onQuit: @MainActor () -> Void
     private var deviceRefreshTask: Task<Void, Never>?
+    private var needsRebuildAfterMenuClose = false
 
     private var microphoneMenuItem: NSMenuItem?
     private var languageMenuItem: NSMenuItem?
@@ -71,7 +72,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         if model.isSessionRunning {
             model.stopSession()
             updateStatusIcon()
-            if !isMenuOpen {
+            if isMenuOpen {
+                needsRebuildAfterMenuClose = true
+            } else {
                 rebuildMenu()
             }
             return
@@ -84,7 +87,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         updateStatusIcon()
-        if !isMenuOpen {
+        if isMenuOpen {
+            needsRebuildAfterMenuClose = true
+        } else {
             rebuildMenu()
         }
     }
@@ -105,18 +110,27 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         onQuit()
     }
 
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        model.refreshPermissionStatus()
+        rebuildMenu()
+        scheduleDeviceRefresh()
+    }
+
     public func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         isMenuOpen = true
-        model.refreshPermissionStatus()
-        scheduleDeviceRefresh()
-        rebuildMenu()
     }
 
     public func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         isMenuOpen = false
-        rebuildMenu()
+        guard needsRebuildAfterMenuClose else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !self.isMenuOpen, self.needsRebuildAfterMenuClose else { return }
+            self.needsRebuildAfterMenuClose = false
+            self.rebuildMenu()
+        }
     }
 
     private func startObserving() {
@@ -140,6 +154,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 guard let self else { return }
                 self.updateStatusIcon()
                 if self.isMenuOpen {
+                    self.needsRebuildAfterMenuClose = true
                     self.updateMicrophoneSubmenuInPlace()
                 } else {
                     self.rebuildMenu()
@@ -180,6 +195,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func rebuildMenu() {
+        needsRebuildAfterMenuClose = false
         let presentation = MenuBarPresentation.make(from: model)
 
         // Detach persistent submenus before clearing top-level items so AppKit clears supermenu links first.
@@ -385,7 +401,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func handleRestartSessionAction(_ sender: Any?) {
         model.restartSessionIfRunning()
         updateStatusIcon()
-        if !isMenuOpen {
+        if isMenuOpen {
+            needsRebuildAfterMenuClose = true
+        } else {
             rebuildMenu()
         }
     }
@@ -406,6 +424,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func handleSelectSystemDefaultMicrophone(_ sender: Any?) {
         model.setSelectedInputDevice(nil)
         if isMenuOpen {
+            needsRebuildAfterMenuClose = true
             updateMicrophoneSubmenuInPlace()
         } else {
             rebuildMenu()
@@ -416,6 +435,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         guard let deviceName = sender.representedObject as? String else { return }
         model.setSelectedInputDevice(deviceName)
         if isMenuOpen {
+            needsRebuildAfterMenuClose = true
             updateMicrophoneSubmenuInPlace()
         } else {
             rebuildMenu()
@@ -430,7 +450,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         guard let code = sender.representedObject as? String else { return }
         model.setTargetLanguage(code)
         updateStatusIcon()
-        if !isMenuOpen {
+        if isMenuOpen {
+            needsRebuildAfterMenuClose = true
+        } else {
             rebuildMenu()
         }
     }

@@ -9,8 +9,17 @@ final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
         self.storedKey = initialKey
     }
 
+    private var rejectWrites = false
+
+    func setWriteFailure(_ enabled: Bool) {
+        lock.withLock { rejectWrites = enabled }
+    }
+
     func saveAPIKey(_ apiKey: String) throws {
-        lock.withLock { storedKey = apiKey }
+        try lock.withLock {
+            if rejectWrites { throw CocoaError(.fileWriteNoPermission) }
+            storedKey = apiKey
+        }
     }
 
     func loadAPIKey() throws -> String? {

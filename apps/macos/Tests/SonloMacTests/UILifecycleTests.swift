@@ -8,6 +8,7 @@ struct UILifecycleTests {
     @MainActor
     private func makeIsolatedModel(
         apiKey: String? = "test-key",
+        store: InMemoryKeychainStore? = nil,
         micState: MicrophoneAuthorizationState = .authorized,
         hotkeySucceeds: Bool = true
     ) -> (AppModel, EphemeralUserDefaults, FakeEngineClient, FakeMicrophonePermissionProvider, FakeHotkeyController) {
@@ -18,7 +19,7 @@ struct UILifecycleTests {
         hotkey.shouldSucceed = hotkeySucceeds
         let model = AppModel(
             settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
-            keychainStore: InMemoryKeychainStore(initialKey: apiKey),
+            keychainStore: store ?? InMemoryKeychainStore(initialKey: apiKey),
             microphonePermissionProvider: mic,
             hotkeyController: hotkey,
             engineClient: engine
@@ -119,20 +120,17 @@ struct UILifecycleTests {
         #expect(model.selectedSection == .apiKey)
         #expect(activationCount == 1)
         #expect(controller.window === firstWindow)
-        #expect(firstWindow.toolbarStyle == .preference)
-        #expect(firstWindow.minSize.width >= 500)
-        #expect(firstWindow.minSize.height >= 440)
-
-        let toolbar = try #require(firstWindow.toolbar)
-        #expect(toolbar.items.count == 3)
-        #expect(toolbar.items.map(\.label) == ["通用", "音频", "API 密钥"])
-        #expect(toolbar.selectedItemIdentifier == SettingsSection.apiKey.toolbarItemIdentifier)
-        #expect(firstWindow.title == "API 密钥")
+        #expect(firstWindow.toolbar == nil)
+        #expect(firstWindow.styleMask.contains(.fullSizeContentView))
+        #expect(firstWindow.titlebarAppearsTransparent)
+        #expect(firstWindow.frame.size == NSSize(width: 820, height: 600))
+        #expect(firstWindow.minSize == NSSize(width: 700, height: 460))
+        #expect(SettingsSection.allCases.map(\.title) == ["通用", "音频", "模型"])
+        #expect(firstWindow.title == "模型")
 
         let secondWindow = controller.openSettings(section: .audio)
         #expect(secondWindow === firstWindow)
         #expect(model.selectedSection == .audio)
-        #expect(toolbar.selectedItemIdentifier == SettingsSection.audio.toolbarItemIdentifier)
         #expect(firstWindow.title == "音频")
         #expect(activationCount == 2)
 
@@ -146,10 +144,86 @@ struct UILifecycleTests {
         let reopenedWindow = controller.openSettings(section: .general)
         #expect(reopenedWindow === firstWindow)
         #expect(model.selectedSection == .general)
-        #expect(toolbar.selectedItemIdentifier == SettingsSection.general.toolbarItemIdentifier)
         #expect(firstWindow.title == "通用")
         #expect(activationCount == 3)
         reopenedWindow.close()
+    }
+
+    @MainActor
+    @Test func settingsSelectionSyncsTitleAndEditorClosesWithItsParent() async throws {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let parent = controller.openSettings(section: .general)
+        defer { parent.close() }
+        model.selectedSection = .apiKey
+        await waitForCondition { parent.title == "模型" }
+        #expect(parent.title == "模型")
+
+        let editor = controller.openAPIKeyWindow()
+        try #require(editor.isVisible)
+        #expect(editor !== parent)
+        #expect(editor.sheetParent == nil)
+        #expect(editor.styleMask.contains(.closable))
+        controller.uiState.draftAPIKey = "draft"
+        #expect(controller.openAPIKeyWindow() === editor)
+        #expect(controller.uiState.draftAPIKey == "draft")
+        editor.performClose(nil)
+        #expect(!editor.isVisible)
+        #expect(parent.isVisible)
+        #expect(controller.uiState.draftAPIKey.isEmpty)
+
+        let cancelled = controller.openAPIKeyWindow()
+        controller.uiState.draftAPIKey = "discard"
+        cancelled.cancelOperation(nil)
+        #expect(!cancelled.isVisible)
+        #expect(controller.uiState.draftAPIKey.isEmpty)
+
+        let reopened = controller.openAPIKeyWindow()
+        controller.uiState.draftAPIKey = "new draft"
+        parent.performClose(nil)
+        #expect(!reopened.isVisible)
+        #expect(controller.uiState.draftAPIKey.isEmpty)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func keyEditorRejectsBlankAndRetainsDraftUntilRetrySucceeds(replacing: Bool) throws {
+        let original: String? = replacing ? "old" : nil
+        let store = InMemoryKeychainStore(initialKey: original)
+        let (model, ephemeral, _, _, _) = makeIsolatedModel(store: store)
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let parent = controller.openSettings(section: .apiKey)
+        defer { parent.close() }
+        let editor = controller.openAPIKeyWindow()
+        let state = controller.uiState
+        #expect(!state.canSaveDraft)
+        state.draftAPIKey = "  \n "
+        #expect(!state.canSaveDraft)
+        controller.saveAPIKeyDraft()
+        #expect(try store.loadAPIKey() == original)
+        #expect(editor.isVisible)
+
+        store.setWriteFailure(true)
+        state.draftAPIKey = " new-value "
+        #expect(state.canSaveDraft)
+        controller.saveAPIKeyDraft()
+        #expect(editor.isVisible)
+        #expect(state.draftAPIKey == " new-value ")
+        #expect(state.saveError?.isEmpty == false)
+        #expect(state.saveError?.contains("new-value") == false)
+        #expect(model.hasAPIKey == replacing)
+        #expect(try store.loadAPIKey() == original)
+
+        store.setWriteFailure(false)
+        controller.saveAPIKeyDraft()
+        #expect(try store.loadAPIKey() == "new-value")
+        #expect(model.hasAPIKey)
+        #expect(state.draftAPIKey.isEmpty)
+        #expect(state.saveError == nil)
+        #expect(!editor.isVisible)
+        #expect(parent.isVisible)
     }
 
     @MainActor
@@ -859,7 +933,7 @@ struct UILifecycleTests {
     }
 
     @MainActor
-    @Test func menuBarStartRoutesMissingPrerequisitesAndChecklistItemsOpenMatchingTabs() throws {
+    @Test func menuBarStartRoutesMissingPrerequisitesAndChecklistItemsOpenMatchingPages() throws {
         do {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
                 apiKey: nil,
@@ -895,7 +969,7 @@ struct UILifecycleTests {
                 let window = try #require(coordinator.settingsWindowController.window)
                 #expect(window.isVisible == true)
                 #expect(model.selectedSection == expectedSection)
-                #expect(window.toolbar?.selectedItemIdentifier == expectedSection.toolbarItemIdentifier)
+                #expect(window.title == expectedSection.title)
                 #expect(activationCount == index + 1)
             }
 
@@ -925,7 +999,7 @@ struct UILifecycleTests {
             #expect(window.isVisible == true)
             #expect(activationCount == 1)
             #expect(model.selectedSection == .audio)
-            #expect(window.toolbar?.selectedItemIdentifier == SettingsSection.audio.toolbarItemIdentifier)
+            #expect(window.title == SettingsSection.audio.title)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
             #expect(model.isSessionRunning == false)
@@ -950,7 +1024,7 @@ struct UILifecycleTests {
             #expect(window.isVisible == true)
             #expect(activationCount == 1)
             #expect(model.selectedSection == .apiKey)
-            #expect(window.toolbar?.selectedItemIdentifier == SettingsSection.apiKey.toolbarItemIdentifier)
+            #expect(window.title == SettingsSection.apiKey.title)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
             #expect(model.isSessionRunning == false)
@@ -979,7 +1053,7 @@ struct UILifecycleTests {
             #expect(window.isVisible == true)
             #expect(activationCount == 1)
             #expect(model.selectedSection == .general)
-            #expect(window.toolbar?.selectedItemIdentifier == SettingsSection.general.toolbarItemIdentifier)
+            #expect(window.title == SettingsSection.general.title)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
             #expect(model.isSessionRunning == false)

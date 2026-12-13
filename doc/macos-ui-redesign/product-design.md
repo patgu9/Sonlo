@@ -157,7 +157,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **F2-AC7.** Each row shows the provider, settings and an enable switch. With no key, enabling a model opens the key editor. Enable it only after a successful save. Keep the key when disabling a model.
 - **F2-AC8.** Mark one enabled model **默认** and show **设为默认** on other enabled rows. Settings and **翻译服务** save the same selection. Changing it restarts an active session once. Block changes during push-to-talk and require another default before disabling the current one.
 - **F2-AC9.** Show the current shortcut in one row. Click it to show **按下快捷键…** in place. Save a valid, conflict-free shortcut as soon as registration succeeds. Omit the green press effect, success line, long instructions, and separate cancel button. Esc, a click outside the editor, or loss of focus cancels the edit.
-- **F2-AC10.** Check Fn access when **通用** appears or regains focus. If access is missing, show **使用 Fn 需授权** and **去授权** before recording. Only that button requests access. Keep ordinary shortcuts available. Never replace a working shortcut or stop a session for an unauthorized Fn, including **恢复默认 Fn**. After a grant, retry an already saved Fn. Keep any other saved shortcut.
+- **F2-AC10.** Check Fn access when **通用** appears or regains focus. If access is missing, show **使用 Fn 需授权** and **去授权** before recording. If the user tries to record or restore Fn without access, end recording and show a modal alert. Explain why Fn needs access. **去授权** opens Accessibility in System Settings. **取消** closes the alert. Keep ordinary shortcuts available after dismissal. Never replace a working shortcut or stop a session for an unauthorized Fn, including **恢复默认 Fn**. After a grant, retry an already saved Fn. Keep any other saved shortcut.
 - **F2-AC11.** Show invalid input in the field. Expand the row only for conflicts. Block reserved shortcuts. For a warning, offer **仍要使用** and **重新录制**. Keep the previous binding until registration succeeds.
 
 #### Key examples
@@ -176,7 +176,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | F2-E10 | F2-AC8 | Live selected | Try to turn off Live | Live stays enabled and selected. |
 | F2-E11 | F2-AC9, F2-AC10 | Fn access missing | Open **通用**, click the shortcut and press an available F8 | Access hint appears before the click. F8 replaces the old key without a system prompt or success message. |
 | F2-E12 | F2-AC9 | F8 saved | Start separate edits and press Esc, click another row, or switch apps | Each edit ends. F8 works again. |
-| F2-E13 | F2-AC10 | F8 active during translation, no Fn access | Deny access via **去授权**, then try Fn or reset | No second prompt. F8 still works and the session continues. |
+| F2-E13 | F2-AC10 | F8 active during translation, no Fn access | Deny access via **去授权**, then try Fn or reset | Sonlo shows the permission alert. Cancel leaves F8 active and translation running. Only **去授权** opens System Settings. |
 | F2-E14 | F2-AC10 | Saved Fn unavailable | Grant access and return to **通用** | The hint disappears. Sonlo retries Fn without another click. With F8 saved, F8 stays active. |
 | F2-E15 | F2-AC11 | F8 saved | Try a bare letter, then a reserved shortcut | The field rejects the letter. Only the conflict expands the row. Neither replaces F8. |
 | F2-E16 | F2-AC11 | macOS assigns Fn another action and access is granted | Record Fn and choose **重新录制**, then record Fn again and choose **仍要使用** | Retry leaves F8 saved. Confirmation saves Fn only if registration succeeds. |
@@ -187,7 +187,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | --- | --- | --- |
 | Idle | Click shortcut | Listen in place |
 | Listening | Invalid key | Keep listening with inline feedback |
-| Listening or confirming a warning | Fn access is missing | End the edit, restore the saved shortcut, and keep **去授权** visible. Leave the session running. |
+| Listening or confirming a warning | Fn access is missing | End the edit, restore the saved shortcut, and show the permission alert. Leave the session running. |
 | Listening | Blocking conflict or registration failure | Show conflict and allow retry |
 | Listening | Warning | Wait for a choice |
 | Warning | Confirm | Save on success. Show a conflict on failure |

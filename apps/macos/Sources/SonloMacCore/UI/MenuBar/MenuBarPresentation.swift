@@ -2,6 +2,10 @@ import AppKit
 import Foundation
 
 public enum MenuBarItemIdentifier {
+    public static let statusHeader = NSUserInterfaceItemIdentifier("sonlo.menu.statusHeader")
+    public static let configurationHeader = NSUserInterfaceItemIdentifier("sonlo.menu.configurationHeader")
+    public static let modelMenu = NSUserInterfaceItemIdentifier("sonlo.menu.modelMenu")
+    public static let manageModels = NSUserInterfaceItemIdentifier("sonlo.menu.model.manageModels")
     public static let openSettings = NSUserInterfaceItemIdentifier("sonlo.menu.openSettings")
     public static let toggleSession = NSUserInterfaceItemIdentifier("sonlo.menu.toggleSession")
     public static let restartSession = NSUserInterfaceItemIdentifier("sonlo.menu.restartSession")
@@ -34,6 +38,10 @@ public enum MenuBarMicrophoneOption: Equatable, Sendable {
 public struct MenuBarPresentation: Equatable, Sendable {
     private static let maxAlertNoticeLength = 42
 
+    public let statusHeaderTitle: String
+    public let statusToolTip: String
+    public let primarySessionSymbolName: String
+    public let modelRootTitle: String
     public let primarySessionTitle: String
     public let statusSymbolName: String
     public let attentionItems: [MenuBarAttentionItem]
@@ -42,6 +50,10 @@ public struct MenuBarPresentation: Equatable, Sendable {
     public let languageRootTitle: String
 
     public init(
+        statusHeaderTitle: String = "",
+        statusToolTip: String = "",
+        primarySessionSymbolName: String = "",
+        modelRootTitle: String = "",
         primarySessionTitle: String,
         statusSymbolName: String,
         attentionItems: [MenuBarAttentionItem],
@@ -49,6 +61,10 @@ public struct MenuBarPresentation: Equatable, Sendable {
         microphoneOptions: [MenuBarMicrophoneOption],
         languageRootTitle: String
     ) {
+        self.statusHeaderTitle = statusHeaderTitle
+        self.statusToolTip = statusToolTip
+        self.primarySessionSymbolName = primarySessionSymbolName
+        self.modelRootTitle = modelRootTitle
         self.primarySessionTitle = primarySessionTitle
         self.statusSymbolName = statusSymbolName
         self.attentionItems = attentionItems

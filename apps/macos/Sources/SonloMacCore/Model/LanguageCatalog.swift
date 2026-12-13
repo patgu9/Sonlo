@@ -7,6 +7,8 @@ public struct SupportedLanguage: Equatable, Hashable, Identifiable, Sendable {
 
     public var id: String { code }
 
+    public var shortDisplayName: String { "" }
+
     public var menuDisplayTitle: String {
         if let chineseName {
             return "\(chineseName) (\(code))"
@@ -157,6 +159,8 @@ public enum LanguageCatalog {
         guard let normalized = normalize(code) else { return nil }
         return all.first { $0.code == normalized }
     }
+
+    public static func shortDisplayName(for code: String) -> String { "" }
 
     public static func displayName(for code: String) -> String {
         language(for: code)?.menuDisplayTitle ?? code

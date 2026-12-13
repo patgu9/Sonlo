@@ -18,7 +18,8 @@ Replaces unstructured prose rules with deterministic CI checks:
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
   10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
   11. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
-  12. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
+  12. macOS Swift isolation, secret handling, Rust contract parity, packaging and UI safety.
+  13. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import plistlib
 import re
 import subprocess
 import sys
@@ -34,6 +36,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -1383,7 +1386,7 @@ def check_swift_defaults(rel: str, text: str, code: str, errors: list[str]) -> N
             )
 
 
-def contract_body(source: str, pattern: str) -> str:
+def first_delimited_body(source: str, pattern: str) -> str:
     return next((body for _, body in delimited_bodies(source, pattern)), "")
 
 
@@ -1402,10 +1405,10 @@ def check_macos_contracts(root: Path, errors: list[str]) -> None:
             return strip_comments_and_strings(text, keep_strings=True)
         return strip_swift_comments_and_strings(text, keep_strings=True)
 
-    languages = contract_body(source(rust_languages), r"\bconst\s+SUPPORTED_LANGUAGES\b[^=]*=\s*&\s*\[")
-    catalog = contract_body(source(swift_languages), r"\benum\s+LanguageCatalog\s*\{")
-    all_languages = contract_body(catalog, r"\blet\s+all\b[^=]*=\s*\[")
-    quick = contract_body(catalog, r"\blet\s+quickMenuCodes\b[^=]*=\s*\[")
+    languages = first_delimited_body(source(rust_languages), r"\bconst\s+SUPPORTED_LANGUAGES\b[^=]*=\s*&\s*\[")
+    catalog = first_delimited_body(source(swift_languages), r"\benum\s+LanguageCatalog\s*\{")
+    all_languages = first_delimited_body(catalog, r"\blet\s+all\b[^=]*=\s*\[")
+    quick = first_delimited_body(catalog, r"\blet\s+quickMenuCodes\b[^=]*=\s*\[")
     canonical = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', languages)
     actual = re.findall(r'\bcode\s*:\s*"([^"]+)"\s*,\s*englishName\s*:\s*"([^"]+)"', all_languages)
     menu = re.findall(r'"([^"]*)"', quick)
@@ -1424,9 +1427,9 @@ def check_macos_contracts(root: Path, errors: list[str]) -> None:
             f"{label}. Restore quickMenuCodes with unique catalog codes. Unknown {sorted(unknown)}, duplicates {duplicates}."
         )
 
-    pipeline = contract_body(source(rust_pipeline), r"\bimpl\s+TranslationPipeline\s*\{")
-    wire = contract_body(pipeline, r"\bfn\s+as_str\b[^{]*\{")
-    model = contract_body(source(swift_model), r"\benum\s+TranslationModel\b[^{]*\{")
+    pipeline = first_delimited_body(source(rust_pipeline), r"\bimpl\s+TranslationPipeline\s*\{")
+    wire = first_delimited_body(pipeline, r"\bfn\s+as_str\b[^{]*\{")
+    model = first_delimited_body(source(swift_model), r"\benum\s+TranslationModel\b[^{]*\{")
     expected = set(re.findall(r'\bSelf::\w+\s*=>\s*"([^"]+)"', wire))
     values = set(re.findall(r'\bcase\s+\w+\s*=\s*"([^"]+)"', model))
     if not expected or expected != values:
@@ -1436,8 +1439,90 @@ def check_macos_contracts(root: Path, errors: list[str]) -> None:
         )
 
 
+def check_macos_packaging(root: Path, errors: list[str]) -> None:
+    build = root / "apps/macos/build.sh"
+    script = build.read_text(encoding="utf-8") if build.is_file() else ""
+    script = re.sub(r"(?m)^[ \t]*#.*$", "", script)
+    for safeguard in (
+        "mktemp -d",
+        "cp -X",
+        "ditto --noextattr --norsrc",
+        "device-manifest.json",
+        "codesign --force --sign -",
+        "codesign --verify --deep --strict",
+        "smoke_check_bundle",
+    ):
+        if safeguard not in script:
+            errors.append(f"apps/macos/build.sh: restore missing packaging safeguard '{safeguard}'.")
+
+    plist_path = root / "apps/macos/Info.plist"
+    try:
+        info = plistlib.loads(plist_path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):
+        errors.append("apps/macos/Info.plist: restore a valid property list for silent launch.")
+        return
+    if not isinstance(info, dict) or info.get("LSUIElement") is not True:
+        errors.append("apps/macos/Info.plist: set LSUIElement to true for silent launch.")
+    usage = info.get("NSMicrophoneUsageDescription") if isinstance(info, dict) else None
+    if not isinstance(usage, str) or not usage.strip():
+        errors.append("apps/macos/Info.plist: supply a nonempty NSMicrophoneUsageDescription string.")
+
+
+def check_menu_callbacks(rel: str, code: str, errors: list[str]) -> None:
+    callbacks = r"\bfunc\s+(menuWillOpen|menuDidClose)\s*\([^)]*\)[^{]*\{"
+    deferred = r"\b(?:Task|DispatchQueue\s*\.\s*main\s*\.\s*async)\s*\{"
+    for callback, body in delimited_bodies(code, callbacks):
+        for closure, contents in delimited_bodies(body, deferred):
+            end = closure.end() + len(contents)
+            body = body[: closure.start()] + mask_source(body[closure.start() : end]) + body[end:]
+        if call := re.search(r"\b(rebuildMenu|removeAllItems|addItem|insertItem)\s*\(", body):
+            errors.append(
+                f"{rel}: {callback[1]} calls {call[1]} synchronously. Move structural changes to "
+                "menuNeedsUpdate(_:) or a deferred Task { @MainActor ... }."
+            )
+
+
+def check_macos_safety(root: Path, errors: list[str]) -> None:
+    check_macos_packaging(root, errors)
+    helper = f"{MAC_CORE}/Engine/EngineProcessClient.swift"
+    bundled = False
+    for rel, text, code in swift_sources(root):
+        if rel == helper:
+            default = first_delimited_body(code, r"\bfunc\s+defaultExecutableURL\s*\([^)]*\)[^{]*\{")
+            bundled = bool(re.search(r"\bBundle\s*\.\s*main\s*\.\s*executableURL\b", default))
+            forbidden = re.findall(
+                r"\b(?:ProcessInfo\s*\.\s*processInfo\s*\.\s*environment|CommandLine\s*\.\s*arguments)\b", code
+            )
+            if '"SONLO_ENGINE_PATH"' in strip_swift_comments_and_strings(text, keep_strings=True):
+                forbidden.append("SONLO_ENGINE_PATH")
+            if forbidden:
+                errors.append(
+                    f"{rel}: remove {', '.join(forbidden)}. Resolve the helper via ProcessEngineClient.bundledExecutableURL."
+                )
+        if prompt := re.search(r"\b(CGRequestListenEventAccess|AXIsProcessTrustedWithOptions)\b", code):
+            errors.append(
+                f"{rel}: replace {prompt[1]} with SystemModifierMonitoringPermissionProvider.isAuthorized() "
+                "(silent AXIsProcessTrusted() || CGPreflightListenEventAccess()) and openSystemSettings()."
+            )
+        check_menu_callbacks(rel, code, errors)
+        legacy = re.findall(
+            r"\bObservableObject\b|@\s*(?:Published|StateObject|ObservedObject)\b|\.\s*(?:foregroundColor|cornerRadius)(?=\s*\()",
+            code,
+        )
+        if legacy:
+            errors.append(
+                f"{rel}: replace {', '.join(sorted(set(legacy)))} with @Observable, .foregroundStyle(...) "
+                "and .clipShape(.rect(cornerRadius: ...))."
+            )
+    if not bundled:
+        errors.append(
+            f"{helper}: pass Bundle.main.executableURL to ProcessEngineClient.bundledExecutableURL inside defaultExecutableURL."
+        )
+
+
 def main() -> int:
     checks = {
+        "macos_safety": check_macos_safety,
         "macos_contracts": check_macos_contracts,
         "macos_concurrency": check_macos_concurrency,
         "metadata": check_cargo_metadata,

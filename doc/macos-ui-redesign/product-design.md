@@ -8,7 +8,7 @@
 
 | Term | Definition |
 | ---- | ---------- |
-| Control center popover | The compact panel anchored to the macOS menu bar icon for daily session control and readiness checks. |
+| Native menu bar dropdown | The lightweight AppKit `NSMenu` attached to the macOS status item for daily session start/stop, input microphone switching, target language switching, and app entry. |
 | Push-to-talk (PTT) | Global keyboard shortcut held while speaking to stream microphone audio for live translation, and released to mute. |
 | Sonlo Virtual Mic | The virtual audio driver output device used by meeting apps (Zoom, Google Meet, Microsoft Teams) to receive translated speech. |
 | Floating HUD | The non-activating floating panel that displays session state and live transcripts over active apps without taking keyboard focus. |
@@ -27,7 +27,7 @@ When a Sonlo macOS user opens the app to set up or join a live multilingual meet
 
 ### Value over alternatives
 
-Compared with the current four-tab dashboard and text-only menu bar dropdown, separating daily meeting controls (menu bar popover and adaptive HUD) from infrequent configuration (a compact three-tab native Settings window) removes duplicate controls, shortens first-time setup to one guided path, and gives macOS users native system styling across Light and Dark appearances.
+Compared with the earlier four-tab dashboard or a dense custom popover card, pairing a minimalist native macOS menu bar dropdown (exposing only daily meeting controls and device/language submenus) with a compact three-tab native Settings window and adaptive Floating HUD removes duplicate controls, eliminates custom popover focus quirks, shortens first-time setup to one guided path, and gives macOS users native system styling across Light and Dark appearances.
 
 ## Solution design
 
@@ -35,33 +35,36 @@ Compared with the current four-tab dashboard and text-only menu bar dropdown, se
 
 Adopt the three-surface native macOS architecture:
 
-1. Replace the text-only menu bar dropdown with a native menu bar Control Center popover for session start and stop, readiness guidance, language switching, speaker monitor toggling, and inline status alerts.
-2. Replace the four-tab card dashboard window with a compact, single-column native macOS tabbed Settings window (`通用`, `音频`, `API 密钥`) using standard grouped forms and zero duplicated controls.
-3. Replace the fixed `380x112` HUD box with a hybrid adaptive Floating HUD that shrinks to a slim single-row pill when idle (with an optional hide-when-idle toggle) and expands cleanly to fit live bilingual captions.
+1. Use a minimalist native macOS `NSMenu` dropdown (`NSStatusItem.menu`) modeled after Superwhisper's 3-group structure for opening Sonlo Settings (`⌘,`), starting/stopping translation sessions, switching input microphones (`>`), switching target languages (`>`), checking for updates (mocked placeholder in v1), and quitting (`⌘Q`), showing readiness/restart/alert rows only when action is needed.
+2. Keep the compact, single-column native macOS tabbed Settings window (`通用`, `音频`, `API 密钥`) using standard grouped forms for all infrequent configuration, switches (`扬声器监听`, `待机时隐藏悬浮窗`), full language search, virtual mic setup, and Keychain API key management.
+3. Keep the hybrid adaptive Floating HUD that shrinks to a slim single-row pill when idle (with an optional hide-when-idle toggle in Settings) and expands cleanly to fit live bilingual captions.
 
-Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal lifecycle rules compared with a plain dropdown menu, and existing menu bar UI tests must move to the new popover contract while keeping global app shortcuts (`⌘,`, `⌘W`, `⌘Q`) and Edit shortcuts intact.
+Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline toggles and multi-line cards from the menu bar, trading in-place switch density for native macOS appearance, zero focus/dismissal lifecycle bugs, and direct input-microphone switching via native cascading submenus.
 
 ### How it works
 
 1. **Quiet launch.** The user launches Sonlo. The app shows only its menu bar waveform icon with no Dock icon, no open window, and no permission prompt (`F1`, `SC1`).
-2. **First-time setup from the Control Center.** The user clicks the menu bar icon (`F1`). The popover refreshes permission status and device state without prompting, then displays a compact readiness checklist for any unmet prerequisite (microphone permission, Gemini API key, hotkey binding) plus a non-blocking audio output notice when neither `Sonlo Virtual Mic` nor speaker monitoring is active.
-3. **Guided prerequisite resolution.** If the user clicks an incomplete checklist item or clicks **启动会话** while a prerequisite is missing, the popover closes and opens the reusable Settings window directly to the first missing tab (`音频` for microphone permission, `API 密钥` for API key, `通用` for hotkey) (`F1`, `F2`, `SC2`).
-4. **Configuration in Settings.** In the tabbed Settings window (`F2`), the user grants microphone permission, selects a physical microphone or enables speaker monitoring, saves the Gemini API key in Keychain, and optionally searches the full language list or changes the PTT hotkey. Closing the window hides it and clears any unsaved API key draft (`F2`, `SC3`).
-5. **Starting a session.** Once all three prerequisites pass, clicking **启动会话** in the Control Center starts the `sonlo-engine` session (`F1`). The menu bar icon reflects active status, and the Floating HUD enters its idle compact pill state (unless the user enabled hide-when-idle) (`F3`).
+2. **Opening the menu bar dropdown.** The user clicks the menu bar icon (`F1`). AppKit opens the native 3-group dropdown menu, refreshing microphone permission status (read-only) and triggering a non-blocking device snapshot query in `menuWillOpen(_:)`.
+3. **Guided prerequisite resolution.** If any prerequisite is missing (microphone permission, Gemini API key, hotkey binding), the menu shows concise actionable setup items below the session action. Clicking a setup item or clicking **启动翻译会话** while a prerequisite is missing opens the reusable Settings window directly to the matching tab (`音频` for microphone permission, `API 密钥` for API key, `通用` for hotkey; priority order `音频` → `API 密钥` → `通用`) (`F1`, `F2`, `SC2`).
+4. **Configuration in Settings.** In the tabbed Settings window (`F2`), the user grants microphone permission, selects a physical microphone or enables speaker monitoring, saves the Gemini API key in Keychain, and optionally searches the full language list, toggles hide-when-idle, or changes the PTT hotkey. Closing the window hides it and clears any unsaved API key draft (`F2`, `SC3`).
+5. **Starting a session.** Once all three prerequisites pass, clicking **启动翻译会话** starts the `sonlo-engine` session without opening Settings (`F1`). The menu bar icon reflects active status, and the Floating HUD enters its idle compact pill state (unless the user enabled hide-when-idle) (`F3`).
 6. **Speaking and live captions.** While in a meeting app, the user holds the PTT hotkey. The Floating HUD expands without stealing focus to show live speaking status, original speech, and translated text sized to fit the text (`F3`, `SC4`). When the user releases the hotkey and the turn finishes, the caption remains readable for the hold window and then collapses back to the compact pill (or hides if hide-when-idle is enabled).
-7. **Mid-session changes and recovery.** Switching target language in the Control Center while idle restarts the active session cleanly; switching while holding PTT is rejected with an inline notice (`F1`). Changing input microphone or speaker monitoring during an active session shows an inline **重启会话以生效** action (`F1`, `F2`). If the network degrades, both the Control Center and the Floating HUD display a warning until recovery (`F1`, `F3`). Screen lock, system sleep, user switch, or quitting stops and mutes the session immediately and hides the HUD (`F3`, `SC1`).
+7. **Mid-session changes and recovery.** Switching target language from the menu bar language submenu while idle restarts the active session cleanly; switching while holding PTT is rejected with a notice (`F1`). Switching input microphone from the menu bar microphone submenu (or toggling speaker monitoring in Settings) during an active session surfaces an actionable **重启会话以生效** menu item (`F1`, `F2`). If the network degrades, the Floating HUD displays a warning and the menu surfaces a concise alert item routing to Settings (`F1`, `F3`). Screen lock, system sleep, user switch, or quitting (`⌘Q`) stops and mutes the session immediately and hides the HUD (`F1`, `F3`, `SC1`).
 
 ### Scope
 
 - **Audience.** macOS users running Sonlo during live voice or video meetings.
-- **Smallest usable outcome.** Complete visual and flow replacement of the macOS menu bar control, Settings window, and Floating HUD with passing unit, UI lifecycle, and packaged bundle smoke checks.
-- **Included features.** `F1` (Menu Bar Control Center), `F2` (Compact Native Settings Window), `F3` (Hybrid Adaptive Floating HUD), `F4` (Native macOS Craft and Accessibility Guardrails).
+- **Smallest usable outcome.** Native 3-group macOS menu bar dropdown (`NSMenu`), compact 3-tab Settings window, and hybrid adaptive Floating HUD with passing unit, UI lifecycle, and packaged bundle smoke checks.
+- **Included features.** `F1` (Native macOS Menu Bar Dropdown), `F2` (Compact Native Settings Window), `F3` (Hybrid Adaptive Floating HUD), `F4` (Native macOS Craft and Accessibility Guardrails).
 - **Removals and mergers.**
-  - Remove the standalone `总览` dashboard tab; move session controls and readiness checks into the Menu Bar Control Center (`F1`).
+  - Remove the standalone `总览` dashboard tab; keep session start/stop and readiness routing in the Menu Bar (`F1`).
+  - Remove the custom `NSPopover` Control Center UI (`MenuBarPopoverView`, `PopoverHostingController`, `ReadinessChecklistView`, `AudioOutputAdvisoryView`) in favor of native `NSMenu`.
+  - Removed IDs (never reused): `F1-AC5`, `F1-AC7`, `F1-AC8`, `F1-E7`, `F1-E8` (popover-only advisory card, menu bar switches/keycaps, and popover banner/footer layout). Both `扬声器监听` and `待机时隐藏悬浮窗` remain exclusively in Settings (`F2`).
   - Merge `音频与语言` and `权限与设备` into `通用` (hotkey, full target language picker, HUD behavior) and `音频` (microphone permission, physical input mic, speaker monitor, virtual mic status and setup disclosure).
   - Remove custom bordered dashboard cards, hardcoded colors, fixed pixel font sizes, and the nested language scroll box.
 - **Non-goals.**
   - No changes to Rust crates, the translation engine wire protocol, or virtual microphone driver packaging.
+  - No real auto-updater framework or network update check in v1 (`检查更新…` uses a local mocked confirmation handler).
   - No custom free-form hotkey recorder beyond the existing preset list in this redesign.
   - No multi-turn transcript history persistence or export.
   - No Windows UI work.
@@ -69,61 +72,64 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 ### Assumptions and limits
 
 - **Confirmed user decisions.**
-  - Selected approach: Menu Bar Popover Control Center + compact native Settings window + hybrid adaptive Floating HUD.
+  - Menu bar UI form factor: native macOS `NSMenu` dropdown (`NSStatusItem.menu`) aligned with Superwhisper's clean 3-group menu layout, keeping the 3-tab Settings window (`F2`) and hybrid adaptive Floating HUD (`F3`).
+  - Minimalist menu bar exposure: expose only **打开 Sonlo… (`⌘,`)**, **启动/停止翻译会话** (plus conditional attention/restart items when abnormal), **输入麦克风 (`>`)**, **目标语言 (`>`)**, **检查更新…** (mocked), and **退出 Sonlo (`⌘Q`)**. Exclude `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, live transcript preview, and version number row from the menu bar.
   - Settings window navigation: classic macOS top tab bar with 3 non-overlapping tabs (`通用`, `音频`, `API 密钥`) and native grouped forms.
   - Floating HUD mode: hybrid adaptive (slim compact pill when idle with an optional hide-when-idle toggle; expands cleanly during speech and live captions).
   - Post-turn caption linger duration: `6 seconds` after returning to idle before collapsing from `LiveCaption` to `CompactPill` (or `Hidden` when hide-when-idle is enabled).
-  - Default `hideHUDWhenIdle`: `false` (show the slim compact pill while a session is running and idle; user can opt into hiding with one toggle).
-  - Menu bar interaction: single left-click popover without a separate right-click menu; **设置…** and **退出 Sonlo** stay visible in the popover footer alongside standard app menu shortcuts (`⌘,`, `⌘W`, `⌘Q`).
-- **Riskiest assumption and validation plan.** A menu bar popover hosted inside a menu-bar-only app must open reliably over active apps, dismiss cleanly on outside click or `Esc`, and never block standard `⌘,`, `⌘W`, `⌘Q`, or `⌘V` shortcuts when the Settings window is active. Validate with automated macOS UI lifecycle tests and live launch checks on macOS.
+  - Default `hideHUDWhenIdle`: `false` (show the slim compact pill while a session is running and idle; user can opt into hiding with one toggle in Settings).
+- **Riskiest assumption and validation plan.** Updating the input microphone submenu after an asynchronous `menuWillOpen(_:)` device query must keep the open `NSMenu` stable without dropping submenu tracking or altering exact verbatim physical mic names. Validate with automated macOS UI lifecycle tests and live launch inspection on macOS.
 
 ### Success criteria
 
 | ID | Check window | Desired outcome and pass condition | Measurement context and method |
 | -- | ------------ | ---------------------------------- | ------------------------------ |
 | SC1 | Pre-ship | Quiet launch, safety teardown on screen lock, sleep, or quit, and existing engine and packaged bundle smoke checks pass with zero regressions. | Automated macOS test suite and packaged `.app` smoke check. |
-| SC2 | Pre-ship | A user with missing microphone permission, missing API key, or unbound hotkey reaches the exact setup tab in 1 click from the Control Center without dead-end errors or automatic OS permission prompts. | Automated UI lifecycle tests covering all 3 prerequisite failure paths plus live launch verification. |
+| SC2 | Pre-ship | A user with missing microphone permission, missing API key, or unbound hotkey reaches the exact setup tab in 1 click from the Menu Bar without dead-end errors or automatic OS permission prompts. | Automated UI lifecycle tests covering all 3 prerequisite failure paths plus live launch verification. |
 | SC3 | Pre-ship | Settings window contains exactly 3 tabs (`通用`, `音频`, `API 密钥`) with zero duplicated controls, single-window reuse, working Edit, App, and Window shortcuts, and draft secret clearing on close. | Automated UI lifecycle tests and visual inspection in Light and Dark appearances. |
 | SC4 | Pre-ship | Floating HUD never steals focus, renders distinct `Hidden`, `CompactPill`, `LiveCaption`, and degraded-warning states, and resizes dynamically without clipping 2-line input and 3-line output transcripts. | Automated HUD state and visibility tests plus live visual layout check across short and long bilingual captions. |
-| SC5 | Pre-ship | All macOS views pass native HIG, Light and Dark appearance, Dynamic Type, Reduce Motion, VoiceOver accessibility, and modern SwiftUI engineering review checks. | Independent review against project SwiftUI guidelines and live visual verification. |
+| SC5 | Pre-ship | All macOS surfaces pass native HIG, Light and Dark appearance, Dynamic Type, Reduce Motion, VoiceOver accessibility, and modern SwiftUI engineering review checks. | Independent review against project SwiftUI guidelines and live visual verification. |
 
 ## Requirements
 
-### Feature 1: Menu Bar Control Center
+### Feature 1: Native macOS Menu Bar Dropdown
 
 #### User story
 
-> To check readiness and control live translation during a meeting without opening a full window,
+> To start or stop live translation and switch input microphone or target language quickly during a meeting without visual clutter,
 > as a macOS Sonlo user,
-> I want to use a compact menu bar popover for session control, quick language switching, audio monitoring, and guided setup.
+> I want a minimalist native macOS menu bar dropdown with cascading device and language submenus.
 
 - **Related success criteria.** `SC1`, `SC2`, `SC5`
-- **Boundaries and dependencies.** Requires quiet startup (menu bar only) and Settings tab routing. Uses single left-click popover interaction without a separate right-click menu.
+- **Boundaries and dependencies.** Requires quiet startup (menu bar only), Settings tab routing, and exact physical microphone name preservation. Uses native `NSStatusItem.menu` (`NSMenu`) with `NSMenuDelegate`.
 
 #### Rules
 
-- **F1-AC1.** At app launch, Sonlo installs only the menu bar status item (`waveform` idle, `waveform.circle.fill` active, `waveform.badge.mic` live speaking) and opens zero windows, zero permission dialogs, and zero engine sessions.
-- **F1-AC2.** Clicking the menu bar icon toggles the Control Center popover. Opening the popover refreshes microphone permission status (read-only) and triggers a non-blocking device snapshot query. Clicking outside the popover or pressing `Esc` closes it.
-- **F1-AC3.** When one or more start prerequisites fail (`microphonePermission != .authorized`, `hasAPIKey == false`, or `hotkeyRegistered == false`), the popover displays an inline readiness checklist listing incomplete items. Clicking a checklist item closes the popover and opens Settings directly to that item's tab (`音频` for microphone permission, `API 密钥` for API key, `通用` for hotkey). Clicking **启动会话** while any prerequisite is missing closes the popover and opens Settings directly to the first missing tab in priority order: `音频`, then `API 密钥`, then `通用`.
-- **F1-AC4.** When all three prerequisites pass, clicking **启动会话** starts the translation session without opening Settings, and clicking **停止会话** stops the session cleanly.
-- **F1-AC5.** When neither `Sonlo Virtual Mic` is ready nor `monitorSpeakers` is enabled (and device snapshot is loaded), the popover displays a non-blocking output guidance row with a one-click action to enable `扬声器监听` or open `音频` settings.
-- **F1-AC6.** The popover displays the active target language with quick selection for `LanguageCatalog.quickMenuLanguages` and an entry to open full language selection in `通用` settings. Selecting a new language while `isPTTPressed == true` leaves `targetLanguage` unchanged and displays the hold-blocked error message; selecting while running and not holding PTT updates `targetLanguage` and restarts the session.
-- **F1-AC7.** The popover exposes toggles for `扬声器监听` and `待机时隐藏悬浮窗`, plus current PTT hotkey keycaps. If `扬声器监听` or `selectedInputDeviceName` changes while `isSessionRunning == true`, the popover displays an inline **重启会话以生效** action that restarts the session in one click.
-- **F1-AC8.** Errors, connection-degraded warnings, and notices wrap cleanly inside the popover with a dismiss button (never single-line menu truncation). The popover footer always exposes **设置…** (opens Settings and closes popover) and **退出 Sonlo** (sends safety stop or lock command and terminates).
+- **F1-AC1.** At app launch, Sonlo installs only the menu bar status item (`waveform` idle, `waveform.circle.fill` active, `waveform.badge.mic` live speaking) with its attached `NSMenu` and opens zero windows, zero permission dialogs, and zero engine sessions.
+- **F1-AC2.** Opening the menu (`menuWillOpen(_:)`) refreshes microphone permission status (read-only), triggers a non-blocking device snapshot query, and rebuilds menu items to reflect current state. AppKit handles native menu highlight, `Esc` dismissal, outside-click dismissal, and submenu navigation without stealing focus from other apps.
+- **F1-AC3.** When one or more start prerequisites fail (`microphonePermission != .authorized`, `hasAPIKey == false`, or `hotkeyRegistered == false`), Group 1 displays concise actionable setup items below the session action (one per missing prerequisite). Clicking a setup item opens Settings directly to that item's tab (`音频` for microphone permission, `API 密钥` for API key, `通用` for hotkey). Clicking **启动翻译会话** while any prerequisite is missing opens Settings directly to the first missing tab in priority order: `音频`, then `API 密钥`, then `通用`, without prompting OS microphone permission.
+- **F1-AC4.** When all three prerequisites pass, clicking **启动翻译会话** starts the translation session without opening Settings, and clicking **停止翻译会话** stops the session cleanly.
+- **F1-AC6.** Group 2 includes a cascading **目标语言** submenu (`>`) whose root title displays the active target language (`LanguageCatalog.displayName(for: model.targetLanguage)`). The submenu lists `LanguageCatalog.quickMenuLanguages` (marking the active language with `.on`), includes the current language if it falls outside the quick list, followed by a separator and **更多语言…** (opens Settings `通用`). Selecting a new language while `isPTTPressed == true` leaves `targetLanguage` unchanged and sets the hold-blocked error message; selecting while running and not holding PTT updates `targetLanguage` and restarts the session.
+- **F1-AC9.** Group 2 includes a cascading **输入麦克风** submenu (`>`) whose root title displays the active microphone: the selected physical microphone name verbatim (appending `（离线）` when absent from the loaded snapshot), or `<defaultMicName>（默认）` when following system default and a default physical mic is known, or `跟随系统默认麦克风` before a snapshot loads. The submenu lists `跟随系统默认麦克风`, all detected physical microphones (exact verbatim names preserved, default tagged `（默认）`, active selection marked `.on`), an offline item if a saved device is unplugged, a separator, and **刷新设备列表**. Selecting a device updates `selectedInputDeviceName` and persists it; if a session is running and audio config now differs (`needsSessionRestartForAudioChange == true`), Group 1 exposes an actionable **重启会话以生效** item.
+- **F1-AC10.** The native menu follows a 3-group layout with separators:
+  - Group 1: **打开 Sonlo…** (`⌘,`, opens reusable Settings window), **启动翻译会话** / **停止翻译会话**, plus conditional attention items only when needed (**重启会话以生效**, missing prerequisite items, or a concise clickable error/degraded notice opening Settings).
+  - Group 2: **输入麦克风** submenu (`>`) and **目标语言** submenu (`>`). The menu omits `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, and live transcript previews.
+  - Group 3: **检查更新…** (invokes a mocked update-check handler presenting a non-destructive up-to-date notice, with no version label row) and **退出 Sonlo** (`⌘Q`, runs synchronous safety teardown `.appWillTerminate` before terminating).
 
 #### Key examples
 
 | Example | Related rule | Given: context and input | When: action or event | Then: expected outcome |
 | ------- | ------------ | ------------------------ | --------------------- | ---------------------- |
-| F1-E1: Quiet launch | F1-AC1 | Fresh app start with no API key and `.notDetermined` mic permission | `applicationDidFinishLaunching` finishes | Menu bar icon installed; Settings window is `nil`; microphone permission request count is `0`; active sessions count is `0`. |
-| F1-E2: Start with missing mic permission | F1-AC3 | Popover open; `microphonePermission == .notDetermined`, `hasAPIKey == true` | User clicks **启动会话** | Popover closes; Settings window opens in foreground on `音频` tab; no session starts; OS mic dialog is not triggered automatically. |
-| F1-E3: Start with missing API key | F1-AC3 | Popover open; `microphonePermission == .authorized`, `hasAPIKey == false`, `hotkeyRegistered == true` | User clicks **启动会话** | Popover closes; Settings window opens in foreground on `API 密钥` tab; no session starts. |
-| F1-E4: Start with unbound hotkey | F1-AC3 | Popover open; mic authorized, API key saved, `hotkeyRegistered == false` | User clicks **启动会话** | Popover closes; Settings window opens in foreground on `通用` tab; no session starts. |
-| F1-E5: Start when ready | F1-AC4 | Popover open; mic authorized, API key saved, hotkey registered | User clicks **启动会话** | Engine session starts; Settings window remains closed; popover shows active session state and **停止会话**. |
-| F1-E6: Language change during PTT hold | F1-AC6 | Session running; `targetLanguage == "en"`; `isPTTPressed == true` | User picks `ja` in popover | `targetLanguage` stays `"en"`; session is not restarted; inline error notice states that language cannot change while holding PTT. |
-| F1-E7: Speaker monitor toggle during active session | F1-AC7 | Session running; `monitorSpeakers == false` | User toggles `扬声器监听` on | `monitorSpeakers` persists as `true`; inline **重启会话以生效** action appears; clicking it restarts the session with `monitorSpeakers == true`. |
-| F1-E8: Missing virtual mic advisory | F1-AC5 | Device snapshot loaded with `virtualMicReady == false` and `monitorSpeakers == false` | User opens popover | Non-blocking amber guidance row appears with actions to enable speaker monitor or open `音频` settings; **启动会话** remains clickable when the 3 prerequisites pass. |
-| F1-E9: Footer quit safety | F1-AC8 | Session running with `isPTTPressed == true` | User clicks **退出 Sonlo** in popover footer | Safety teardown sends `lock` command to engine, unregisters hotkey, hides HUD, and invokes application termination. |
+| F1-E1: Quiet launch | F1-AC1 | Fresh app start with no API key and `.notDetermined` mic permission | `applicationDidFinishLaunching` finishes | Menu bar icon and `NSMenu` installed; Settings window is `nil`; microphone permission request count is `0`; active sessions count is `0`. |
+| F1-E2: Start with missing mic permission | F1-AC3 | `microphonePermission == .notDetermined`, `hasAPIKey == true` | User triggers **启动翻译会话** | Settings window opens in foreground on `音频` tab; no session starts; OS mic dialog is not triggered automatically. |
+| F1-E3: Start with missing API key | F1-AC3 | `microphonePermission == .authorized`, `hasAPIKey == false`, `hotkeyRegistered == true` | User triggers **启动翻译会话** | Settings window opens in foreground on `API 密钥` tab; no session starts. |
+| F1-E4: Start with unbound hotkey | F1-AC3 | Mic authorized, API key saved, `hotkeyRegistered == false` | User triggers **启动翻译会话** | Settings window opens in foreground on `通用` tab; no session starts. |
+| F1-E5: Start and stop when ready | F1-AC4 | Mic authorized, API key saved, hotkey registered | User triggers **启动翻译会话**, then **停止翻译会话** | Engine session starts with Settings closed; menu title switches to **停止翻译会话**; clicking again stops cleanly. |
+| F1-E6: Language change during PTT hold | F1-AC6 | Session running; `targetLanguage == "en"`; `isPTTPressed == true` | User picks `ja` in target language submenu | `targetLanguage` stays `"en"`; session is not restarted; hold-blocked error message is recorded. |
+| F1-E9: Footer quit safety | F1-AC10 | Session running with `isPTTPressed == true` | User triggers **退出 Sonlo** (`⌘Q`) | Safety teardown sends `lock` command to engine, unregisters hotkey, hides HUD, and invokes application termination. |
+| F1-E10: Microphone submenu verbatim switch & restart item | F1-AC9 | Session running; device snapshot contains `"  USB Mic  "` | User selects `"  USB Mic  "` in microphone submenu | `selectedInputDeviceName` persists verbatim as `"  USB Mic  "`; menu root title shows `"  USB Mic  "`; Group 1 exposes **重启会话以生效** which restarts the running session. |
+| F1-E11: Mock check for updates without version row | F1-AC10 | Ready idle menu | User inspects Group 3 and triggers **检查更新…** | No version number row exists in the menu; mocked update-check callback is invoked once without starting a session or opening Settings. |
+| F1-E12: Minimalist menu excludes Settings-only controls | F1-AC10 | Ready idle menu with all prerequisites met | User inspects top-level menu items | Menu contains only the 3 clean groups (`打开 Sonlo…`, `启动翻译会话`, separator, microphone submenu, language submenu, separator, `检查更新…`, `退出 Sonlo`) with zero toggle switches, zero keycaps, and zero transcript rows. |
 
 ---
 
@@ -140,7 +146,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 
 #### Rules
 
-- **F2-AC1.** Opening Settings from the Control Center, `⌘,`, or app reopen reuses one foreground window (ideal width `540pt`, minimum `500x440pt`) with a native macOS top tab bar containing exactly 3 tabs: `通用`, `音频`, and `API 密钥`. No fourth `总览` tab exists.
+- **F2-AC1.** Opening Settings from the Menu Bar, `⌘,`, or app reopen reuses one foreground window (ideal width `540pt`, minimum `500x440pt`) with a native macOS top tab bar containing exactly 3 tabs: `通用`, `音频`, and `API 密钥`. No fourth `总览` tab exists.
 - **F2-AC2.** Opening or deminiaturizing the Settings window refreshes microphone permission status (read-only) and triggers a non-blocking device snapshot query. Closing the window hides it without releasing reuse and clears any unsaved API key draft.
 - **F2-AC3.** The `通用` tab uses native grouped form rows for: (a) Push-to-talk hotkey preset selection with keycap preview and conflict warning when the hotkey is unbound; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (default `false`).
 - **F2-AC4.** The `音频` tab uses native grouped form rows for: (a) Microphone permission status with **请求权限** (only when not yet determined), **打开系统设置** (when denied or restricted), and refresh button; (b) Input microphone picker (`跟随系统默认麦克风`, all physical mics with exact name preservation, offline label for missing saved device) plus loopback warning when the system default input is a virtual device; (c) `扬声器监听` toggle plus current output route and echo cancellation status; (d) inline **重启会话以生效** prompt when input mic or speaker monitor changed during a running session; and (e) `Sonlo Virtual Mic` status, refresh check, **打开音频 MIDI 设置**, and a collapsible setup guide disclosure shown when virtual mic is not ready.
@@ -217,7 +223,7 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 > I want native system typography, semantic colors, accessible controls, and unobstructed window chrome.
 
 - **Related success criteria.** `SC3`, `SC5`
-- **Boundaries and dependencies.** Applies to the Control Center popover, Settings window, and Floating HUD on macOS 14.0 and newer.
+- **Boundaries and dependencies.** Applies to the native Menu Bar dropdown, Settings window, and Floating HUD on macOS 14.0 and newer.
 
 #### Rules
 
@@ -231,6 +237,6 @@ Tradeoff: using a menu bar popover in accessory mode adds focus and dismissal li
 | Example | Related rule | Given: context and input | When: action or event | Then: expected outcome |
 | ------- | ------------ | ------------------------ | --------------------- | ---------------------- |
 | F4-E1: VoiceOver on icon actions | F4-AC2 | User focuses the device refresh button or banner dismiss button with VoiceOver | VoiceOver reads the control | Control announces its descriptive Chinese action title rather than a raw symbol name or unlabeled button. |
-| F4-E2: Light and Dark contrast | F4-AC1 | User switches macOS between Light Mode and Dark Mode | Settings window, Control Center popover, and Floating HUD render | Surfaces adapt automatically using system materials and semantic foreground styles with readable contrast and zero hardcoded light-only or dark-only fills. |
+| F4-E2: Light and Dark contrast | F4-AC1 | User switches macOS between Light Mode and Dark Mode | Menu Bar dropdown, Settings window, and Floating HUD render | Surfaces adapt automatically using system materials and semantic foreground styles with readable contrast and zero hardcoded light-only or dark-only fills. |
 | F4-E3: Empty language search presentation | F4-AC3 | User opens the full language picker sheet | User enters `"zzzzzz"` | Picker displays a native empty-state view explaining no languages match `"zzzzzz"`. |
 | F4-E4: Window chrome clearance | F4-AC4 | Settings window opens at default (`540pt`) and minimum (`500x440pt`) sizes | Top tab bar and form content render | Native macOS window chrome separates traffic lights from content with zero overlap. |

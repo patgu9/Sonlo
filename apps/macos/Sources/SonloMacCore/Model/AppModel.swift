@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -10,11 +11,29 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 
     public var title: String {
-        ""
+        switch self {
+        case .overview:
+            return "总览"
+        case .audioAndLanguage:
+            return "音频与语言"
+        case .apiKey:
+            return "接口与密钥"
+        case .permissionsAndDevices:
+            return "权限与设备"
+        }
     }
 
     public var symbolName: String {
-        ""
+        switch self {
+        case .overview:
+            return "waveform.circle"
+        case .audioAndLanguage:
+            return "mic.and.signal.meter"
+        case .apiKey:
+            return "key.fill"
+        case .permissionsAndDevices:
+            return "checkmark.shield"
+        }
     }
 }
 
@@ -46,13 +65,37 @@ public struct TranscriptState: Equatable, Sendable {
     }
 
     public var hasContent: Bool {
-        false
+        !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
 public enum SessionFailureMapper {
     public static func chineseMessage(forSafeCode code: String) -> String {
-        ""
+        switch code {
+        case "missing_api_key", "api_key_missing":
+            return "缺少 Gemini API 密钥，请在「接口与密钥」中保存有效密钥。"
+        case "invalid_api_key", "auth_failed", "unauthorized":
+            return "Gemini API 鉴权失败，请检查钥匙串中的 API 密钥是否有效。"
+        case "mic_permission_denied", "permission_denied":
+            return "麦克风权限被拒绝，请在系统设置中授权 Sonlo 使用麦克风。"
+        case "virtual_mic_not_ready", "missing_virtual_mic":
+            return "Sonlo 虚拟麦克风尚未就绪，请前往「权限与设备」查看恢复指引。"
+        case "input_device_not_found", "mic_not_found":
+            return "所选物理麦克风不可用，请刷新设备列表或切换回系统默认麦克风。"
+        case "loopback_detected", "default_mic_loopback":
+            return "检测到默认麦克风指向虚拟环回设备，请选择真实的物理麦克风以避免啸叫。"
+        case "connection_failed", "network_error", "websocket_error":
+            return "无法连接到 Gemini Live 服务，请检查网络连接后重试。"
+        case "invalid_target_lang", "unsupported_language":
+            return "当前目标语言不受支持，请重新选择目标语言。"
+        case "already_running":
+            return "翻译会话已在运行中。"
+        case "engine_not_found":
+            return "未找到内置的 sonlo-engine 引擎组件，请重新打包或检查应用完整性。"
+        default:
+            return "翻译引擎异常中断（错误码：\(code)），您可以直接重新启动会话。"
+        }
     }
 }
 
@@ -60,10 +103,10 @@ public enum SessionFailureMapper {
 public final class AppModel: ObservableObject {
     @Published public var selectedSection: SettingsSection = .overview
 
-    @Published public private(set) var targetLanguage: String = LanguageCatalog.defaultCode
-    @Published public private(set) var selectedInputDeviceName: String? = nil
-    @Published public private(set) var monitorSpeakers: Bool = false
-    @Published public private(set) var hotkeyPreset: HotkeyPreset = .optionSpace
+    @Published public private(set) var targetLanguage: String
+    @Published public private(set) var selectedInputDeviceName: String?
+    @Published public private(set) var monitorSpeakers: Bool
+    @Published public private(set) var hotkeyPreset: HotkeyPreset
     @Published public private(set) var hotkeyRegistered: Bool = false
 
     @Published public private(set) var hasAPIKey: Bool = false
@@ -73,7 +116,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isRefreshingDevices: Bool = false
 
     @Published public private(set) var transportState: TransportState = .disconnected
-    @Published public private(set) var statusLabel: String = ""
+    @Published public private(set) var statusLabel: String = TransportState.disconnected.canonicalLabel
     @Published public private(set) var isSessionRunning: Bool = false
     @Published public private(set) var isPTTPressed: Bool = false
     @Published public private(set) var activeRouteSummary: String? = nil
@@ -84,20 +127,29 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var lastErrorMessage: String? = nil
     @Published public private(set) var lastNoticeMessage: String? = nil
 
+    private let settingsStore: any SettingsStoring
+    private let keychainStore: any KeychainStoring
+    private let microphonePermissionProvider: any MicrophonePermissionProviding
+    private let hotkeyController: any HotkeyControlling
+    private let engineClient: any EngineClientControlling
+
+    private var activeSession: (any EngineSessionHandling)?
+    private var activeSessionID: UUID?
+
     public var shouldShowHUD: Bool {
-        false
+        isSessionRunning && transportState.isSessionActive
     }
 
     public var virtualMicReady: Bool {
-        false
+        deviceSnapshot?.virtualMicReady ?? false
     }
 
     public var physicalMics: [FfiAudioDevice] {
-        []
+        deviceSnapshot?.physicalMics ?? []
     }
 
     public var canStartSession: Bool {
-        false
+        hasAPIKey && microphonePermission == .authorized
     }
 
     public init(
@@ -107,30 +159,406 @@ public final class AppModel: ObservableObject {
         hotkeyController: any HotkeyControlling = CarbonHotkeyController(),
         engineClient: any EngineClientControlling = ProcessEngineClient()
     ) {
-        _ = (settingsStore, keychainStore, microphonePermissionProvider, hotkeyController, engineClient)
+        self.settingsStore = settingsStore
+        self.keychainStore = keychainStore
+        self.microphonePermissionProvider = microphonePermissionProvider
+        self.hotkeyController = hotkeyController
+        self.engineClient = engineClient
+
+        let persisted = settingsStore.load()
+        self.targetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
+        self.selectedInputDeviceName = persisted.selectedInputDeviceName
+        self.monitorSpeakers = persisted.monitorSpeakers
+        self.hotkeyPreset = persisted.hotkeyPreset
+
+        // Quiet launch: read passive status only; never request permissions or capture audio.
+        self.hasAPIKey = keychainStore.hasAPIKey()
+        self.microphonePermission = microphonePermissionProvider.authorizationState()
+        self.transportState = .disconnected
+        self.statusLabel = TransportState.disconnected.canonicalLabel
+
+        registerCurrentHotkey()
     }
 
-    public func refreshPermissionStatus() {}
-    public func requestMicrophonePermission() async {}
-    public func openMicrophoneSystemSettings() {}
-    public func openAudioMIDISetup() {}
+    public func refreshPermissionStatus() {
+        microphonePermission = microphonePermissionProvider.authorizationState()
+    }
 
-    public func setTargetLanguage(_ code: String) {}
-    public func setSelectedInputDevice(_ deviceName: String?) {}
-    public func setMonitorSpeakers(_ enabled: Bool) {}
-    public func setHotkeyPreset(_ preset: HotkeyPreset) {}
+    public func requestMicrophonePermission() async {
+        let granted = await microphonePermissionProvider.requestAccess()
+        microphonePermission = microphonePermissionProvider.authorizationState()
+        if granted {
+            lastErrorMessage = nil
+            lastNoticeMessage = "麦克风权限已授权。"
+        } else {
+            lastErrorMessage = "未能获得麦克风权限，请在系统设置中手动开启。"
+        }
+    }
 
-    public func saveAPIKey(_ rawKey: String) {}
-    public func deleteAPIKey() {}
+    public func openMicrophoneSystemSettings() {
+        microphonePermissionProvider.openSystemSettings()
+    }
 
-    public func refreshDevices() async {}
+    public func openAudioMIDISetup() {
+        let url = URL(fileURLWithPath: "/System/Applications/Utilities/Audio MIDI Setup.app")
+        NSWorkspace.shared.open(url)
+    }
 
-    public func startSession() {}
-    public func stopSession() {}
-    public func toggleSession() {}
+    public func setTargetLanguage(_ code: String) {
+        guard let normalized = LanguageCatalog.normalize(code) else { return }
+        guard normalized != targetLanguage else { return }
+        targetLanguage = normalized
+        persistSettings()
 
-    public func handleHotkeyPressed() {}
-    public func handleHotkeyReleased() {}
-    public func handleSystemSafetyEvent(_ event: SystemSafetyEvent) {}
-    public func clearBannerMessages() {}
+        // If a session is running and idle, restart it smoothly with the updated language.
+        if isSessionRunning && !isPTTPressed {
+            stopSession()
+            startSession()
+        }
+    }
+
+    public func setSelectedInputDevice(_ deviceName: String?) {
+        let cleaned = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedInputDeviceName = (cleaned?.isEmpty == false) ? cleaned : nil
+        persistSettings()
+    }
+
+    public func setMonitorSpeakers(_ enabled: Bool) {
+        monitorSpeakers = enabled
+        persistSettings()
+    }
+
+    public func setHotkeyPreset(_ preset: HotkeyPreset) {
+        hotkeyPreset = preset
+        persistSettings()
+        registerCurrentHotkey()
+    }
+
+    public func saveAPIKey(_ rawKey: String) {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastErrorMessage = "请输入有效的 Gemini API 密钥。"
+            return
+        }
+        do {
+            try keychainStore.saveAPIKey(trimmed)
+            hasAPIKey = keychainStore.hasAPIKey()
+            lastErrorMessage = nil
+            lastNoticeMessage = "Gemini API 密钥已安全保存至系统钥匙串。"
+        } catch {
+            lastErrorMessage = "保存密钥至钥匙串失败，请稍后重试。"
+        }
+    }
+
+    public func deleteAPIKey() {
+        do {
+            try keychainStore.deleteAPIKey()
+            hasAPIKey = keychainStore.hasAPIKey()
+            lastErrorMessage = nil
+            lastNoticeMessage = "已从系统钥匙串删除 Gemini API 密钥。"
+        } catch {
+            lastErrorMessage = "删除钥匙串中的密钥失败，请稍后重试。"
+        }
+    }
+
+    public func refreshDevices() async {
+        guard !isRefreshingDevices else { return }
+        isRefreshingDevices = true
+        defer { isRefreshingDevices = false }
+
+        do {
+            let snapshot = try await engineClient.queryDevices()
+            deviceSnapshot = snapshot
+            lastErrorMessage = nil
+        } catch let error as EngineTransportError {
+            switch error {
+            case .executableNotFound:
+                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "engine_not_found")
+            case let .deviceQueryFailed(code):
+                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: code)
+            default:
+                lastErrorMessage = "刷新音频设备状态失败，请确认 sonlo-engine 可用后重试。"
+            }
+        } catch {
+            lastErrorMessage = "刷新音频设备状态失败，请稍后重试。"
+        }
+    }
+
+    public func startSession() {
+        refreshPermissionStatus()
+        guard microphonePermission == .authorized else {
+            lastErrorMessage = "尚未授予麦克风权限，请前往「权限与设备」开启麦克风访问。"
+            return
+        }
+
+        let apiKey: String
+        do {
+            guard let loaded = try keychainStore.loadAPIKey(),
+                  !loaded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                hasAPIKey = false
+                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "missing_api_key")
+                return
+            }
+            apiKey = loaded
+            hasAPIKey = true
+        } catch {
+            lastErrorMessage = "读取系统钥匙串中的 Gemini API 密钥失败。"
+            return
+        }
+
+        if activeSession != nil {
+            stopSession()
+        }
+
+        lastErrorMessage = nil
+        lastNoticeMessage = nil
+        connectionDegradedMessage = nil
+        activeRouteSummary = nil
+        activeAECStatus = nil
+        turnsCompleted = 0
+        isPTTPressed = false
+        transcript = TranscriptState()
+
+        let configuration = EngineSessionConfiguration(
+            apiKey: apiKey,
+            targetLang: targetLanguage,
+            inputDevice: selectedInputDeviceName,
+            monitorSpeakers: monitorSpeakers
+        )
+
+        do {
+            let handle = try engineClient.startSession(configuration: configuration) { [weak self] sessionID, notification in
+                Task { @MainActor [weak self] in
+                    self?.handleSessionNotification(sessionID: sessionID, notification: notification)
+                }
+            }
+            activeSession = handle
+            activeSessionID = handle.sessionID
+            isSessionRunning = true
+            transportState = .connecting
+            statusLabel = TransportState.connecting.canonicalLabel
+        } catch let error as EngineTransportError {
+            resetSessionState()
+            switch error {
+            case .executableNotFound:
+                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "engine_not_found")
+            default:
+                lastErrorMessage = "启动翻译引擎失败，请稍后重试。"
+            }
+        } catch {
+            resetSessionState()
+            lastErrorMessage = "启动翻译引擎失败，请稍后重试。"
+        }
+    }
+
+    public func stopSession() {
+        let session = activeSession
+        resetSessionState()
+        guard let session else { return }
+        do {
+            try session.send(.stop)
+        } catch {
+            session.terminate()
+        }
+    }
+
+    public func toggleSession() {
+        if isSessionRunning {
+            stopSession()
+        } else {
+            startSession()
+        }
+    }
+
+    public func handleHotkeyPressed() {
+        guard isSessionRunning, let session = activeSession, !isPTTPressed else { return }
+        isPTTPressed = true
+        do {
+            try session.send(.down)
+        } catch {
+            isPTTPressed = false
+            resetSessionState()
+            lastErrorMessage = "发送按住说话指令失败，会话已断开。"
+        }
+    }
+
+    public func handleHotkeyReleased() {
+        guard isPTTPressed else { return }
+        isPTTPressed = false
+        guard isSessionRunning, let session = activeSession else { return }
+        try? session.send(.up)
+    }
+
+    public func handleSystemSafetyEvent(_ event: SystemSafetyEvent) {
+        let wasPressed = isPTTPressed
+        isPTTPressed = false
+
+        guard let session = activeSession else {
+            if event == .appWillTerminate {
+                hotkeyController.unregister()
+                hotkeyRegistered = false
+            }
+            return
+        }
+
+        resetSessionState()
+
+        switch event {
+        case .screenLocked, .systemSleep, .userSessionResigned:
+            do {
+                try session.send(.lock)
+            } catch {
+                session.terminate()
+            }
+            lastNoticeMessage = "系统已锁定或休眠，翻译会话已自动停止并静音。"
+        case .appWillTerminate:
+            do {
+                try session.send(wasPressed ? .lock : .stop)
+            } catch {
+                session.terminate()
+            }
+            hotkeyController.unregister()
+            hotkeyRegistered = false
+        }
+    }
+
+    public func clearBannerMessages() {
+        lastErrorMessage = nil
+        lastNoticeMessage = nil
+    }
+
+    private func persistSettings() {
+        settingsStore.save(
+            PersistedSettings(
+                targetLanguage: targetLanguage,
+                selectedInputDeviceName: selectedInputDeviceName,
+                monitorSpeakers: monitorSpeakers,
+                hotkeyPreset: hotkeyPreset
+            )
+        )
+    }
+
+    private func registerCurrentHotkey() {
+        hotkeyRegistered = hotkeyController.register(
+            preset: hotkeyPreset,
+            onPressed: { [weak self] in
+                self?.handleHotkeyPressed()
+            },
+            onReleased: { [weak self] in
+                self?.handleHotkeyReleased()
+            }
+        )
+    }
+
+    private func resetSessionState() {
+        activeSession = nil
+        activeSessionID = nil
+        isSessionRunning = false
+        isPTTPressed = false
+        transportState = .disconnected
+        statusLabel = TransportState.disconnected.canonicalLabel
+        activeRouteSummary = nil
+        activeAECStatus = nil
+        connectionDegradedMessage = nil
+    }
+
+    private func handleSessionNotification(sessionID: UUID, notification: EngineSessionNotification) {
+        // Strictly drop any event or exit callback from superseded/stale helper processes.
+        guard sessionID == activeSessionID else { return }
+
+        switch notification {
+        case let .message(message):
+            handleIncomingMessage(message)
+        case let .terminated(exitCode):
+            let wasRunning = isSessionRunning
+            resetSessionState()
+            if wasRunning && exitCode != 0 {
+                lastErrorMessage = "翻译引擎意外退出（状态码：\(exitCode)），请重新启动会话。"
+            }
+        }
+    }
+
+    private func handleIncomingMessage(_ message: EngineIncomingMessage) {
+        switch message {
+        case let .devices(snapshot):
+            deviceSnapshot = snapshot
+
+        case let .failure(code):
+            resetSessionState()
+            lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: code)
+
+        case let .event(event):
+            handleAppEvent(event)
+        }
+    }
+
+    private func handleAppEvent(_ event: FfiAppEvent) {
+        switch event {
+        case let .sessionReady(targetLang, route, aecStatus):
+            if let normalized = LanguageCatalog.normalize(targetLang) {
+                targetLanguage = normalized
+            }
+            activeRouteSummary = route
+            activeAECStatus = aecStatus
+            if transportState == .connecting {
+                transportState = .ready
+                statusLabel = TransportState.ready.canonicalLabel
+            }
+
+        case let .stateChanged(state, stateLabel, targetLang):
+            transportState = state
+            self.statusLabel = stateLabel.isEmpty ? state.canonicalLabel : stateLabel
+            if let normalized = LanguageCatalog.normalize(targetLang) {
+                targetLanguage = normalized
+            }
+            if state == .disconnected {
+                isPTTPressed = false
+            }
+
+        case let .languageChanged(targetLang, _):
+            if let normalized = LanguageCatalog.normalize(targetLang) {
+                targetLanguage = normalized
+                persistSettings()
+            }
+
+        case let .transcriptUpdate(turnGen, isInput, text, languageCode, finished):
+            // Ignore stale updates from earlier turns.
+            guard turnGen >= transcript.turnGen else { return }
+            if turnGen > transcript.turnGen {
+                transcript = TranscriptState(turnGen: turnGen)
+            }
+            if isInput {
+                transcript.inputText = text
+                transcript.inputLanguageCode = languageCode
+                transcript.isInputFinished = finished
+            } else {
+                transcript.outputText = text
+                transcript.outputLanguageCode = languageCode
+                transcript.isOutputFinished = finished
+            }
+
+        case let .turnCompleted(turnGen, turnsCompleted):
+            guard turnGen >= transcript.turnGen else { return }
+            self.turnsCompleted = turnsCompleted
+
+        case let .screenLockReleased(state):
+            isPTTPressed = false
+            transportState = state
+            statusLabel = state.canonicalLabel
+            if state == .disconnected {
+                resetSessionState()
+            }
+
+        case let .connectionStatus(degraded, message):
+            connectionDegradedMessage = degraded ? message : nil
+
+        case let .error(message):
+            lastErrorMessage = message
+
+        case let .sessionStopped(turnsCompleted):
+            self.turnsCompleted = turnsCompleted
+            resetSessionState()
+        }
+    }
 }

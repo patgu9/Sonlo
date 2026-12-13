@@ -8,6 +8,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     public let menuBarController: MenuBarController
     public let hudController: FloatingHUDController
 
+    private let lifecycleMonitor: any SystemLifecycleMonitoring
+    private let installStatusItemOnLaunch: Bool
+
     public init(
         model: AppModel,
         lifecycleMonitor: any SystemLifecycleMonitoring = SystemLifecycleMonitor(),
@@ -17,6 +20,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         installStatusItemOnLaunch: Bool = true
     ) {
         self.model = model
+        self.lifecycleMonitor = lifecycleMonitor
+        self.installStatusItemOnLaunch = installStatusItemOnLaunch
+
         let settingsController = SettingsWindowController(
             model: model,
             activateApplication: activateApplication
@@ -27,7 +33,6 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             model: model,
             onOpenSettings: { _ = settingsController.openSettings() }
         )
-        _ = (lifecycleMonitor, installStatusItemOnLaunch)
         super.init()
     }
 
@@ -36,11 +41,24 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         settingsWindowController.openSettings(section: section)
     }
 
-    public func applicationDidFinishLaunching(_ notification: Notification) {}
-
-    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        false
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Quiet launch: keep menu-bar-only accessory mode, never open settings or prompt mic/capture.
+        if installStatusItemOnLaunch {
+            menuBarController.installStatusItem()
+        }
+        lifecycleMonitor.start { [weak self] event in
+            self?.model.handleSystemSafetyEvent(event)
+        }
     }
 
-    public func applicationWillTerminate(_ notification: Notification) {}
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        _ = openSettings()
+        return true
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        model.handleSystemSafetyEvent(.appWillTerminate)
+        lifecycleMonitor.stop()
+        hudController.hide()
+    }
 }

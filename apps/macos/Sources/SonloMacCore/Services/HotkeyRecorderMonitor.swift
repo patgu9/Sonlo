@@ -3,6 +3,9 @@ import Carbon.HIToolbox
 
 @MainActor
 final class HotkeyRecorderMonitor {
+    weak var field: NSView?
+    weak var warningActions: NSView?
+
     private var monitor: Any?
     private var pendingFnSoloPress = false
 

@@ -26,6 +26,9 @@ public final class AppModel {
     public private(set) var hotkeyRecordingStatus: HotkeyRecordingStatus = .idle
     public var isRecordingHotkey: Bool { hotkeyRecordingStatus != .idle }
     public private(set) var hideHUDWhenIdle: Bool
+    public private(set) var fnAuthorized = false
+    public func refreshFnPermission() {}
+
     public private(set) var hotkeyRegistered: Bool = false
     public private(set) var isCaptionLingering: Bool = false
 

@@ -829,6 +829,53 @@ struct AppModelStateTests {
         }
     }
 
+    @MainActor
+    @Test func mainQueueLingerTimerSchedulerFiresOnceAndRespectsCancellation() async throws {
+        let scheduler = MainQueueLingerTimerScheduler()
+
+        var fireCount = 0
+        scheduler.schedule(after: 0.02) {
+            fireCount += 1
+        }
+
+        for _ in 0..<50 {
+            if fireCount >= 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fireCount == 1)
+
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(fireCount == 1)
+
+        var cancelledCount = 0
+        scheduler.schedule(after: 0.02) {
+            cancelledCount += 1
+        }
+        scheduler.cancel()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        #expect(cancelledCount == 0)
+
+        var supersededCount = 0
+        var latestCount = 0
+        scheduler.schedule(after: 0.05) {
+            supersededCount += 1
+        }
+        scheduler.schedule(after: 0.02) {
+            latestCount += 1
+        }
+        for _ in 0..<50 {
+            if latestCount >= 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        #expect(supersededCount == 0)
+        #expect(latestCount == 1)
+    }
+
     private func containsChinese(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
             (0x4E00 ... 0x9FFF).contains(scalar.value)

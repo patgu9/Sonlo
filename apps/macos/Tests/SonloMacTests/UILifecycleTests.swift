@@ -597,4 +597,169 @@ struct UILifecycleTests {
         #expect(model.virtualMicReady == true)
         #expect(model.physicalMics.count == 3)
     }
+
+    @MainActor
+    @Test func menuBarPopoverActivatesAppOnWindowAnchorAndDismissesOnCancelOperation() throws {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+
+        var activationCount = 0
+        let coordinator = AppCoordinator(
+            model: model,
+            lifecycleMonitor: FakeLifecycleMonitor(),
+            activateApplication: { activationCount += 1 },
+            installStatusItemOnLaunch: false
+        )
+
+        let anchorWindow = NSWindow(
+            contentRect: NSRect(x: 200, y: 200, width: 120, height: 40),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        anchorWindow.isReleasedWhenClosed = false
+        let anchorView = NSView(frame: NSRect(x: 40, y: 8, width: 40, height: 24))
+        anchorWindow.contentView?.addSubview(anchorView)
+        anchorWindow.orderBack(nil)
+        defer {
+            coordinator.menuBarController.closePopover()
+            anchorWindow.close()
+        }
+
+        coordinator.menuBarController.openPopover(relativeTo: anchorView)
+
+        let popover = try #require(coordinator.menuBarController.popover)
+        #expect(activationCount == 1)
+        #expect(popover.isShown == true)
+        #expect(coordinator.menuBarController.isPopoverShown == true)
+
+        let contentViewController = try #require(popover.contentViewController)
+        contentViewController.cancelOperation(nil)
+
+        #expect(popover.isShown == false)
+        #expect(coordinator.menuBarController.isPopoverShown == false)
+    }
+
+    @MainActor
+    @Test func readinessChecklistItemsRouteToMatchingSettingsTabsAndClosePopover() throws {
+        let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
+            apiKey: nil,
+            micState: .notDetermined,
+            hotkeySucceeds: false
+        )
+        defer { ephemeral.cleanup() }
+
+        var activationCount = 0
+        let coordinator = AppCoordinator(
+            model: model,
+            lifecycleMonitor: FakeLifecycleMonitor(),
+            activateApplication: { activationCount += 1 },
+            installStatusItemOnLaunch: false
+        )
+        defer { coordinator.settingsWindowController.window?.close() }
+
+        let expectedRouting: [(SetupPrerequisite, SettingsSection)] = [
+            (.microphonePermission, .audio),
+            (.apiKey, .apiKey),
+            (.hotkey, .general),
+        ]
+        #expect(model.missingPrerequisites == expectedRouting.map(\.0))
+
+        for (index, pair) in expectedRouting.enumerated() {
+            let (item, expectedSection) = pair
+            #expect(item.targetSection == expectedSection)
+
+            coordinator.menuBarController.openPopover()
+            #expect(coordinator.menuBarController.isPopoverShown == true)
+
+            coordinator.menuBarController.handleOpenSettings(section: item.targetSection)
+
+            #expect(coordinator.menuBarController.isPopoverShown == false)
+            let settingsWindow = try #require(coordinator.settingsWindowController.window)
+            #expect(settingsWindow.isVisible == true)
+            #expect(model.selectedSection == expectedSection)
+            #expect(settingsWindow.toolbar?.selectedItemIdentifier == expectedSection.toolbarItemIdentifier)
+            #expect(activationCount == index + 1)
+        }
+
+        #expect(mic.requestCallCount == 0)
+        #expect(engine.snapshotState().sessions.isEmpty)
+        #expect(model.isSessionRunning == false)
+    }
+
+    @MainActor
+    @Test func floatingHUDResizesDynamicallyWithoutClippingAcrossCompactShortAndLongCaptions() async throws {
+        let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+
+        let hud = FloatingHUDController(model: model)
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
+        await Task.yield()
+
+        hud.syncVisibility()
+        let panel = try #require(hud.panel)
+        let contentView = try #require(panel.contentView)
+        let compactHeight = panel.frame.height
+        #expect(model.hudPresentationMode == .compactPill)
+        #expect(compactHeight > 0 && compactHeight <= 44)
+        #expect(panel.frame.width <= SonloDesignTokens.hudMaxWidth)
+        #expect(panel.frame.height == max(ceil(contentView.fittingSize.height), 28))
+
+        hotkey.simulatePress()
+        session.emit(.message(.event(.stateChanged(state: .translating, stateLabel: "拾音与翻译中", targetLang: "en"))))
+        session.emit(.message(.event(.transcriptUpdate(
+            turnGen: 1,
+            isInput: true,
+            text: "你好",
+            languageCode: "zh-CN",
+            finished: false
+        ))))
+        session.emit(.message(.event(.transcriptUpdate(
+            turnGen: 1,
+            isInput: false,
+            text: "Hello",
+            languageCode: "en",
+            finished: false
+        ))))
+        await Task.yield()
+
+        hud.syncVisibility()
+        let shortCaptionHeight = panel.frame.height
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(hud.panel === panel)
+        #expect(panel.frame.width <= SonloDesignTokens.hudMaxWidth)
+        #expect(shortCaptionHeight > compactHeight)
+        #expect(panel.frame.height == max(ceil(contentView.fittingSize.height), 28))
+
+        session.emit(.message(.event(.connectionStatus(degraded: true, message: "connection_degraded"))))
+        session.emit(.message(.event(.transcriptUpdate(
+            turnGen: 1,
+            isInput: true,
+            text: "这是一段包含两行内容的长中文实时语音转写文本，用于验证悬浮字幕在多行输入换行时能够完整显示并自动增高而不裁切。",
+            languageCode: "zh-CN",
+            finished: false
+        ))))
+        session.emit(.message(.event(.transcriptUpdate(
+            turnGen: 1,
+            isInput: false,
+            text: "This is a much longer real-time bilingual translation output designed to wrap across three full lines while a connection degraded warning banner is also visible below the captions so we verify dynamic non-clipping height growth.",
+            languageCode: "en",
+            finished: false
+        ))))
+        await Task.yield()
+
+        hud.syncVisibility()
+        let longCaptionHeight = panel.frame.height
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(hud.panel === panel)
+        #expect(panel.frame.width <= SonloDesignTokens.hudMaxWidth)
+        #expect(longCaptionHeight > shortCaptionHeight)
+        #expect(panel.frame.height == max(ceil(contentView.fittingSize.height), 28))
+
+        model.stopSession()
+        hud.syncVisibility()
+        #expect(panel.isVisible == false)
+    }
 }

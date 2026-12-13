@@ -7,7 +7,13 @@ public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugString
     public let inputDevice: String?
     public let monitorSpeakers: Bool
 
-    public init(apiKey: String, targetLang: String, inputDevice: String?, monitorSpeakers: Bool, pipeline: TranslationModel? = nil) {
+    public init(
+        apiKey: String,
+        targetLang: String,
+        inputDevice: String?,
+        monitorSpeakers: Bool,
+        pipeline: TranslationModel? = nil
+    ) {
         self.pipeline = pipeline
         self.apiKey = apiKey
         self.targetLang = targetLang
@@ -329,7 +335,8 @@ public final class ProcessEngineClient: EngineClientControlling {
             apiKey: configuration.apiKey,
             targetLang: configuration.targetLang,
             inputDevice: configuration.inputDevice,
-            monitorSpeakers: configuration.monitorSpeakers
+            monitorSpeakers: configuration.monitorSpeakers,
+            pipeline: configuration.pipeline
         )
 
         return try ProcessEngineSessionHandle(

@@ -32,10 +32,6 @@ public final class AppModel {
     public private(set) var enabledModels: Set<TranslationModel> = []
     public private(set) var defaultModel: TranslationModel?
 
-    public func setDefaultModel(_ model: TranslationModel) {}
-
-    public func setModelEnabled(_ model: TranslationModel, enabled: Bool) {}
-
     public private(set) var hasAPIKey: Bool = false
     public private(set) var microphonePermission: MicrophoneAuthorizationState = .notDetermined
 
@@ -183,6 +179,9 @@ public final class AppModel {
         self.transportState = .disconnected
         self.statusLabel = TransportState.disconnected.canonicalLabel
 
+        if hasAPIKey {
+            restoreModels(persisted)
+        }
         registerCurrentHotkey(reportFailure: false)
     }
 
@@ -208,6 +207,45 @@ public final class AppModel {
     public func openAudioMIDISetup() {
         let url = URL(fileURLWithPath: "/System/Applications/Utilities/Audio MIDI Setup.app")
         NSWorkspace.shared.open(url)
+    }
+
+    private func restoreModels(_ settings: PersistedSettings) {
+        enabledModels = settings.enabledModels.isEmpty ? Set(TranslationModel.allCases) : settings.enabledModels
+        defaultModel = settings.defaultModel ?? .livePrompt
+    }
+
+    public func setDefaultModel(_ model: TranslationModel) {
+        guard enabledModels.contains(model), model != defaultModel else { return }
+        guard !isPTTPressed else {
+            lastNoticeMessage = nil
+            lastErrorMessage = "请先松开说话快捷键，再切换翻译模型。"
+            return
+        }
+        defaultModel = model
+        persistSettings()
+        restartSessionIfRunning()
+    }
+
+    public func setModelEnabled(_ model: TranslationModel, enabled: Bool) {
+        guard hasAPIKey, enabledModels.contains(model) != enabled else { return }
+        if enabled {
+            enabledModels.insert(model)
+            if defaultModel == nil { defaultModel = model }
+        } else {
+            guard model != defaultModel else {
+                lastNoticeMessage = "请先将其他模型设为默认，再关闭此模型。"
+                return
+            }
+            enabledModels.remove(model)
+        }
+        persistSettings()
+    }
+
+    private func clearModels() {
+        hasAPIKey = false
+        enabledModels = []
+        defaultModel = nil
+        persistSettings()
     }
 
     public func setTargetLanguage(_ code: String) {
@@ -350,7 +388,7 @@ public final class AppModel {
     }
 
     @discardableResult
-    public func saveAPIKey(_ rawKey: String) -> Bool {
+    public func saveAPIKey(_ rawKey: String, enabling requestedModel: TranslationModel = .livePrompt) -> Bool {
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             lastErrorMessage = "请输入有效的 Gemini API 密钥。"
@@ -358,7 +396,14 @@ public final class AppModel {
         }
         do {
             try keychainStore.saveAPIKey(trimmed)
-            hasAPIKey = keychainStore.hasAPIKey()
+            guard keychainStore.hasAPIKey() else {
+                lastErrorMessage = "无法确认钥匙串中的密钥，请重试。"
+                return false
+            }
+            hasAPIKey = true
+            if enabledModels.isEmpty {
+                setModelEnabled(requestedModel, enabled: true)
+            }
             lastErrorMessage = nil
             lastNoticeMessage = "Gemini API 密钥已安全保存至系统钥匙串。"
             return true
@@ -371,7 +416,10 @@ public final class AppModel {
     public func deleteAPIKey() {
         do {
             try keychainStore.deleteAPIKey()
-            hasAPIKey = keychainStore.hasAPIKey()
+            if !keychainStore.hasAPIKey() {
+                if isSessionRunning { stopSession() }
+                clearModels()
+            }
             lastErrorMessage = nil
             lastNoticeMessage = "已从系统钥匙串删除 Gemini API 密钥。"
         } catch {
@@ -448,10 +496,11 @@ public final class AppModel {
             guard let loaded = try keychainStore.loadAPIKey(),
                   !loaded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else {
-                hasAPIKey = false
+                clearModels()
                 lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "missing_api_key")
                 return
             }
+            if !hasAPIKey { restoreModels(settingsStore.load()) }
             apiKey = loaded
             hasAPIKey = true
         } catch {
@@ -477,7 +526,8 @@ public final class AppModel {
             apiKey: apiKey,
             targetLang: targetLanguage,
             inputDevice: selectedInputDeviceName,
-            monitorSpeakers: monitorSpeakers
+            monitorSpeakers: monitorSpeakers,
+            pipeline: defaultModel
         )
 
         do {
@@ -632,7 +682,9 @@ public final class AppModel {
                 selectedInputDeviceName: selectedInputDeviceName,
                 monitorSpeakers: monitorSpeakers,
                 hotkeyBinding: hotkeyBinding,
-                hideHUDWhenIdle: hideHUDWhenIdle
+                hideHUDWhenIdle: hideHUDWhenIdle,
+                enabledModels: enabledModels,
+                defaultModel: defaultModel
             )
         )
     }

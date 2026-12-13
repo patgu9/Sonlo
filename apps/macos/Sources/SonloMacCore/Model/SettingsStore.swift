@@ -2,6 +2,8 @@ import Carbon.HIToolbox
 import Foundation
 
 public struct PersistedSettings: Equatable, Sendable {
+    public var enabledModels: Set<TranslationModel>
+    public var defaultModel: TranslationModel?
     public var targetLanguage: String
     public var selectedInputDeviceName: String?
     public var monitorSpeakers: Bool
@@ -13,8 +15,13 @@ public struct PersistedSettings: Equatable, Sendable {
         selectedInputDeviceName: String? = nil,
         monitorSpeakers: Bool = false,
         hotkeyBinding: HotkeyBinding = .defaultBinding,
-        hideHUDWhenIdle: Bool = false
+        hideHUDWhenIdle: Bool = false,
+        enabledModels: Set<TranslationModel> = [],
+        defaultModel: TranslationModel? = nil
     ) {
+        self.enabledModels = enabledModels
+        self.defaultModel = defaultModel.flatMap { enabledModels.contains($0) ? $0 : nil }
+            ?? TranslationModel.allCases.first(where: enabledModels.contains)
         self.targetLanguage = targetLanguage
         self.selectedInputDeviceName = selectedInputDeviceName
         self.monitorSpeakers = monitorSpeakers
@@ -30,6 +37,8 @@ public protocol SettingsStoring: Sendable {
 
 public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendable {
     private enum Keys {
+        static let enabledModels = "sonlo.settings.enabledModels"
+        static let defaultModel = "sonlo.settings.defaultModel"
         static let targetLanguage = "sonlo.settings.targetLanguage"
         static let selectedInputDeviceName = "sonlo.settings.selectedInputDeviceName"
         static let monitorSpeakers = "sonlo.settings.monitorSpeakers"
@@ -74,11 +83,17 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
             selectedInputDeviceName: selectedInputDeviceName,
             monitorSpeakers: monitorSpeakers,
             hotkeyBinding: binding,
-            hideHUDWhenIdle: hideHUDWhenIdle
+            hideHUDWhenIdle: hideHUDWhenIdle,
+            enabledModels: Set((userDefaults.stringArray(forKey: Keys.enabledModels) ?? [])
+                .compactMap(TranslationModel.init(rawValue:))),
+            defaultModel: userDefaults.string(forKey: Keys.defaultModel).flatMap(TranslationModel.init(rawValue:))
         )
     }
 
     public func save(_ settings: PersistedSettings) {
+        let enabled = TranslationModel.allCases.filter(settings.enabledModels.contains)
+        userDefaults.set(enabled.map(\.rawValue), forKey: Keys.enabledModels)
+        userDefaults.set(settings.defaultModel?.rawValue, forKey: Keys.defaultModel)
         let normalizedLanguage = LanguageCatalog.normalize(settings.targetLanguage) ?? LanguageCatalog.defaultCode
         userDefaults.set(normalizedLanguage, forKey: Keys.targetLanguage)
 

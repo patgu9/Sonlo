@@ -8,6 +8,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var keyEditor: NSWindow?
 
     private let model: AppModel
+    private var requestedModel: TranslationModel = .livePrompt
     public let uiState = SettingsTransientState()
     private let activateApplication: @MainActor () -> Void
     private var deviceRefreshTask: Task<Void, Never>?
@@ -60,6 +61,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     @discardableResult
     public func openAPIKeyWindow(for requestedModel: TranslationModel = .livePrompt) -> NSWindow {
+        self.requestedModel = requestedModel
         let editor: NSWindow
         if let keyEditor {
             editor = keyEditor
@@ -70,7 +72,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 backing: .buffered,
                 defer: false
             )
-            editor.title = "Gemini Live · API 密钥"
+            editor.title = "Google · API 密钥"
             editor.isReleasedWhenClosed = false
             editor.delegate = self
             editor.contentView = NSHostingView(rootView: APIKeyEditorView(
@@ -88,7 +90,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func saveAPIKeyDraft() {
         guard let keyEditor, uiState.canSaveDraft else { return }
-        if model.saveAPIKey(uiState.draftAPIKey) {
+        if model.saveAPIKey(uiState.draftAPIKey, enabling: requestedModel) {
             keyEditor.close()
         } else {
             uiState.saveError = model.lastErrorMessage
@@ -100,8 +102,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             return existing
         }
 
-        let hostingView = NSHostingView(rootView: SettingsRootView(model: model) { [weak self] in
-            self?.openAPIKeyWindow()
+        let hostingView = NSHostingView(rootView: SettingsRootView(model: model) { [weak self] option in
+            self?.openAPIKeyWindow(for: option)
         })
         hostingView.safeAreaRegions = []
         hostingView.sizingOptions = [.minSize]

@@ -12,6 +12,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var needsRebuildAfterMenuClose = false
 
     private var microphoneMenuItem: NSMenuItem?
+    private let modelSubmenu = NSMenu(title: "翻译服务")
+    private var modelMenuItem: NSMenuItem?
+    private var renderedModels: [TranslationModel]?
     private var languageMenuItem: NSMenuItem?
     private var renderedMicrophoneRootTitle: String?
     private var renderedMicrophoneOptions: [MenuBarMicrophoneOption]?
@@ -48,6 +51,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.delegate = self
         microphoneSubmenu.autoenablesItems = false
+        modelSubmenu.autoenablesItems = false
         languageSubmenu.autoenablesItems = false
 
         rebuildMenu()
@@ -143,6 +147,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             _ = model.selectedInputDeviceName
             _ = model.monitorSpeakers
             _ = model.hotkeyRegistered
+            _ = model.enabledModels
+            _ = model.defaultModel
             _ = model.hasAPIKey
             _ = model.microphonePermission
             _ = model.deviceSnapshot
@@ -156,6 +162,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 if self.isMenuOpen {
                     self.needsRebuildAfterMenuClose = true
                     self.updateMicrophoneSubmenuInPlace()
+                    self.updateModelSubmenu()
                 } else {
                     self.rebuildMenu()
                 }
@@ -201,6 +208,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         // Detach persistent submenus before clearing top-level items so AppKit clears supermenu links first.
         microphoneMenuItem?.submenu = nil
         languageMenuItem?.submenu = nil
+        modelMenuItem?.submenu = nil
         menu.removeAllItems()
 
         let openSettingsItem = NSMenuItem(
@@ -274,6 +282,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         languageMenuItem = languageRootItem
         menu.addItem(languageRootItem)
 
+        updateModelSubmenu()
+        let modelRoot = NSMenuItem(title: modelSubmenu.title, action: nil, keyEquivalent: "")
+        modelRoot.submenu = modelSubmenu
+        modelMenuItem = modelRoot
+        menu.addItem(modelRoot)
+
         menu.addItem(.separator())
 
         let checkForUpdatesItem = NSMenuItem(
@@ -294,6 +308,40 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         quitItem.target = self
         quitItem.identifier = MenuBarItemIdentifier.quit
         menu.addItem(quitItem)
+    }
+
+    private func updateModelSubmenu() {
+        let enabled = TranslationModel.allCases.filter(model.enabledModels.contains)
+        if enabled != renderedModels {
+            renderedModels = enabled
+            modelSubmenu.removeAllItems()
+            for option in enabled {
+                let item = modelSubmenu.addItem(
+                    withTitle: option.title, action: #selector(selectModel(_:)), keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = option
+            }
+            if !enabled.isEmpty { modelSubmenu.addItem(.separator()) }
+            let manage = modelSubmenu.addItem(
+                withTitle: "管理模型…", action: #selector(manageModels), keyEquivalent: ""
+            )
+            manage.target = self
+        }
+        for item in modelSubmenu.items {
+            guard let option = item.representedObject as? TranslationModel else { continue }
+            item.state = model.defaultModel == option ? .on : .off
+            item.isEnabled = !model.isPTTPressed
+        }
+    }
+
+    @objc private func selectModel(_ sender: NSMenuItem) {
+        guard let option = sender.representedObject as? TranslationModel else { return }
+        model.setDefaultModel(option)
+    }
+
+    @objc private func manageModels() {
+        handleOpenSettings(section: .apiKey)
     }
 
     private func populateMicrophoneSubmenu(_ submenu: NSMenu, with options: [MenuBarMicrophoneOption]) {

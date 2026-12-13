@@ -193,6 +193,7 @@ struct EngineProtocolTests {
                 sys.stdout.flush()
                 break
             elif cmd == "start":
+                assert msg.get("pipeline") == "live-translate"
                 part = json.dumps({"SessionReady": {"target_lang": msg["target_lang"], "route": "Sonlo Virtual Mic", "aec_status": "active"}}) + "\\n"
                 sys.stdout.write(part[:12])
                 sys.stdout.flush()
@@ -224,7 +225,8 @@ struct EngineProtocolTests {
                 apiKey: "test-key",
                 targetLang: "en",
                 inputDevice: nil,
-                monitorSpeakers: false
+                monitorSpeakers: false,
+                pipeline: .liveTranslate
             )
         ) { _, notification in
             collector.append(notification)

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SettingsRootView: View {
     let model: AppModel
-    let openAPIKeyWindow: () -> Void
+    let openAPIKeyWindow: (TranslationModel) -> Void
     @FocusState private var focusedSection: SettingsSection?
 
     var body: some View {

@@ -24,6 +24,8 @@ enum HelperCommand {
         api_key: Zeroizing<String>,
         target_lang: String,
         #[serde(default)]
+        pipeline: Option<String>,
+        #[serde(default)]
         input_device: Option<String>,
         #[serde(default)]
         monitor_speakers: bool,
@@ -40,6 +42,7 @@ impl fmt::Debug for HelperCommand {
             Self::Devices => f.write_str("Devices"),
             Self::Start {
                 api_key: _,
+                pipeline: _,
                 target_lang,
                 input_device,
                 monitor_speakers,
@@ -270,6 +273,7 @@ where
             },
             HelperCommand::Start {
                 api_key,
+                pipeline,
                 target_lang,
                 input_device,
                 monitor_speakers,
@@ -281,7 +285,7 @@ where
                 let normalized_input =
                     input_device.and_then(|name| (!name.trim().is_empty()).then_some(name));
                 let config = FfiSessionConfig {
-                    pipeline: None,
+                    pipeline,
                     system_prompt: None,
                     terms_prompt: None,
                     provider: "gemini".to_string(),
@@ -749,6 +753,7 @@ mod tests {
 
         let cmd = HelperCommand::Start {
             api_key: Zeroizing::new("debug-secret-key".into()),
+            pipeline: Some("live-translate".into()),
             target_lang: "en".into(),
             input_device: None,
             monitor_speakers: false,

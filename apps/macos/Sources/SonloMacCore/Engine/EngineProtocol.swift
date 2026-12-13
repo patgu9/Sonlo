@@ -221,12 +221,14 @@ private struct StartCommandPayload: Encodable {
     let targetLang: String
     let inputDevice: String?
     let monitorSpeakers: Bool
+    let pipeline: TranslationModel?
 
     enum CodingKeys: String, CodingKey {
         case cmd
         case apiKey = "api_key"
         case targetLang = "target_lang"
         case inputDevice = "input_device"
+        case pipeline
         case monitorSpeakers = "monitor_speakers"
     }
 
@@ -237,6 +239,7 @@ private struct StartCommandPayload: Encodable {
         try container.encode(targetLang, forKey: .targetLang)
         // Always emit explicit null when inputDevice is nil per helper protocol.
         try container.encode(inputDevice, forKey: .inputDevice)
+        try container.encodeIfPresent(pipeline?.rawValue, forKey: .pipeline)
         try container.encode(monitorSpeakers, forKey: .monitorSpeakers)
     }
 }
@@ -399,13 +402,14 @@ public enum EngineProtocolCodec {
         switch command {
         case .devices:
             data = try encoder.encode(SimpleCommandPayload(cmd: "devices"))
-        case let .start(apiKey, targetLang, inputDevice, monitorSpeakers, _):
+        case let .start(apiKey, targetLang, inputDevice, monitorSpeakers, pipeline):
             data = try encoder.encode(
                 StartCommandPayload(
                     apiKey: apiKey,
                     targetLang: targetLang,
                     inputDevice: inputDevice,
-                    monitorSpeakers: monitorSpeakers
+                    monitorSpeakers: monitorSpeakers,
+                    pipeline: pipeline
                 )
             )
         case .down:

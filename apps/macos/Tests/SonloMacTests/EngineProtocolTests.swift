@@ -55,23 +55,43 @@ struct EngineProtocolTests {
     }
 
     @Test func debugDescriptionsRedactAPIKey() {
+        let secret = "test-only-api-key"
         let cmd = EngineCommand.start(
-            apiKey: "AIzaSySuperSecretValue999",
+            apiKey: secret,
             targetLang: "en",
             inputDevice: "Mic",
             monitorSpeakers: false
         )
-        #expect(!cmd.debugDescription.contains("AIzaSySuperSecretValue999"))
-        #expect(cmd.debugDescription.contains("<redacted>"))
-
         let config = EngineSessionConfiguration(
-            apiKey: "AIzaSySuperSecretValue999",
+            apiKey: secret,
             targetLang: "en",
             inputDevice: nil,
             monitorSpeakers: false
         )
-        #expect(!config.debugDescription.contains("AIzaSySuperSecretValue999"))
+        let payload = StartCommandPayload(
+            apiKey: secret,
+            targetLang: "en",
+            inputDevice: "Mic",
+            monitorSpeakers: false,
+            pipeline: nil
+        )
+
+        #expect(!cmd.debugDescription.contains(secret))
+        #expect(cmd.debugDescription.contains("<redacted>"))
+        #expect(!config.debugDescription.contains(secret))
         #expect(config.debugDescription.contains("<redacted>"))
+
+        func checkRedaction<T>(_ value: T) {
+            let description = String(describing: value)
+            let reflection = String(reflecting: value)
+            #expect(!description.contains(secret))
+            #expect(description.contains("<redacted>"))
+            #expect(!reflection.contains(secret))
+            #expect(reflection.contains("<redacted>"))
+        }
+        checkRedaction(cmd)
+        checkRedaction(config)
+        checkRedaction(payload)
     }
 
     @Test func decodesDevicesSnapshotEnvelope() throws {

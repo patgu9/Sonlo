@@ -215,7 +215,7 @@ private struct SimpleCommandPayload: Encodable {
     let cmd: String
 }
 
-private struct StartCommandPayload: Encodable {
+struct StartCommandPayload: Encodable {
     let cmd: String = "start"
     let apiKey: String
     let targetLang: String

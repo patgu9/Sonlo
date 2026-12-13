@@ -57,6 +57,11 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolb
         return targetWindow
     }
 
+    @discardableResult
+    public func openAPIKeyWindow() -> NSWindow { NSWindow() }
+
+    func saveAPIKeyDraft() {}
+
     private func ensureWindow() -> NSWindow {
         if let existing = window {
             return existing

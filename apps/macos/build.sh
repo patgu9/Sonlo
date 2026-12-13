@@ -34,7 +34,7 @@ smoke_check_bundle() {
   (
     trap 'rm -rf "${smoke_tmp}"' EXIT
     smoke_app="${smoke_tmp}/Sonlo.app"
-    ditto "${bundle_path}" "${smoke_app}"
+    ditto --noextattr --norsrc "${bundle_path}" "${smoke_app}"
 
     bundled_manifest="${smoke_app}/Contents/Resources/device-manifest.json"
     if [[ ! -f "${bundled_manifest}" ]]; then
@@ -119,26 +119,33 @@ if [[ ! -x "${APP_BIN}" ]]; then
   exit 1
 fi
 
-echo "[sonlo-macos] 3/5 Packaging dist/Sonlo.app..."
-APP_BUNDLE="${DEFAULT_APP_BUNDLE}"
-CONTENTS_DIR="${APP_BUNDLE}/Contents"
+echo "[sonlo-macos] 3/5 Packaging staged Sonlo.app..."
+STAGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/sonlo-stage.XXXXXX")"
+trap 'rm -rf "${STAGE_TMP:-}"' EXIT
+
+STAGE_BUNDLE="${STAGE_TMP}/Sonlo.app"
+CONTENTS_DIR="${STAGE_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
-rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
-cp "${SCRIPT_DIR}/Info.plist" "${CONTENTS_DIR}/Info.plist"
-cp "${APP_BIN}" "${MACOS_DIR}/Sonlo"
-cp "${ENGINE_BIN}" "${MACOS_DIR}/sonlo-engine"
-cp "${MANIFEST_SRC}" "${RESOURCES_DIR}/device-manifest.json"
+cp -X "${SCRIPT_DIR}/Info.plist" "${CONTENTS_DIR}/Info.plist"
+cp -X "${APP_BIN}" "${MACOS_DIR}/Sonlo"
+cp -X "${ENGINE_BIN}" "${MACOS_DIR}/sonlo-engine"
+cp -X "${MANIFEST_SRC}" "${RESOURCES_DIR}/device-manifest.json"
 chmod +x "${MACOS_DIR}/Sonlo" "${MACOS_DIR}/sonlo-engine"
 
-echo "[sonlo-macos] 4/5 Ad-hoc signing dist/Sonlo.app..."
+echo "[sonlo-macos] 4/5 Ad-hoc signing staged Sonlo.app..."
 codesign --force --sign - "${MACOS_DIR}/sonlo-engine"
 codesign --force --sign - "${MACOS_DIR}/Sonlo"
-codesign --force --deep --sign - "${APP_BUNDLE}"
-codesign --verify --deep --strict "${APP_BUNDLE}"
+codesign --force --deep --sign - "${STAGE_BUNDLE}"
+codesign --verify --deep --strict "${STAGE_BUNDLE}"
+
+APP_BUNDLE="${DEFAULT_APP_BUNDLE}"
+mkdir -p "${DIST_DIR}"
+rm -rf "${APP_BUNDLE}"
+ditto --noextattr --norsrc "${STAGE_BUNDLE}" "${APP_BUNDLE}"
 
 echo "[sonlo-macos] 5/5 Running relocated packaged smoke check..."
 smoke_check_bundle "${APP_BUNDLE}" "${MANIFEST_SRC}"

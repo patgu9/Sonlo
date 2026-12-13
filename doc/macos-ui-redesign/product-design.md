@@ -186,7 +186,8 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | Current state | Event | Result |
 | --- | --- | --- |
 | Idle | Click shortcut | Listen in place |
-| Listening | Invalid key or missing Fn access | Keep listening with inline feedback |
+| Listening | Invalid key | Keep listening with inline feedback |
+| Listening or confirming a warning | Fn access is missing | End the edit, restore the saved shortcut, and keep **去授权** visible. Leave the session running. |
 | Listening | Blocking conflict or registration failure | Show conflict and allow retry |
 | Listening | Warning | Wait for a choice |
 | Warning | Confirm | Save on success. Show a conflict on failure |

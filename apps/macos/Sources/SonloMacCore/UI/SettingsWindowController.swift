@@ -7,6 +7,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let model: AppModel
     private let uiState = SettingsTransientState()
     private let activateApplication: @MainActor () -> Void
+    private var deviceRefreshTask: Task<Void, Never>?
 
     public private(set) var window: NSWindow?
 
@@ -29,6 +30,10 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         model.refreshPermissionStatus()
 
         let targetWindow = ensureWindow()
+        scheduleDeviceRefresh()
+        if targetWindow.isMiniaturized {
+            targetWindow.deminiaturize(nil)
+        }
         activateApplication()
         targetWindow.makeKeyAndOrderFront(nil)
         targetWindow.orderFrontRegardless()
@@ -60,6 +65,19 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         self.window = created
         return created
+    }
+
+    private func scheduleDeviceRefresh() {
+        guard deviceRefreshTask == nil else { return }
+        deviceRefreshTask = Task { @MainActor [weak self] in
+            defer { self?.deviceRefreshTask = nil }
+            await self?.model.refreshDevices()
+        }
+    }
+
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        model.refreshPermissionStatus()
+        scheduleDeviceRefresh()
     }
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {

@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 public final class MenuBarController: NSObject {
     private let model: AppModel
-    private let onOpenSettings: @MainActor () -> Void
+    private let onOpenSettings: @MainActor (SettingsSection?) -> Void
     private let onQuit: @MainActor () -> Void
     private var cancellables: Set<AnyCancellable> = []
 
@@ -14,16 +14,33 @@ public final class MenuBarController: NSObject {
 
     public init(
         model: AppModel,
-        onOpenSettings: @escaping @MainActor () -> Void,
+        onOpenSettingsSection: @escaping @MainActor (SettingsSection?) -> Void,
         onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
     ) {
         self.model = model
-        self.onOpenSettings = onOpenSettings
+        self.onOpenSettings = onOpenSettingsSection
         self.onQuit = onQuit
         super.init()
         menu.autoenablesItems = false
         bindModel()
         rebuildMenu()
+    }
+
+    public convenience init(
+        model: AppModel,
+        onOpenSettings: @escaping @MainActor () -> Void,
+        onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+    ) {
+        self.init(
+            model: model,
+            onOpenSettingsSection: { section in
+                if let section {
+                    model.selectedSection = section
+                }
+                onOpenSettings()
+            },
+            onQuit: onQuit
+        )
     }
 
     private func bindModel() {
@@ -143,7 +160,26 @@ public final class MenuBarController: NSObject {
     }
 
     @objc private func handleToggleSession() {
-        model.toggleSession()
+        if model.isSessionRunning {
+            model.stopSession()
+            return
+        }
+
+        model.refreshPermissionStatus()
+        if model.microphonePermission != .authorized {
+            onOpenSettings(.permissionsAndDevices)
+            return
+        }
+
+        if !model.hasAPIKey {
+            onOpenSettings(.apiKey)
+            return
+        }
+
+        model.startSession()
+        if !model.isSessionRunning && !model.hasAPIKey {
+            onOpenSettings(.apiKey)
+        }
     }
 
     @objc private func handleSelectLanguage(_ sender: NSMenuItem) {
@@ -152,12 +188,11 @@ public final class MenuBarController: NSObject {
     }
 
     @objc private func handleOpenAudioSettings() {
-        model.selectedSection = .audioAndLanguage
-        onOpenSettings()
+        onOpenSettings(.audioAndLanguage)
     }
 
     @objc private func handleOpenSettings() {
-        onOpenSettings()
+        onOpenSettings(nil)
     }
 
     @objc private func handleQuit() {

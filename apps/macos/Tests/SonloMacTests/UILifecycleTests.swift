@@ -24,7 +24,12 @@ struct UILifecycleTests {
         let window = controller.openSettings(section: .general)
         defer { window.close() }
         let host = try #require(window.contentView)
-        window.display()
+        func focusWindow() {
+            window.makeKeyAndOrderFront(nil)
+            window.display()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        focusWindow()
 
         func focusedFrame() throws -> NSRect {
             let focused = try #require(window.firstResponder as? NSView)
@@ -1580,6 +1585,7 @@ extension UILifecycleTests {
             window.contentView = host
             window.setContentSize(size)
             window.display()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             try #require(host.bounds.size == size)
 
             func findView(in view: NSView, matching matches: (NSView) -> Bool) -> NSView? {
@@ -1590,13 +1596,30 @@ extension UILifecycleTests {
                 return nil
             }
             let hintText = "使用 Fn 需授权"
-            let hint = findView(in: host) { $0.accessibilityValue() as? String == hintText }
+            var visited = Set<ObjectIdentifier>()
+            func findHint(in element: any NSAccessibilityProtocol) -> (any NSAccessibilityProtocol)? {
+                guard visited.insert(ObjectIdentifier(element)).inserted else { return nil }
+                if element.accessibilityValue() as? String == hintText ||
+                    element.accessibilityTitle() == hintText ||
+                    element.accessibilityLabel() == hintText {
+                    return element
+                }
+                for child in (element as? NSView)?.subviews ?? [] {
+                    if let match = findHint(in: child) { return match }
+                }
+                for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                    if let match = findHint(in: child) { return match }
+                }
+                return nil
+            }
+            let hint = findHint(in: host)
             if authorized {
                 #expect(hint == nil)
             } else {
                 let displayed = try #require(hint)
                 let singleLine = NSHostingView(rootView: Text(hintText).font(.footnote).fixedSize())
-                #expect(displayed.bounds.height == singleLine.fittingSize.height)
+                let height = (displayed as? NSView)?.bounds.height ?? displayed.accessibilityFrame().height
+                #expect(height == singleLine.fittingSize.height)
             }
             let recorder = try #require(findView(in: host) {
                 type(of: $0) == NSView.self && $0.bounds.size == NSSize(width: 104, height: 28)
@@ -1625,8 +1648,14 @@ extension UILifecycleTests {
         defer { model.stopSession() }
         window.display()
         #expect(window.attachedSheet == nil)
+
+        func pumpWindow() {
+            window.display()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+
         model.beginHotkeyRecording()
-        window.display()
+        for _ in 0..<5 { pumpWindow() }
         for flags: NSEvent.ModifierFlags in [.function, []] {
             NSApplication.shared.sendEvent(try makeKeyEvent(
                 type: .flagsChanged, characters: "", modifiers: flags, keyCode: 63
@@ -1639,11 +1668,6 @@ extension UILifecycleTests {
                 if let match = button(title, in: child) { return match }
             }
             return nil
-        }
-
-        func pumpWindow() {
-            window.display()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
 
         for action in ["取消", "去授权"] {

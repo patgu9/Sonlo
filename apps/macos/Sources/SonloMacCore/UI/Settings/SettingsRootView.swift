@@ -81,6 +81,9 @@ struct SettingsRootView: View {
         .padding(.bottom, 10)
         .frame(width: SonloDesignTokens.sidebarWidth)
         .background(.regularMaterial)
+        .onAppear {
+            if focusedSection == nil { focusedSection = model.selectedSection }
+        }
     }
 
     private func iconColor(_ section: SettingsSection) -> Color {

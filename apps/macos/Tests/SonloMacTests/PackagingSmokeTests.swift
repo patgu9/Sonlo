@@ -24,40 +24,53 @@ struct PackagingSmokeTests {
         repoRoot.appendingPathComponent("apps/macos/Info.plist")
     }
 
-    private static let validHelperScript = """
-    #!/usr/bin/env python3
-    import json, os, pathlib, sys
-    if os.environ.get("SONLO_DEVICE_MANIFEST_PATH"):
-        sys.exit("SONLO_DEVICE_MANIFEST_PATH should be unset during smoke check")
-    manifest = pathlib.Path(__file__).resolve().parent.parent / "Resources" / "device-manifest.json"
-    if not manifest.is_file():
-        print(json.dumps({"failure": "audio_error"}))
-        sys.exit(0)
-    for raw in sys.stdin:
-        msg = json.loads(raw)
-        if msg.get("cmd") == "devices":
-            print(json.dumps({"devices": {
-                "platform": "mac_os",
-                "physical_mics": [],
-                "virtual_mic_ready": False,
-                "default_mic_loopback": False,
-                "output_route": "built_in_speaker",
-                "aec_capability": "mac_os_voice_processing_io"
-            }}))
-            break
-    """
+    private static let validHelper = Result { try compileHelper(failDevices: false) }
+    private static let failingDevicesHelper = Result { try compileHelper(failDevices: true) }
 
-    private static let failingDevicesHelperScript = """
-    #!/usr/bin/env python3
-    import json, sys
-    for raw in sys.stdin:
-        msg = json.loads(raw)
-        if msg.get("cmd") == "devices":
-            print(json.dumps({"failure": "audio_error"}))
-            break
-    """
+    private static func compileHelper(failDevices: Bool) throws -> Data {
+        let source = #"""
+        import Foundation
 
-    private func runProcess(_ executable: String, arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+        let failure = #"{"failure":"audio_error"}"#
+        #if FAIL_DEVICES
+        let response = failure
+        #else
+        if let path = ProcessInfo.processInfo.environment["SONLO_DEVICE_MANIFEST_PATH"], !path.isEmpty {
+            FileHandle.standardError.write(Data("SONLO_DEVICE_MANIFEST_PATH should be unset during smoke check\n".utf8))
+            exit(1)
+        }
+        let manifest = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/device-manifest.json")
+        guard (try? manifest.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            print(failure)
+            exit(0)
+        }
+        let response = #"{"devices":{"platform":"mac_os","physical_mics":[],"virtual_mic_ready":false,"default_mic_loopback":false,"output_route":"built_in_speaker","aec_capability":"mac_os_voice_processing_io"}}"#
+        #endif
+
+        while let line = readLine() {
+            let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            if message?["cmd"] as? String == "devices" {
+                print(response)
+                break
+            }
+        }
+        """#
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("sonlo-helper-\(UUID().uuidString)")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("main.swift")
+        let output = directory.appendingPathComponent("sonlo-engine")
+        try source.write(to: input, atomically: true, encoding: .utf8)
+        let flags = failDevices ? ["-D", "FAIL_DEVICES"] : []
+        let result = try Self.runProcess("/usr/bin/swiftc", arguments: flags + [input.path, "-o", output.path])
+        try #require(result.status == 0, "swiftc failed: \(result.stderr)")
+        return try Data(contentsOf: output)
+    }
+
+    private static func runProcess(_ executable: String, arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -79,7 +92,7 @@ struct PackagingSmokeTests {
     private func makeSignedBundle(
         in tempDir: URL,
         manifestData: Data?,
-        helperScript: String,
+        helper: Data,
         tamperBundleAfterSigning: Bool = false
     ) throws -> URL {
         let fm = FileManager.default
@@ -96,7 +109,7 @@ struct PackagingSmokeTests {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appExecURL.path)
 
         let helperURL = macOSDir.appendingPathComponent("sonlo-engine")
-        try Data(helperScript.utf8).write(to: helperURL)
+        try helper.write(to: helperURL)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
 
         let manifestDestURL = resourcesDir.appendingPathComponent("device-manifest.json")
@@ -105,10 +118,10 @@ struct PackagingSmokeTests {
         }
 
         for target in [helperURL.path, appExecURL.path] {
-            let result = try runProcess("/usr/bin/codesign", arguments: ["--force", "--sign", "-", target])
+            let result = try Self.runProcess("/usr/bin/codesign", arguments: ["--force", "--sign", "-", target])
             #expect(result.status == 0, "codesign failed on \(target): \(result.stderr)")
         }
-        let deepResult = try runProcess("/usr/bin/codesign", arguments: ["--force", "--deep", "--sign", "-", bundleURL.path])
+        let deepResult = try Self.runProcess("/usr/bin/codesign", arguments: ["--force", "--deep", "--sign", "-", bundleURL.path])
         #expect(deepResult.status == 0, "codesign --deep failed: \(deepResult.stderr)")
 
         if tamperBundleAfterSigning {
@@ -119,7 +132,7 @@ struct PackagingSmokeTests {
     }
 
     private func runSmokeCheck(bundleURL: URL) throws -> (status: Int32, stdout: String, stderr: String) {
-        try runProcess("/usr/bin/env", arguments: ["bash", Self.buildScriptURL.path, "--smoke-only", bundleURL.path])
+        try Self.runProcess("/usr/bin/env", arguments: ["bash", Self.buildScriptURL.path, "--smoke-only", bundleURL.path])
     }
 
     @Test func smokeCheckPassesForValidSignedBundleAndRejectsBrokenManifestSignatureOrDevices() throws {
@@ -134,7 +147,7 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: manifestData,
-                helperScript: Self.validHelperScript
+                helper: Self.validHelper.get()
             )
             let result = try runSmokeCheck(bundleURL: bundle)
             #expect(result.status == 0, "Expected valid bundle smoke check to pass, stderr: \(result.stderr)")
@@ -148,7 +161,7 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: nil,
-                helperScript: Self.validHelperScript
+                helper: Self.validHelper.get()
             )
             let result = try runSmokeCheck(bundleURL: bundle)
             #expect(result.status != 0)
@@ -162,7 +175,7 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: Data("{\"schema_version\":999}\n".utf8),
-                helperScript: Self.validHelperScript
+                helper: Self.validHelper.get()
             )
             let result = try runSmokeCheck(bundleURL: bundle)
             #expect(result.status != 0)
@@ -176,7 +189,7 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: manifestData,
-                helperScript: Self.validHelperScript,
+                helper: Self.validHelper.get(),
                 tamperBundleAfterSigning: true
             )
             let result = try runSmokeCheck(bundleURL: bundle)
@@ -191,7 +204,7 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: manifestData,
-                helperScript: Self.failingDevicesHelperScript
+                helper: Self.failingDevicesHelper.get()
             )
             let result = try runSmokeCheck(bundleURL: bundle)
             #expect(result.status != 0)
@@ -211,9 +224,9 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: manifestData,
-                helperScript: Self.validHelperScript
+                helper: Self.validHelper.get()
             )
-            let xattrResult = try runProcess(
+            let xattrResult = try Self.runProcess(
                 "/usr/bin/xattr",
                 arguments: ["-wx", "com.apple.FinderInfo", finderInfoHex, bundle.path]
             )
@@ -231,10 +244,10 @@ struct PackagingSmokeTests {
             let bundle = try makeSignedBundle(
                 in: tempDir,
                 manifestData: manifestData,
-                helperScript: Self.validHelperScript,
+                helper: Self.validHelper.get(),
                 tamperBundleAfterSigning: true
             )
-            let xattrResult = try runProcess(
+            let xattrResult = try Self.runProcess(
                 "/usr/bin/xattr",
                 arguments: ["-wx", "com.apple.FinderInfo", finderInfoHex, bundle.path]
             )

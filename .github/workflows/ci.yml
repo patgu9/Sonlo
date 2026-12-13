@@ -46,7 +46,9 @@ jobs:
         run: cargo test --workspace --no-default-features --locked
 
       - name: Run macOS Swift offline test suite
-        run: swift test --package-path apps/macos --scratch-path target/swift-macos
+        run: |
+          defaults write NSGlobalDomain AppleKeyboardUIMode -int 2
+          swift test --package-path apps/macos --scratch-path target/swift-macos
 
   windows-build-and-test:
     name: Build, Clippy & Offline Tests (Windows)

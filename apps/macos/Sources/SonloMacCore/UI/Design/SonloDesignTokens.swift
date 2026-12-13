@@ -1,7 +1,6 @@
 import SwiftUI
 
 enum SonloDesignTokens {
-    static let popoverWidth: CGFloat = 320
     static let settingsDefaultWidth: CGFloat = 540
     static let settingsDefaultHeight: CGFloat = 460
     static let settingsMinWidth: CGFloat = 500

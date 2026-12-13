@@ -19,6 +19,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         activateApplication: @escaping @MainActor () -> Void = {
             NSApp.activate(ignoringOtherApps: true)
         },
+        onCheckForUpdates: (@MainActor () -> Void)? = nil,
         terminateApplication: @escaping @MainActor () -> Void = {
             NSApp.terminate(nil)
         },
@@ -40,6 +41,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             onOpenSettingsSection: { [weak settingsController] section in
                 _ = settingsController?.openSettings(section: section)
             },
+            onCheckForUpdates: onCheckForUpdates,
             onQuit: terminateApplication,
             activateApplication: activateApplication
         )
@@ -48,7 +50,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
 
     @discardableResult
     public func openSettings(section: SettingsSection? = nil) -> NSWindow {
-        menuBarController.closePopover()
+        menuBarController.dismissMenu()
         return settingsWindowController.openSettings(section: section)
     }
 
@@ -177,7 +179,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        menuBarController.closePopover()
+        menuBarController.dismissMenu()
         model.handleSystemSafetyEvent(.appWillTerminate)
         lifecycleMonitor.stop()
         hudController.hide()

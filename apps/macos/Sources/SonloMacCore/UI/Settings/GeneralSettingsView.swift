@@ -6,24 +6,11 @@ struct GeneralSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                LabeledContent("触发快捷键") {
+            Section("快捷键") {
+                LabeledContent("按住说话快捷键") {
                     HotkeyRecorderFieldView(model: model)
                 }
-                Picker("常用预设", selection: $model.hotkeyPresetBinding) {
-                    ForEach(HotkeyPreset.allCases) { preset in
-                        let suffix = model.presetConflicts[preset] == nil ? "" : "（可能冲突）"
-                        Text(preset.displayName + suffix).tag(Optional(preset))
-                    }
-                    if model.hotkeyPreset == nil {
-                        Text("自定义（\(model.hotkeyBinding.compactHint)）").tag(HotkeyPreset?.none)
-                    }
-                }
                 hotkeyStatus.font(.footnote)
-            } header: {
-                Text("快捷键")
-            } footer: {
-                Text("在其他应用中按住快捷键说话即可实时翻译，松开自动静音。")
             }
 
             Section {
@@ -57,7 +44,7 @@ struct GeneralSettingsView: View {
     private var hotkeyStatus: some View {
         switch model.hotkeyRecordingStatus {
         case .listening:
-            Text("按 Esc 取消录制。").foregroundStyle(.secondary)
+            Text("按下组合键、F1–F20 或 Fn 键完成录制，按 Esc 取消。").foregroundStyle(.secondary)
         case let .validationError(message):
             Text(message).foregroundStyle(.secondary)
         case let .blockingConflict(candidate, conflict):
@@ -74,15 +61,34 @@ struct GeneralSettingsView: View {
             }
         case .idle:
             if !model.hotkeyRegistered || model.hotkeyConflict != nil {
-                HStack {
+                VStack(alignment: .leading) {
                     Label(model.hotkeyConflict?.message ?? "快捷键尚未注册。", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    Button("重新检测", action: model.recheckAndRebindHotkey)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        if model.hotkeyConflict?.kind == .permissionRequired {
+                            Button("打开系统设置", action: model.openHotkeyPermissionSettings)
+                        }
+                        Button("重新检测", action: model.recheckAndRebindHotkey)
+                        Spacer()
+                        resetButton
+                    }
                 }
             } else {
-                Label("快捷键可用，未检测到冲突", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Label("快捷键可用，未检测到冲突", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    resetButton
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var resetButton: some View {
+        if model.hotkeyBinding != .defaultBinding {
+            Button("恢复默认 Fn", action: model.resetHotkeyToDefault).buttonStyle(.link)
         }
     }
 

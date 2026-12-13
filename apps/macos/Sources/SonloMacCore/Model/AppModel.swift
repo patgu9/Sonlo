@@ -23,10 +23,8 @@ public final class AppModel {
     public private(set) var monitorSpeakers: Bool
     public private(set) var hotkeyBinding: HotkeyBinding
     public private(set) var hotkeyConflict: HotkeyConflict?
-    public private(set) var presetConflicts: [HotkeyPreset: HotkeyConflict] = [:]
     public private(set) var hotkeyRecordingStatus: HotkeyRecordingStatus = .idle
     public var isRecordingHotkey: Bool { hotkeyRecordingStatus != .idle }
-    public var hotkeyPreset: HotkeyPreset? { hotkeyBinding.matchedPreset }
     public private(set) var hideHUDWhenIdle: Bool
     public private(set) var hotkeyRegistered: Bool = false
     public private(set) var isCaptionLingering: Bool = false
@@ -68,11 +66,6 @@ public final class AppModel {
 
     private static let holdLanguageChangeBlockedMessage = "按住说话期间无法切换目标语言，请先松开快捷键后再切换。"
     private static let holdRestartBlockedMessage = "按住说话期间无法重启会话，请先松开快捷键后再试。"
-
-    public var hotkeyPresetBinding: HotkeyPreset? {
-        get { hotkeyPreset }
-        set { if let newValue { setHotkeyPreset(newValue) } }
-    }
 
     public var targetLanguageBinding: String {
         get { targetLanguage }
@@ -249,12 +242,12 @@ public final class AppModel {
         persistSettings()
     }
 
-    public func resetHotkeyToDefault() {}
+    public func resetHotkeyToDefault() {
+        setHotkeyBinding(.defaultBinding)
+    }
 
-    public func openHotkeyPermissionSettings() {}
-
-    public func setHotkeyPreset(_ preset: HotkeyPreset) {
-        setHotkeyBinding(preset.binding)
+    public func openHotkeyPermissionSettings() {
+        modifierPermissionProvider.openSystemSettings()
     }
 
     public func setHotkeyBinding(_ binding: HotkeyBinding) {
@@ -281,9 +274,9 @@ public final class AppModel {
     }
 
     public func handleRecordedKeyCandidate(_ candidate: HotkeyBinding) {
-        guard isRecordingHotkey, !candidate.isModifierOnlyKey else { return }
+        guard isRecordingHotkey, candidate.isFnKey || !candidate.isModifierOnlyKey else { return }
         guard candidate.isValidForPushToTalk else {
-            hotkeyRecordingStatus = .validationError(message: "请至少按住一个修饰键（⌘ / ⌥ / ⌃ / ⇧），或使用 F1–F20 功能键。")
+            hotkeyRecordingStatus = .validationError(message: "请按住修饰键组合、F1–F20 或单按 Fn 键。")
             return
         }
         if let conflict = hotkeyConflictChecker.checkConflict(for: candidate) {
@@ -301,19 +294,20 @@ public final class AppModel {
     }
 
     private func applyRecordedHotkey(_ candidate: HotkeyBinding, warning: HotkeyConflict?) {
-        switch register(candidate) {
-        case .registered:
-            hotkeyBinding = candidate
-            endRecording()
-            hotkeyRegistered = true
-            hotkeyConflict = warning
-            persistSettings()
-            refreshPresetConflicts()
-            clearUnboundError()
-        case .permissionRequired:
-            break
-        case let .failed(status):
+        let result = register(candidate)
+        if case let .failed(status) = result {
             hotkeyRecordingStatus = .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: status))
+            return
+        }
+        hotkeyBinding = candidate
+        endRecording()
+        hotkeyRegistered = result == .registered
+        hotkeyConflict = hotkeyRegistered ? warning : .permissionRequired
+        persistSettings()
+        if hotkeyRegistered {
+            clearUnboundError()
+        } else if activeSession != nil {
+            stopSession()
         }
     }
 
@@ -338,15 +332,6 @@ public final class AppModel {
         if hotkeyRegistered {
             hotkeyConflict = hotkeyConflictChecker.checkConflict(for: hotkeyBinding)
         }
-        refreshPresetConflicts()
-    }
-
-    private func refreshPresetConflicts() {
-        var conflicts: [HotkeyPreset: HotkeyConflict] = [:]
-        for preset in HotkeyPreset.allCases {
-            conflicts[preset] = preset == hotkeyPreset ? hotkeyConflict : hotkeyConflictChecker.checkConflict(for: preset.binding)
-        }
-        presetConflicts = conflicts
     }
 
     public func recheckAndRebindHotkey() {
@@ -652,10 +637,13 @@ public final class AppModel {
             hotkeyRegistered = true
             clearUnboundError()
         case .permissionRequired:
-            break
+            hotkeyRegistered = false
+            hotkeyConflict = .permissionRequired
         case let .failed(status):
             hotkeyRegistered = false
             hotkeyConflict = .registrationFailed(osStatus: status)
+        }
+        if !hotkeyRegistered {
             if activeSession != nil { stopSession() }
             if reportFailure {
                 lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "hotkey_unbound")

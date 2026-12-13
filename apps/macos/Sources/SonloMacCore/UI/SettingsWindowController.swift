@@ -44,7 +44,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             model.selectedSection = section
         }
         model.refreshPermissionStatus()
-        model.refreshHotkeyConflicts()
+        model.recheckAndRebindHotkey()
 
         let targetWindow = ensureWindow()
         syncWindowChrome()
@@ -149,7 +149,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     public func windowDidDeminiaturize(_ notification: Notification) {
         guard let target = notification.object as? NSWindow, target === window else { return }
         model.refreshPermissionStatus()
-        model.refreshHotkeyConflicts()
+        model.recheckAndRebindHotkey()
         scheduleDeviceRefresh()
     }
 
@@ -173,7 +173,7 @@ private final class APIKeyWindow: NSWindow {
 extension SettingsWindowController {
     public func windowDidBecomeKey(_ notification: Notification) {
         guard let target = notification.object as? NSWindow, target === window else { return }
-        model.refreshHotkeyConflicts()
+        model.recheckAndRebindHotkey()
     }
 
     public func windowDidResignKey(_ notification: Notification) {

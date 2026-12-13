@@ -4,37 +4,46 @@ struct HotkeyRecorderFieldView: View {
     let model: AppModel
     @State private var monitor = HotkeyRecorderMonitor()
 
+    @ViewBuilder
+    private var chord: some View {
+        if !model.isRecordingHotkey {
+            Text(model.hotkeyBinding.compactHint)
+                .foregroundStyle(model.isPTTPressed ? Color.white : Color.primary)
+        } else if case let .listening(symbols) = model.hotkeyRecordingStatus, !symbols.isEmpty {
+            Text(symbols.joined(separator: " ")).bold()
+        } else {
+            Text("按下快捷键…").foregroundStyle(.secondary)
+        }
+    }
+
     var body: some View {
-        HStack {
-            Button(action: model.beginHotkeyRecording) {
-                HStack(spacing: 6) {
-                    if model.isRecordingHotkey {
-                        Image(systemName: "record.circle")
-                            .foregroundStyle(Color.accentColor)
-                        if case let .listening(symbols) = model.hotkeyRecordingStatus, !symbols.isEmpty {
-                            KeycapChordView(symbols: symbols, highlighted: true)
-                        } else {
-                            Text("请按下组合键…")
-                        }
-                    } else {
-                        KeycapChordView(symbols: model.hotkeyBinding.keycapSymbols, highlighted: model.isPTTPressed)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.quaternary, in: Capsule())
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let recording = model.isRecordingHotkey
+        Button(action: model.beginHotkeyRecording) {
+            chord
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, recording ? 28 : 10)
+                .frame(minWidth: 168)
+                .frame(height: 28)
+                .background(shape.fill(model.isPTTPressed ? Color.green : Color.primary.opacity(0.14)))
                 .overlay {
-                    if model.isRecordingHotkey { Capsule().strokeBorder(Color.accentColor, lineWidth: 2) }
+                    shape.strokeBorder(recording ? Color.accentColor : Color.primary.opacity(0.12),
+                                       lineWidth: recording ? 1.5 : 0.5)
                 }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(model.isRecordingHotkey ? "正在录制，请按下组合键" : "录制快捷键，当前为 \(model.hotkeyBinding.displayName)")
-            if model.isRecordingHotkey {
-                Button("取消", action: model.cancelHotkeyRecording)
-                    .accessibilityLabel("取消录制快捷键")
-            } else {
-                Button("录制", action: model.beginHotkeyRecording)
-                    .accessibilityLabel("录制新的按住说话快捷键")
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(recording ? "正在录制按住说话快捷键，请按下快捷键" : "录制按住说话快捷键，当前为 \(model.hotkeyBinding.displayName)")
+        .overlay(alignment: .trailing) {
+            if recording {
+                Button(action: model.cancelHotkeyRecording) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消录制快捷键")
             }
         }
         .onChange(of: model.isRecordingHotkey, initial: true) { _, recording in

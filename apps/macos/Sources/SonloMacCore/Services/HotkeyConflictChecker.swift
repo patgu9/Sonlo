@@ -7,7 +7,9 @@ public protocol FnKeyUsageProviding: Sendable {
 
 public struct SystemFnKeyUsageProvider: FnKeyUsageProviding {
     public init() {}
-    public func fnUsageType() -> Int? { nil }
+    public func fnUsageType() -> Int? {
+        UserDefaults(suiteName: "com.apple.HIToolbox")?.object(forKey: "AppleFnUsageType") as? Int
+    }
 }
 
 public protocol SymbolicHotKeyProviding: Sendable {
@@ -90,6 +92,17 @@ public struct SystemHotkeyConflictChecker: HotkeyConflictChecking {
     }
 
     @MainActor public func checkConflict(for binding: HotkeyBinding) -> HotkeyConflict? {
+        if binding.isFnKey {
+            let action: String
+            switch fnKeyUsageProvider.fnUsageType() {
+            case 1: action = "切换输入法"
+            case 2: action = "显示表情与符号"
+            case 3: action = "开始听写"
+            default: return nil
+            }
+            return HotkeyConflict(kind: .fnSystemAction(actionName: action), severity: .warning,
+                                  message: "系统设置已将 Fn 键用于“\(action)”，请在系统设置 → 键盘中将其设为“不执行任何操作”，或改用其他快捷键。")
+        }
         let item = menuShortcuts(in: NSApp?.mainMenu).first { $0.binding == binding }
         if let title = item?.title ?? Self.menuFallback[binding] {
             return HotkeyConflict(kind: .appShortcut(menuTitle: title), severity: .blocking,

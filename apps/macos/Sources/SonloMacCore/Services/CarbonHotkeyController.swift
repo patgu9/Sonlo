@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import AppKit
+import ApplicationServices
 
 public protocol ModifierMonitoringPermissionProviding: Sendable {
     func isAuthorized() -> Bool
@@ -8,8 +9,15 @@ public protocol ModifierMonitoringPermissionProviding: Sendable {
 
 public struct SystemModifierMonitoringPermissionProvider: ModifierMonitoringPermissionProviding {
     public init() {}
-    public func isAuthorized() -> Bool { false }
-    @MainActor public func openSystemSettings() {}
+    public func isAuthorized() -> Bool {
+        AXIsProcessTrusted() || CGPreflightListenEventAccess()
+    }
+
+    @MainActor public func openSystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 }
 
 public protocol HotkeyControlling: AnyObject, Sendable {
@@ -86,6 +94,11 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
     @MainActor private var callbackBox: CarbonHotkeyCallbackBox?
     @MainActor private var nextHotKeyID: UInt32 = 1
 
+    @MainActor private var globalMonitor: Any?
+    @MainActor private var localMonitor: Any?
+    @MainActor private var isFnPressed = false
+    @MainActor private var fnPressed: (@MainActor () -> Void)?
+    @MainActor private var fnReleased: (@MainActor () -> Void)?
     private let modifierPermissionProvider: any ModifierMonitoringPermissionProviding
 
     public init(
@@ -95,9 +108,21 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
     }
 
     @MainActor
-    func handleFnFlagsChanged(keyCode: UInt32, modifierFlags: NSEvent.ModifierFlags) {}
+    func handleFnFlagsChanged(keyCode: UInt32, modifierFlags: NSEvent.ModifierFlags) {
+        if isFnPressed {
+            guard !modifierFlags.contains(.function) else { return }
+            isFnPressed = false
+            fnReleased?()
+        } else if keyCode == UInt32(kVK_Function), modifierFlags.contains(.function),
+                  HotkeyBinding.carbonModifiers(from: modifierFlags) == 0, let fnPressed {
+            isFnPressed = true
+            fnPressed()
+        }
+    }
 
     deinit {
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         let handler = eventHandlerRef
         let keyRef = hotKeyRef
         if let keyRef {
@@ -115,6 +140,24 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
         onReleased: @escaping @MainActor () -> Void
     ) -> HotkeyRegistrationResult {
         unregister()
+
+        if binding.isFnKey {
+            guard modifierPermissionProvider.isAuthorized() else { return .permissionRequired }
+            fnPressed = onPressed
+            fnReleased = onReleased
+            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleFnFlagsChanged(keyCode: UInt32(event.keyCode), modifierFlags: event.modifierFlags)
+                }
+            }
+            localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleFnFlagsChanged(keyCode: UInt32(event.keyCode), modifierFlags: event.modifierFlags)
+                }
+                return event
+            }
+            return .registered
+        }
 
         let currentID = nextHotKeyID
         nextHotKeyID &+= 1
@@ -177,6 +220,13 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
 
     @MainActor
     public func unregister() {
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        globalMonitor = nil
+        localMonitor = nil
+        isFnPressed = false
+        fnPressed = nil
+        fnReleased = nil
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil

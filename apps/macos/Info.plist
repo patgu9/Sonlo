@@ -27,7 +27,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Sonlo 需要访问麦克风以在按住说话时进行实时语音翻译。</string>
+    <string>启动翻译会话后，Sonlo 会打开麦克风，仅在按住快捷键说话时将语音发送至 Gemini 进行实时翻译。</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

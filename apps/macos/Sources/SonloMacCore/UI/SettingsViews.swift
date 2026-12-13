@@ -430,7 +430,7 @@ private struct OverviewSectionView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("总览")
                     .font(.system(size: 22, weight: .bold))
-                Text("启动会话后，在任意会议软件中按住快捷键即可将您的语音实时翻译并输出到 Sonlo 虚拟麦克风。")
+                Text("启动会话后会打开麦克风；按住快捷键说话时，语音会发送至 Gemini 进行实时翻译（使用您的 API 密钥，可能产生费用）。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
@@ -461,7 +461,7 @@ private struct OverviewSectionView: View {
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text(model.isSessionRunning ? "正在建立 Gemini Live 会话…" : "默认保持静默待机，不占用麦克风")
+                            Text(model.isSessionRunning ? "正在连接 Gemini 翻译服务…" : "未启动会话，当前不占用麦克风")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
@@ -507,15 +507,15 @@ private struct OverviewSectionView: View {
             // Hold-to-talk shortcut & keycaps card
             SettingsCard(
                 title: "按住说话快捷键",
-                subtitle: "全局热键通过 macOS Carbon 注册，按下开始翻译，松开自动静音。"
+                subtitle: "在其他应用中也能使用：按住快捷键说话翻译，松开自动静音。"
             ) {
                 SettingsRow(
                     icon: "command",
                     iconColor: model.isPTTPressed ? SonloPalette.liveGreen : SonloPalette.accent,
-                    title: "当前触发键位",
+                    title: "当前快捷键",
                     subtitle: model.hotkeyRegistered
-                        ? (model.isPTTPressed ? "正在按住说话…" : "全局热键已注册，按住即可发言")
-                        : "热键注册失败，请切换为其他组合键"
+                        ? (model.isPTTPressed ? "正在按住说话…" : "快捷键已生效，启动会话后按住即可说话")
+                        : "快捷键未能生效，可能与其他应用冲突，请换一组快捷键"
                 ) {
                     KeycapChordView(
                         symbols: model.hotkeyPreset.keycapSymbols,
@@ -528,8 +528,8 @@ private struct OverviewSectionView: View {
                 SettingsRow(
                     icon: "keyboard",
                     iconColor: .secondary,
-                    title: "切换热键组合",
-                    subtitle: "选择不易与其他应用冲突的按住说话快捷键"
+                    title: "更换快捷键",
+                    subtitle: "选择不易与其他软件冲突的组合键"
                 ) {
                     Picker("", selection: Binding(
                         get: { model.hotkeyPreset },
@@ -550,7 +550,7 @@ private struct OverviewSectionView: View {
                     icon: "globe",
                     iconColor: SonloPalette.accent,
                     title: "目标翻译语言",
-                    subtitle: "会议对方听到的目标语音语言（默认英语 en）"
+                    subtitle: "翻译后输出的语音语言（默认英语）"
                 ) {
                     Picker("", selection: Binding(
                         get: { model.targetLanguage },
@@ -576,13 +576,13 @@ private struct OverviewSectionView: View {
                     icon: "key.fill",
                     iconColor: model.hasAPIKey ? SonloPalette.liveGreen : SonloPalette.warnAmber,
                     title: "Gemini API 密钥",
-                    subtitle: model.hasAPIKey ? "已安全保存在系统钥匙串" : "尚未配置，点击前往设置"
+                    subtitle: model.hasAPIKey ? "已保存在系统钥匙串" : "尚未设置，点击前往填写"
                 ) {
                     Button {
                         model.selectedSection = .apiKey
                     } label: {
                         StatusPill(
-                            text: model.hasAPIKey ? "已配置" : "去配置",
+                            text: model.hasAPIKey ? "已配置" : "去设置",
                             color: model.hasAPIKey ? SonloPalette.liveGreen : SonloPalette.warnAmber
                         )
                     }
@@ -594,7 +594,7 @@ private struct OverviewSectionView: View {
                 SettingsRow(
                     icon: "mic.fill",
                     iconColor: model.microphonePermission == .authorized ? SonloPalette.liveGreen : SonloPalette.warnAmber,
-                    title: "麦克风访问权限",
+                    title: "麦克风权限",
                     subtitle: "当前状态：\(model.microphonePermission.chineseLabel)"
                 ) {
                     Button {
@@ -651,11 +651,11 @@ private struct OverviewSectionView: View {
 
     private var virtualMicSummaryText: String {
         guard let snapshot = model.deviceSnapshot else {
-            return "尚未检测设备，可在「权限与设备」中刷新"
+            return "尚未检测，可前往「权限与设备」刷新查看"
         }
         return snapshot.virtualMicReady
-            ? "已就绪，可在 Zoom / Meet / Teams 中选择 Sonlo Virtual Mic"
-            : "未检测到驱动，请前往「权限与设备」查看恢复指引"
+            ? "已就绪，可在 Zoom、Google Meet、Teams 中选择「Sonlo Virtual Mic」"
+            : "未安装虚拟麦克风驱动；可先开启扬声器监听，或前往「权限与设备」查看指引"
     }
 
     private var virtualMicPillText: String {
@@ -685,20 +685,23 @@ private struct AudioLanguageSectionView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("音频与语言")
                     .font(.system(size: 22, weight: .bold))
-                Text("配置目标翻译语言、物理拾音麦克风与本地扬声器监听选项。")
+                Text("选择目标翻译语言、收音麦克风与本地扬声器监听。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
 
             // Input mic & speaker monitor
-            SettingsCard(title: "拾音与监听") {
+            SettingsCard(
+                title: "麦克风与监听",
+                subtitle: "修改输入麦克风或扬声器监听后，将在下次启动会话时生效。"
+            ) {
                 SettingsRow(
                     icon: "mic.fill",
                     iconColor: SonloPalette.accent,
-                    title: "物理麦克风",
+                    title: "输入麦克风",
                     subtitle: model.deviceSnapshot?.defaultMicLoopback == true
-                        ? "警告：当前系统默认输入是虚拟环回设备，请显式指定物理麦克风"
-                        : "选择用于采集您原声的物理输入设备"
+                        ? "警告：当前系统默认输入是虚拟音频设备，容易产生回声，请选择真实的物理麦克风"
+                        : "选择用于采集您原声的真实麦克风"
                 ) {
                     HStack(spacing: 8) {
                         Picker("", selection: Binding<String>(
@@ -729,7 +732,7 @@ private struct AudioLanguageSectionView: View {
                                 Image(systemName: "arrow.clockwise")
                             }
                         }
-                        .help("刷新本地物理麦克风与虚拟麦克风状态")
+                        .help("刷新麦克风与虚拟麦克风列表")
                     }
                 }
 
@@ -739,7 +742,7 @@ private struct AudioLanguageSectionView: View {
                     icon: "speaker.wave.2.fill",
                     iconColor: model.monitorSpeakers ? SonloPalette.liveGreen : .secondary,
                     title: "扬声器监听",
-                    subtitle: "在本地播放翻译后的语音（建议佩戴耳机开启；外放时将依赖系统回声消除）"
+                    subtitle: "在本机播放翻译后的语音；未安装虚拟麦克风驱动时也可开启试听，建议佩戴耳机以免回声。"
                 ) {
                     Toggle("", isOn: Binding(
                         get: { model.monitorSpeakers },
@@ -754,7 +757,7 @@ private struct AudioLanguageSectionView: View {
                     SettingsRow(
                         icon: "headphones",
                         iconColor: .secondary,
-                        title: "当前输出路由与回声消除",
+                        title: "音频输出与回声消除",
                         subtitle: snapshot.aecCapability.chineseLabel
                     ) {
                         Text(snapshot.outputRoute.chineseLabel)
@@ -764,16 +767,16 @@ private struct AudioLanguageSectionView: View {
                 }
             }
 
-            // Full BCP-47 language selector
+            // Full language selector
             SettingsCard(
-                title: "目标语言（支持 \(LanguageCatalog.all.count) 种 BCP-47 语言）",
+                title: "目标语言（共 \(LanguageCatalog.all.count) 种语言）",
                 subtitle: "当前选择：\(LanguageCatalog.displayName(for: model.targetLanguage))"
             ) {
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                        TextField("搜索语言名称或代码（如 en、zh-CN、ja、日语）", text: $uiState.languageSearchQuery)
+                        TextField("搜索语言名称或简码（如 英语、日语、en、ja）", text: $uiState.languageSearchQuery)
                             .textFieldStyle(.plain)
                         if !uiState.languageSearchQuery.isEmpty {
                             Button {
@@ -840,19 +843,19 @@ private struct APIKeySectionView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("接口与密钥")
                     .font(.system(size: 22, weight: .bold))
-                Text("Sonlo 使用 Gemini Live 默认实时语音翻译管线，密钥仅加密保存在 macOS 系统钥匙串中。")
+                Text("使用您自己的 Gemini API 密钥进行实时语音翻译，密钥仅加密保存在本机系统钥匙串中。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
 
-            SettingsCard(title: "Gemini API 密钥管理") {
+            SettingsCard(title: "Gemini API 密钥") {
                 SettingsRow(
                     icon: "lock.shield.fill",
                     iconColor: model.hasAPIKey ? SonloPalette.liveGreen : SonloPalette.warnAmber,
-                    title: "钥匙串存储状态",
+                    title: "密钥存储状态",
                     subtitle: model.hasAPIKey
-                        ? "已保存密钥。为保护隐私，界面不会明文回显已保存的密钥。"
-                        : "尚未在系统钥匙串中保存 Gemini API 密钥。"
+                        ? "已安全保存在系统钥匙串中。为保护隐私，界面不会显示已保存的密钥内容。"
+                        : "尚未保存 Gemini API 密钥，保存后即可启动翻译会话。"
                 ) {
                     StatusPill(
                         text: model.hasAPIKey ? "已保存在钥匙串" : "未配置",
@@ -867,7 +870,7 @@ private struct APIKeySectionView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    SecureField("粘贴以 AIza 开头的 Gemini API Key", text: $uiState.draftAPIKey)
+                    SecureField("粘贴您的 Gemini API 密钥", text: $uiState.draftAPIKey)
                         .textFieldStyle(.roundedBorder)
 
                     HStack(spacing: 10) {
@@ -899,8 +902,8 @@ private struct APIKeySectionView: View {
                 SettingsRow(
                     icon: "checkmark.seal",
                     iconColor: .secondary,
-                    title: "不写入偏好配置文件",
-                    subtitle: "API 密钥仅保存在本机 macOS Keychain，启动会话时通过标准输入管道传给本地 sonlo-engine 进程，绝不写入 UserDefaults 或日志。"
+                    title: "仅保存在本机系统钥匙串",
+                    subtitle: "密钥受 macOS 系统钥匙串加密保护，仅在您启动会话时用于本机实时翻译，不会写入普通配置文件或日志。"
                 ) {
                     EmptyView()
                 }
@@ -919,7 +922,7 @@ private struct PermissionsDevicesSectionView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("权限与设备")
                     .font(.system(size: 22, weight: .bold))
-                Text("检查麦克风授权与 Sonlo 虚拟麦克风驱动状态；应用静默启动时不会主动弹窗索要权限。")
+                Text("检查麦克风权限与 Sonlo 虚拟麦克风状态；应用启动时不会自动弹窗请求权限。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
@@ -956,15 +959,15 @@ private struct PermissionsDevicesSectionView: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        .help("重新读取系统麦克风授权状态")
+                        .help("刷新系统麦克风权限状态")
                     }
                 }
             }
 
             // Virtual Mic readiness & recovery
             SettingsCard(
-                title: "Sonlo 虚拟麦克风就绪状态",
-                subtitle: "独立 GPL-3.0 音频驱动（drivers/macos-blackhole），用于将翻译后的音频送入会议软件。"
+                title: "Sonlo 虚拟麦克风",
+                subtitle: "用于将翻译后的语音输出到 Zoom、Google Meet、Teams 等会议软件。"
             ) {
                 SettingsRow(
                     icon: "waveform.path.ecg",
@@ -996,8 +999,8 @@ private struct PermissionsDevicesSectionView: View {
                 SettingsRow(
                     icon: "slider.horizontal.3",
                     iconColor: .secondary,
-                    title: "排查与恢复工具",
-                    subtitle: "在「音频 MIDI 设置」中确认存在 2 声道 Sonlo Virtual Mic 设备"
+                    title: "查看系统音频设备",
+                    subtitle: "可在「音频 MIDI 设置」中查看是否已出现 Sonlo Virtual Mic"
                 ) {
                     Button("打开音频 MIDI 设置") {
                         model.openAudioMIDISetup()
@@ -1008,15 +1011,15 @@ private struct PermissionsDevicesSectionView: View {
                 if model.deviceSnapshot != nil && !model.virtualMicReady {
                     Divider().padding(.leading, 56)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("驱动恢复步骤")
+                        Text("使用与安装指引")
                             .font(.system(size: 12.5, weight: .semibold))
-                        Text("1. 在项目根目录执行 drivers/macos-blackhole/install-transaction.sh 重新安装 SonloVirtualMic.driver。")
+                        Text("1. 未安装驱动也可直接使用：前往「音频与语言」开启「扬声器监听」，即可在本机收听翻译语音（建议佩戴耳机，避免回声）。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
-                        Text("2. 安装脚本会自动重启 coreaudiod 音频守护进程；完成后点击上方「刷新检测」。")
+                        Text("2. 如需在会议软件中输出译音，请另行安装 Sonlo 虚拟麦克风驱动，安装完成后点击上方「刷新检测」。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
-                        Text("3. 就绪后，在 Zoom / Google Meet / Teams 的麦克风选项中选择「Sonlo Virtual Mic」。")
+                        Text("3. 状态显示「已就绪」后，在 Zoom、Google Meet、Teams 等会议软件的麦克风选项中选择「Sonlo Virtual Mic」。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -1031,24 +1034,24 @@ private struct PermissionsDevicesSectionView: View {
     private var permissionDescription: String {
         switch model.microphonePermission {
         case .authorized:
-            return "已获得系统授权，仅在您主动启动会话并按住热键时拾音。"
+            return "已获得系统授权。启动会话后会打开麦克风，仅在按住快捷键说话时将语音发送至 Gemini 翻译。"
         case .notDetermined:
-            return "尚未请求麦克风权限。点击「请求权限」以弹出系统授权确认框。"
+            return "尚未授予麦克风权限。点击「请求权限」后，在系统弹窗中允许 Sonlo 使用麦克风。"
         case .denied:
-            return "麦克风访问已被拒绝，请前往「系统设置 → 隐私与安全性 → 麦克风」勾选 Sonlo。"
+            return "麦克风权限未开启，请前往「系统设置 → 隐私与安全性 → 麦克风」中允许 Sonlo。"
         case .restricted:
-            return "当前账户受家长控制或 MDM 策略限制，无法启用麦克风。"
+            return "当前账户受家长控制或设备管理策略限制，无法启用麦克风。"
         }
     }
 
     private var virtualMicStatusDetail: String {
         guard let snapshot = model.deviceSnapshot else {
-            return "点击「刷新检测」通过本地 sonlo-engine 扫描物理麦克风与虚拟麦克风状态。"
+            return "点击「刷新检测」查看当前可用的麦克风与虚拟麦克风状态。"
         }
         if snapshot.virtualMicReady {
-            return "驱动运行正常 · 检测到 \(snapshot.physicalMics.count) 个物理麦克风 · \(snapshot.outputRoute.chineseLabel)"
+            return "运行正常 · 已检测到 \(snapshot.physicalMics.count) 个物理麦克风 · \(snapshot.outputRoute.chineseLabel)"
         }
-        return "未检测到可用的 Sonlo Virtual Mic 驱动，请按下方步骤安装或恢复后重新检测。"
+        return "未检测到 Sonlo 虚拟麦克风驱动。可先开启扬声器监听使用，或按下方指引另行安装驱动后刷新检测。"
     }
 }
 

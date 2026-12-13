@@ -3,10 +3,10 @@ import Foundation
 
 public protocol HotkeyControlling: AnyObject, Sendable {
     @MainActor func register(
-        preset: HotkeyPreset,
+        binding: HotkeyBinding,
         onPressed: @escaping @MainActor () -> Void,
         onReleased: @escaping @MainActor () -> Void
-    ) -> Bool
+    ) -> HotkeyRegistrationResult
     @MainActor func unregister()
 }
 
@@ -90,10 +90,10 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
 
     @MainActor
     public func register(
-        preset: HotkeyPreset,
+        binding: HotkeyBinding,
         onPressed: @escaping @MainActor () -> Void,
         onReleased: @escaping @MainActor () -> Void
-    ) -> Bool {
+    ) -> HotkeyRegistrationResult {
         unregister()
 
         let currentID = nextHotKeyID
@@ -131,14 +131,14 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
         )
         guard installStatus == noErr, let installedHandler else {
             self.callbackBox = nil
-            return false
+            return .failed(osStatus: installStatus)
         }
 
         let carbonHotKeyID = EventHotKeyID(signature: sonloHotKeySignature, id: currentID)
         var registeredRef: EventHotKeyRef?
         let registerStatus = RegisterEventHotKey(
-            preset.keyCode,
-            preset.carbonModifiers,
+            binding.keyCode,
+            binding.carbonModifiers,
             carbonHotKeyID,
             GetApplicationEventTarget(),
             0,
@@ -147,12 +147,12 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
         guard registerStatus == noErr, let registeredRef else {
             RemoveEventHandler(installedHandler)
             self.callbackBox = nil
-            return false
+            return .failed(osStatus: registerStatus)
         }
 
         self.eventHandlerRef = installedHandler
         self.hotKeyRef = registeredRef
-        return true
+        return .registered
     }
 
     @MainActor

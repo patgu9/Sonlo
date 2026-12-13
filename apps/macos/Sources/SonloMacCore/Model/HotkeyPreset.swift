@@ -64,5 +64,8 @@ public enum HotkeyPreset: String, CaseIterable, Codable, Identifiable, Sendable 
 
 extension HotkeyPreset {
     public var binding: HotkeyBinding { HotkeyBinding(keyCode: keyCode, carbonModifiers: carbonModifiers) }
-    public init?(matching binding: HotkeyBinding) { return nil }
+    public init?(matching binding: HotkeyBinding) {
+        guard let preset = Self.allCases.first(where: { $0.binding == binding }) else { return nil }
+        self = preset
+    }
 }

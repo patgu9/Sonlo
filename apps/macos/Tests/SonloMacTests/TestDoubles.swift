@@ -70,32 +70,34 @@ final class FakeMicrophonePermissionProvider: MicrophonePermissionProviding, @un
 }
 
 final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
-    @MainActor private(set) var registeredPresets: [HotkeyPreset] = []
+    @MainActor private(set) var registeredBindings: [HotkeyBinding] = []
     @MainActor private(set) var unregisterCount: Int = 0
     @MainActor var shouldSucceed: Bool = true
-    @MainActor var onBeforeRegister: (@MainActor (HotkeyPreset) -> Void)?
+    @MainActor var onBeforeUnregister: (@MainActor () -> Void)?
+    @MainActor var onBeforeRegister: (@MainActor (HotkeyBinding) -> Void)?
     @MainActor private var onPressed: (@MainActor () -> Void)?
     @MainActor private var onReleased: (@MainActor () -> Void)?
 
     @MainActor
     func register(
-        preset: HotkeyPreset,
+        binding: HotkeyBinding,
         onPressed: @escaping @MainActor () -> Void,
         onReleased: @escaping @MainActor () -> Void
-    ) -> Bool {
-        onBeforeRegister?(preset)
+    ) -> HotkeyRegistrationResult {
+        onBeforeRegister?(binding)
         if self.onPressed != nil || self.onReleased != nil {
             unregister()
         }
-        guard shouldSucceed else { return false }
-        registeredPresets.append(preset)
+        guard shouldSucceed else { return .failed(osStatus: -9878) }
+        registeredBindings.append(binding)
         self.onPressed = onPressed
         self.onReleased = onReleased
-        return true
+        return .registered
     }
 
     @MainActor
     func unregister() {
+        onBeforeUnregister?()
         unregisterCount += 1
         onPressed = nil
         onReleased = nil

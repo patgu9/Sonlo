@@ -25,7 +25,7 @@ public final class FloatingHUDController: NSObject, NSWindowDelegate {
             _ = model.statusLabel
             _ = model.transportState
             _ = model.targetLanguage
-            _ = model.hotkeyPreset
+            _ = model.hotkeyBinding
             _ = model.transcript
             _ = model.connectionDegradedMessage
             _ = model.isPTTPressed

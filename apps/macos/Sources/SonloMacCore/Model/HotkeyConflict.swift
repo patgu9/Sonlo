@@ -15,7 +15,7 @@ public struct HotkeyConflict: Equatable, Sendable {
     public let message: String
 
     public static func registrationFailed(osStatus: Int32) -> Self {
-        Self(kind: .registrationFailed(osStatus: osStatus), severity: .blocking, message: "")
+        Self(kind: .registrationFailed(osStatus: osStatus), severity: .blocking, message: "无法注册快捷键（错误 \(osStatus)），请检查其他应用是否占用或更换组合键。")
     }
 }
 

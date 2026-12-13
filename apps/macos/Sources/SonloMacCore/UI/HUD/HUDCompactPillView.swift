@@ -8,9 +8,9 @@ struct HUDCompactPillView: View {
         case .connecting:
             return model.statusLabel
         case .passthroughIdle:
-            return "原声直通 · \(model.hotkeyPreset.compactHint)"
+            return "原声直通 · \(model.hotkeyBinding.compactHint)"
         default:
-            return "按住 \(model.hotkeyPreset.compactHint) 说话"
+            return "按住 \(model.hotkeyBinding.compactHint) 说话"
         }
     }
 

@@ -7,27 +7,19 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Picker("按住说话快捷键", selection: $model.hotkeyPresetBinding) {
+                LabeledContent("触发快捷键") {
+                    HotkeyRecorderFieldView(model: model)
+                }
+                Picker("常用预设", selection: $model.hotkeyPresetBinding) {
                     ForEach(HotkeyPreset.allCases) { preset in
-                        Text(preset.displayName).tag(preset)
+                        let suffix = model.presetConflicts[preset] == nil ? "" : "（可能冲突）"
+                        Text(preset.displayName + suffix).tag(Optional(preset))
+                    }
+                    if model.hotkeyPreset == nil {
+                        Text("自定义（\(model.hotkeyBinding.compactHint)）").tag(HotkeyPreset?.none)
                     }
                 }
-
-                LabeledContent("当前按键组合") {
-                    KeycapChordView(
-                        symbols: model.hotkeyPreset.keycapSymbols,
-                        highlighted: model.isPTTPressed
-                    )
-                }
-
-                if !model.hotkeyRegistered {
-                    Label(
-                        "当前快捷键可能与其他应用冲突，请换一组组合键以启用按住说话。",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                }
+                hotkeyStatus.font(.footnote)
             } header: {
                 Text("快捷键")
             } footer: {
@@ -58,6 +50,39 @@ struct GeneralSettingsView: View {
         }
         .sheet(isPresented: $isShowingLanguagePicker) {
             LanguagePickerSheetView(model: model)
+        }
+    }
+
+    @ViewBuilder
+    private var hotkeyStatus: some View {
+        switch model.hotkeyRecordingStatus {
+        case .listening:
+            Text("按 Esc 取消录制。").foregroundStyle(.secondary)
+        case let .validationError(message):
+            Text(message).foregroundStyle(.secondary)
+        case let .blockingConflict(candidate, conflict):
+            Label("\(candidate.compactHint) · \(conflict.message)", systemImage: "xmark.octagon.fill")
+                .foregroundStyle(.red)
+        case let .pendingWarningConfirmation(candidate, conflict):
+            VStack(alignment: .leading) {
+                Label("\(candidate.compactHint) · \(conflict.message)", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                HStack {
+                    Button("仍要使用", action: model.confirmPendingHotkeyWarning)
+                    Button("重新录制", action: model.retryHotkeyRecording)
+                }
+            }
+        case .idle:
+            if !model.hotkeyRegistered || model.hotkeyConflict != nil {
+                HStack {
+                    Label(model.hotkeyConflict?.message ?? "快捷键尚未注册。", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Button("重新检测", action: model.recheckAndRebindHotkey)
+                }
+            } else {
+                Label("快捷键可用，未检测到冲突", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 

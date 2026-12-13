@@ -54,7 +54,7 @@ struct HUDLiveCaptionView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text("正在聆听，松开 \(model.hotkeyPreset.compactHint) 结束本轮说话…")
+                Text("正在聆听，松开 \(model.hotkeyBinding.compactHint) 结束本轮说话…")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

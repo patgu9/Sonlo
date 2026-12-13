@@ -44,6 +44,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             model.selectedSection = section
         }
         model.refreshPermissionStatus()
+        model.refreshHotkeyConflicts()
 
         let targetWindow = ensureWindow()
         syncWindowChrome()
@@ -146,7 +147,9 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidDeminiaturize(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
         model.refreshPermissionStatus()
+        model.refreshHotkeyConflicts()
         scheduleDeviceRefresh()
     }
 
@@ -154,6 +157,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let closing = notification.object as? NSWindow, closing === keyEditor {
             keyEditor = nil
         } else {
+            model.cancelHotkeyRecording()
             keyEditor?.close()
         }
         uiState.clearSensitiveDraft()
@@ -167,6 +171,13 @@ private final class APIKeyWindow: NSWindow {
 }
 
 extension SettingsWindowController {
-    public func windowDidBecomeKey(_ notification: Notification) {}
-    public func windowDidResignKey(_ notification: Notification) {}
+    public func windowDidBecomeKey(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        model.refreshHotkeyConflicts()
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        model.cancelHotkeyRecording()
+    }
 }

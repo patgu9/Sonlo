@@ -12,28 +12,21 @@ public final class AppModel {
 
     public static let defaultCaptionLingerDuration: TimeInterval = 6.0
 
-    public var selectedSection: SettingsSection = .general
+    public var selectedSection: SettingsSection = .general {
+        didSet {
+            if oldValue != selectedSection { cancelHotkeyRecording() }
+        }
+    }
 
     public private(set) var targetLanguage: String
     public private(set) var selectedInputDeviceName: String?
     public private(set) var monitorSpeakers: Bool
-    public private(set) var hotkeyBinding = HotkeyPreset.optionSpace.binding
+    public private(set) var hotkeyBinding: HotkeyBinding
     public private(set) var hotkeyConflict: HotkeyConflict?
     public private(set) var presetConflicts: [HotkeyPreset: HotkeyConflict] = [:]
     public private(set) var hotkeyRecordingStatus: HotkeyRecordingStatus = .idle
-    public var isRecordingHotkey: Bool { false }
-
-    public func setHotkeyBinding(_ binding: HotkeyBinding) {}
-    public func beginHotkeyRecording() {}
-    public func updateRecordingModifierSymbols(_ symbols: [String]) {}
-    public func handleRecordedKeyCandidate(_ candidate: HotkeyBinding) {}
-    public func confirmPendingHotkeyWarning() {}
-    public func retryHotkeyRecording() {}
-    public func cancelHotkeyRecording() {}
-    public func refreshHotkeyConflicts() {}
-    public func recheckAndRebindHotkey() {}
-
-    public private(set) var hotkeyPreset: HotkeyPreset
+    public var isRecordingHotkey: Bool { hotkeyRecordingStatus != .idle }
+    public var hotkeyPreset: HotkeyPreset? { hotkeyBinding.matchedPreset }
     public private(set) var hideHUDWhenIdle: Bool
     public private(set) var hotkeyRegistered: Bool = false
     public private(set) var isCaptionLingering: Bool = false
@@ -61,6 +54,9 @@ public final class AppModel {
     @ObservationIgnored private let settingsStore: any SettingsStoring
     @ObservationIgnored private let keychainStore: any KeychainStoring
     @ObservationIgnored private let microphonePermissionProvider: any MicrophonePermissionProviding
+    @ObservationIgnored private let hotkeyConflictChecker: any HotkeyConflictChecking
+    @ObservationIgnored private var suspendedHotkeyForRecording = false
+    @ObservationIgnored private var registrationID = UUID()
     @ObservationIgnored private let hotkeyController: any HotkeyControlling
     @ObservationIgnored private let engineClient: any EngineClientControlling
     @ObservationIgnored private let lingerTimerScheduler: any LingerTimerScheduling
@@ -72,9 +68,9 @@ public final class AppModel {
     private static let holdLanguageChangeBlockedMessage = "按住说话期间无法切换目标语言，请先松开快捷键后再切换。"
     private static let holdRestartBlockedMessage = "按住说话期间无法重启会话，请先松开快捷键后再试。"
 
-    public var hotkeyPresetBinding: HotkeyPreset {
+    public var hotkeyPresetBinding: HotkeyPreset? {
         get { hotkeyPreset }
-        set { setHotkeyPreset(newValue) }
+        set { if let newValue { setHotkeyPreset(newValue) } }
     }
 
     public var targetLanguageBinding: String {
@@ -167,6 +163,7 @@ public final class AppModel {
         self.keychainStore = keychainStore
         self.microphonePermissionProvider = microphonePermissionProvider
         self.hotkeyController = hotkeyController
+        self.hotkeyConflictChecker = hotkeyConflictChecker
         self.engineClient = engineClient
         self.lingerTimerScheduler = lingerTimerScheduler
         self.captionLingerDuration = captionLingerDuration
@@ -175,7 +172,7 @@ public final class AppModel {
         self.targetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
         self.selectedInputDeviceName = persisted.selectedInputDeviceName
         self.monitorSpeakers = persisted.monitorSpeakers
-        self.hotkeyPreset = persisted.hotkeyPreset
+        self.hotkeyBinding = persisted.hotkeyBinding
         self.hideHUDWhenIdle = persisted.hideHUDWhenIdle
 
         self.hasAPIKey = keychainStore.hasAPIKey()
@@ -183,7 +180,7 @@ public final class AppModel {
         self.transportState = .disconnected
         self.statusLabel = TransportState.disconnected.canonicalLabel
 
-        registerCurrentHotkey()
+        registerCurrentHotkey(reportFailure: false)
     }
 
     public func refreshPermissionStatus() {
@@ -250,22 +247,104 @@ public final class AppModel {
     }
 
     public func setHotkeyPreset(_ preset: HotkeyPreset) {
-        if isPTTPressed {
-            handleHotkeyReleased()
-        }
+        setHotkeyBinding(preset.binding)
+    }
 
-        hotkeyPreset = preset
+    public func setHotkeyBinding(_ binding: HotkeyBinding) {
+        endRecording()
+        if isPTTPressed { handleHotkeyReleased() }
+        hotkeyBinding = binding
         persistSettings()
         registerCurrentHotkey()
+    }
 
-        let unboundMessage = SessionFailureMapper.chineseMessage(forSafeCode: "hotkey_unbound")
-        if !hotkeyRegistered {
-            if activeSession != nil {
-                stopSession()
-            }
-            lastErrorMessage = unboundMessage
-        } else if lastErrorMessage == unboundMessage {
-            lastErrorMessage = nil
+    public func beginHotkeyRecording() {
+        if isPTTPressed { handleHotkeyReleased() }
+        if !suspendedHotkeyForRecording {
+            registrationID = UUID()
+            hotkeyController.unregister()
+            suspendedHotkeyForRecording = true
+        }
+        hotkeyRecordingStatus = .listening(liveModifierSymbols: [])
+    }
+
+    public func updateRecordingModifierSymbols(_ symbols: [String]) {
+        guard case .listening = hotkeyRecordingStatus else { return }
+        hotkeyRecordingStatus = .listening(liveModifierSymbols: symbols)
+    }
+
+    public func handleRecordedKeyCandidate(_ candidate: HotkeyBinding) {
+        guard isRecordingHotkey, !candidate.isModifierOnlyKey else { return }
+        guard candidate.isValidForPushToTalk else {
+            hotkeyRecordingStatus = .validationError(message: "请至少按住一个修饰键（⌘ / ⌥ / ⌃ / ⇧），或使用 F1–F20 功能键。")
+            return
+        }
+        if let conflict = hotkeyConflictChecker.checkConflict(for: candidate) {
+            hotkeyRecordingStatus = conflict.severity == .blocking
+                ? .blockingConflict(candidate: candidate, conflict: conflict)
+                : .pendingWarningConfirmation(candidate: candidate, conflict: conflict)
+        } else {
+            applyRecordedHotkey(candidate, warning: nil)
+        }
+    }
+
+    public func confirmPendingHotkeyWarning() {
+        guard case let .pendingWarningConfirmation(candidate, conflict) = hotkeyRecordingStatus else { return }
+        applyRecordedHotkey(candidate, warning: conflict)
+    }
+
+    private func applyRecordedHotkey(_ candidate: HotkeyBinding, warning: HotkeyConflict?) {
+        switch register(candidate) {
+        case .registered:
+            hotkeyBinding = candidate
+            endRecording()
+            hotkeyRegistered = true
+            hotkeyConflict = warning
+            persistSettings()
+            refreshPresetConflicts()
+            clearUnboundError()
+        case let .failed(status):
+            hotkeyRecordingStatus = .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: status))
+        }
+    }
+
+    public func retryHotkeyRecording() {
+        guard isRecordingHotkey else { return }
+        hotkeyRecordingStatus = .listening(liveModifierSymbols: [])
+    }
+
+    private func endRecording() {
+        hotkeyRecordingStatus = .idle
+        suspendedHotkeyForRecording = false
+    }
+
+    public func cancelHotkeyRecording() {
+        guard isRecordingHotkey else { return }
+        let restore = suspendedHotkeyForRecording
+        endRecording()
+        if restore { registerCurrentHotkey(reportFailure: false) }
+    }
+
+    public func refreshHotkeyConflicts() {
+        if hotkeyRegistered {
+            hotkeyConflict = hotkeyConflictChecker.checkConflict(for: hotkeyBinding)
+        }
+        refreshPresetConflicts()
+    }
+
+    private func refreshPresetConflicts() {
+        var conflicts: [HotkeyPreset: HotkeyConflict] = [:]
+        for preset in HotkeyPreset.allCases {
+            conflicts[preset] = preset == hotkeyPreset ? hotkeyConflict : hotkeyConflictChecker.checkConflict(for: preset.binding)
+        }
+        presetConflicts = conflicts
+    }
+
+    public func recheckAndRebindHotkey() {
+        if hotkeyRegistered {
+            refreshHotkeyConflicts()
+        } else {
+            registerCurrentHotkey()
         }
     }
 
@@ -325,7 +404,7 @@ public final class AppModel {
     public func requestStartOrRouteToSetup() -> SettingsSection? {
         refreshPermissionStatus()
         if !hotkeyRegistered {
-            registerCurrentHotkey()
+            registerCurrentHotkey(reportFailure: false)
         }
         if let section = firstMissingPrerequisiteSection {
             return section
@@ -446,7 +525,7 @@ public final class AppModel {
     }
 
     public func handleHotkeyPressed() {
-        guard isSessionRunning, let session = activeSession, !isPTTPressed else { return }
+        guard !isRecordingHotkey, isSessionRunning, let session = activeSession, !isPTTPressed else { return }
         isPTTPressed = true
         beginCaptionLingerHold()
         do {
@@ -474,6 +553,12 @@ public final class AppModel {
     }
 
     public func handleSystemSafetyEvent(_ event: SystemSafetyEvent) {
+        if event == .appWillTerminate {
+            endRecording()
+            registrationID = UUID()
+        } else {
+            cancelHotkeyRecording()
+        }
         let wasPressed = isPTTPressed
         isPTTPressed = false
         clearCaptionLinger()
@@ -545,19 +630,47 @@ public final class AppModel {
                 targetLanguage: targetLanguage,
                 selectedInputDeviceName: selectedInputDeviceName,
                 monitorSpeakers: monitorSpeakers,
-                hotkeyPreset: hotkeyPreset,
+                hotkeyBinding: hotkeyBinding,
                 hideHUDWhenIdle: hideHUDWhenIdle
             )
         )
     }
 
-    private func registerCurrentHotkey() {
-        hotkeyRegistered = hotkeyController.register(
-            preset: hotkeyPreset,
+    private func registerCurrentHotkey(reportFailure: Bool = true) {
+        guard !suspendedHotkeyForRecording else { return }
+        switch register(hotkeyBinding) {
+        case .registered:
+            hotkeyRegistered = true
+            clearUnboundError()
+        case let .failed(status):
+            hotkeyRegistered = false
+            hotkeyConflict = .registrationFailed(osStatus: status)
+            if activeSession != nil { stopSession() }
+            if reportFailure {
+                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "hotkey_unbound")
+            }
+        }
+        refreshHotkeyConflicts()
+    }
+
+    private func clearUnboundError() {
+        if lastErrorMessage == SessionFailureMapper.chineseMessage(forSafeCode: "hotkey_unbound") {
+            lastErrorMessage = nil
+        }
+    }
+
+    private func register(_ binding: HotkeyBinding) -> HotkeyRegistrationResult {
+        // A Carbon callback can still be queued on the main thread after unregistering.
+        let id = UUID()
+        registrationID = id
+        return hotkeyController.register(
+            binding: binding,
             onPressed: { [weak self] in
+                guard self?.registrationID == id else { return }
                 self?.handleHotkeyPressed()
             },
             onReleased: { [weak self] in
+                guard self?.registrationID == id else { return }
                 self?.handleHotkeyReleased()
             }
         )

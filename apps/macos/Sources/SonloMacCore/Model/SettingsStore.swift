@@ -5,7 +5,7 @@ public struct PersistedSettings: Equatable, Sendable {
     public var selectedInputDeviceName: String?
     public var monitorSpeakers: Bool
     public var hotkeyBinding = HotkeyPreset.optionSpace.binding
-    public var hotkeyPreset: HotkeyPreset
+    public var hotkeyPreset: HotkeyPreset? { hotkeyBinding.matchedPreset }
     public var hideHUDWhenIdle: Bool
 
     public init(
@@ -19,7 +19,7 @@ public struct PersistedSettings: Equatable, Sendable {
         self.targetLanguage = targetLanguage
         self.selectedInputDeviceName = selectedInputDeviceName
         self.monitorSpeakers = monitorSpeakers
-        self.hotkeyPreset = hotkeyPreset
+        self.hotkeyBinding = hotkeyBinding ?? hotkeyPreset.binding
         self.hideHUDWhenIdle = hideHUDWhenIdle
     }
 }
@@ -34,6 +34,7 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         static let targetLanguage = "sonlo.settings.targetLanguage"
         static let selectedInputDeviceName = "sonlo.settings.selectedInputDeviceName"
         static let monitorSpeakers = "sonlo.settings.monitorSpeakers"
+        static let customHotkey = "sonlo.settings.customHotkey"
         static let hotkeyPreset = "sonlo.settings.hotkeyPreset"
         static let hideHUDWhenIdle = "sonlo.settings.hideHUDWhenIdle"
     }
@@ -56,6 +57,9 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         let rawPreset = userDefaults.string(forKey: Keys.hotkeyPreset) ?? HotkeyPreset.optionSpace.rawValue
         let hotkeyPreset = HotkeyPreset(rawValue: rawPreset) ?? .optionSpace
 
+        let custom = userDefaults.data(forKey: Keys.customHotkey).flatMap {
+            try? JSONDecoder().decode(HotkeyBinding.self, from: $0)
+        }
         let hideHUDWhenIdle = userDefaults.bool(forKey: Keys.hideHUDWhenIdle)
 
         return PersistedSettings(
@@ -63,6 +67,7 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
             selectedInputDeviceName: selectedInputDeviceName,
             monitorSpeakers: monitorSpeakers,
             hotkeyPreset: hotkeyPreset,
+            hotkeyBinding: custom?.isValidForPushToTalk == true ? custom : nil,
             hideHUDWhenIdle: hideHUDWhenIdle
         )
     }
@@ -78,7 +83,13 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         }
 
         userDefaults.set(settings.monitorSpeakers, forKey: Keys.monitorSpeakers)
-        userDefaults.set(settings.hotkeyPreset.rawValue, forKey: Keys.hotkeyPreset)
+        if let preset = settings.hotkeyPreset {
+            userDefaults.set(preset.rawValue, forKey: Keys.hotkeyPreset)
+            userDefaults.removeObject(forKey: Keys.customHotkey)
+        } else if let data = try? JSONEncoder().encode(settings.hotkeyBinding) {
+            userDefaults.set(data, forKey: Keys.customHotkey)
+            userDefaults.removeObject(forKey: Keys.hotkeyPreset)
+        }
         userDefaults.set(settings.hideHUDWhenIdle, forKey: Keys.hideHUDWhenIdle)
     }
 }

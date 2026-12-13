@@ -916,7 +916,11 @@ extension AppModelStateTests {
         model.startSession()
         let session = try #require(engine.snapshotState().sessions.first)
         hotkey.simulatePress()
+        var beforeSuspension: [EngineCommand] = []
+        hotkey.onBeforeUnregister = { beforeSuspension = session.commands() }
         model.beginHotkeyRecording()
+        hotkey.onBeforeUnregister = nil
+        #expect(beforeSuspension == [.down, .up])
         #expect(session.commands() == [.down, .up])
         #expect(model.isSessionRunning && model.hotkeyRegistered)
         #expect(!model.isPTTPressed)
@@ -934,7 +938,9 @@ extension AppModelStateTests {
         #expect(!model.isRecordingHotkey && !model.isSessionRunning)
         #expect(session.commands().last == .lock)
         model.beginHotkeyRecording()
+        let registrations = hotkey.registeredBindings
         model.handleSystemSafetyEvent(.appWillTerminate)
+        #expect(hotkey.registeredBindings == registrations)
         #expect(!model.hotkeyRegistered && !model.isRecordingHotkey)
     }
 
@@ -992,6 +998,7 @@ extension AppModelStateTests {
         hotkey.shouldSucceed = true
         model.cancelHotkeyRecording()
         #expect(model.hotkeyRegistered && model.hotkeyBinding == candidate)
+        #expect(hotkey.registeredBindings.last == candidate)
         model.beginHotkeyRecording()
         model.handleRecordedKeyCandidate(HotkeyPreset.f5.binding)
         #expect(model.hotkeyPreset == .f5 && model.hotkeyConflict == nil)

@@ -6,6 +6,16 @@ import Testing
 
 @Suite("UI Lifecycle & Window Reuse", .serialized)
 struct UILifecycleTests {
+    @Test func settingsHeadingUsesSemanticHeadlineFont() throws {
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let view = package.appendingPathComponent("Sources/SonloMacCore/UI/Settings/SettingsRootView.swift")
+        let source = try String(contentsOf: view, encoding: .utf8)
+        let heading = try #require(source.range(of: "Text(model.selectedSection.title)"))
+        let modifiers = source[heading.upperBound...].prefix { $0 != "}" }
+        #expect(modifiers.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(".font(.headline)"))
+    }
+
     @MainActor
     @Test func settingsSidebarClickMovesFocusFromGeneral() async throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()

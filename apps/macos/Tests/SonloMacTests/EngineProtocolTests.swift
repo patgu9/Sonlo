@@ -194,6 +194,67 @@ struct EngineProtocolTests {
         #expect(afterEOF == nil)
     }
 
+    @Test func terminateReleasesHandleImmediatelyStillTerminatesChildProcess() async throws {
+        let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: pidFile) }
+        let script = """
+        import os, sys, time
+        sys.stdin.readline()
+        with open(sys.argv[1], "w", encoding="utf-8") as file:
+            file.write(str(os.getpid()))
+        time.sleep(10)
+        """
+        let client = ProcessEngineClient(
+            executableURLProvider: { URL(fileURLWithPath: "/usr/bin/python3") },
+            arguments: ["-u", "-c", script, pidFile.path]
+        )
+        let pid: Int32
+        do {
+            let session = try client.startSession(
+                configuration: .init(apiKey: "test", targetLang: "en", inputDevice: nil, monitorSpeakers: false)
+            ) { _, _ in }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (try? String(contentsOf: pidFile, encoding: .utf8)).flatMap(Int32.init) == nil,
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            pid = try #require(Int32(try String(contentsOf: pidFile, encoding: .utf8)))
+            try #require(pid > 1 && kill(pid, 0) == 0)
+            session.terminate()
+        }
+        defer { if kill(pid, 0) == 0 { kill(pid, SIGKILL) } }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while kill(pid, 0) == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
+    }
+
+    @Test func rapidStdoutOutputAndExitDeliversAllMessagesBeforeTerminated() async throws {
+        let script = """
+        import os, subprocess, sys
+        sys.stdin.readline()
+        subprocess.Popen(["/bin/sleep", "3"], stdin=subprocess.DEVNULL)
+        for i in range(128):
+            os.write(1, b'{"failure":"')
+            os.write(1, str(i).encode() + b'"}\\n')
+        os.write(1, b'{"failure":"tail"}')
+        """
+        let client = ProcessEngineClient(
+            executableURLProvider: { URL(fileURLWithPath: "/usr/bin/python3") },
+            arguments: ["-u", "-c", script]
+        )
+        let collector = NotificationCollector()
+        let session = try client.startSession(
+            configuration: .init(apiKey: "test", targetLang: "en", inputDevice: nil, monitorSpeakers: false)
+        ) { _, item in collector.append(item) }
+        defer { withExtendedLifetime(session) {} }
+        let items = await collector.waitUntilTerminated(timeoutSeconds: 2)
+        let messages = (0..<128).map { EngineSessionNotification.message(.failure(code: String($0))) }
+        try #require(items.count == messages.count + 2)
+        #expect(items == messages + [.message(.failure(code: "tail")), .terminated(exitCode: 0)])
+    }
+
     @Test func processEngineClientHandlesRealSubprocessDevicesAndChunkedSession() async throws {
         let pythonScript = """
         import json, sys, time
@@ -379,6 +440,7 @@ private final class NotificationCollector: @unchecked Sendable {
 
     func append(_ item: EngineSessionNotification) {
         lock.withLock {
+            #expect(!terminated)
             items.append(item)
             if case .terminated = item {
                 terminated = true

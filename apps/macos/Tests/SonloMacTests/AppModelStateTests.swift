@@ -1096,6 +1096,13 @@ extension AppModelStateTests {
         model.resetHotkeyToDefault()
         #expect(!permission.authorized && !model.fnAuthorized)
         expectF8()
+        hotkey.fnPermission = nil
+        permission.authorized = true
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(.fn)
+        #expect(!permission.authorized && !model.fnAuthorized)
+        expectF8()
+        hotkey.fnPermission = permission
         hotkey.onBeforeRegister = nil
         permission.authorized = true
         checker.conflicts[.fn] = warning

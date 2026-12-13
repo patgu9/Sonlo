@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use sonlo_ai::client::{AiClientConfig, AiLiveClient, AiProviderKind, SourceLangDeliveryMode};
 use sonlo_ai::TranslationPipeline;
-use sonlo_audio::capture::{AecConfig, PhysicalMicCapture};
+use sonlo_audio::capture::{AecConfig, MicSelector, PhysicalMicCapture};
 use sonlo_audio::cutoff::OrderedTurnAudioQueue;
 use sonlo_audio::devices::{enumerate_cpal_input_devices, qualify_input_devices};
 use sonlo_audio::manifest::load_device_manifest;
@@ -83,7 +83,7 @@ impl PttInputMode {
 #[derive(Debug, Clone)]
 pub enum SessionInputSource {
     PhysicalMic {
-        device_filter: Option<String>,
+        selector: Option<MicSelector>,
         aec_config: AecConfig,
     },
     WavPlaylist(Vec<PathBuf>),
@@ -780,12 +780,12 @@ where
             }
         }
         SessionInputSource::PhysicalMic {
-            device_filter,
+            selector,
             aec_config,
         } => {
             effective_aec_config = *aec_config;
             let (cap, cons) =
-                PhysicalMicCapture::start(device_filter.as_deref(), &manifest, *aec_config)?;
+                PhysicalMicCapture::start_with_selector(selector.as_ref(), &manifest, *aec_config)?;
             let telemetry = cap.telemetry();
             if telemetry.bluetooth_mic_warning {
                 tokio::time::sleep(Duration::from_millis(180)).await;

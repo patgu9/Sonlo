@@ -225,11 +225,18 @@ pub fn is_bluetooth_mic_hint(device_name: &str, sample_rate: u32) -> bool {
         .any(|hint| name.contains(hint))
 }
 
+/// Strategy for selecting a qualified physical microphone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicSelector {
+    ExactName(String),
+    NameContains(String),
+}
+
 fn select_qualified_physical_mic<'a>(
     qualified: &'a QualifiedDevices,
-    filter: Option<&str>,
+    selector: Option<&MicSelector>,
 ) -> Result<&'a AudioDeviceInfo, SonloError> {
-    if let Some(filter) = filter {
+    if let Some(MicSelector::ExactName(filter) | MicSelector::NameContains(filter)) = selector {
         let needle = filter.to_lowercase();
         return qualified
             .physical_mics
@@ -307,9 +314,19 @@ impl PhysicalMicCapture {
         manifest: &DeviceManifest,
         aec: AecConfig,
     ) -> Result<(Self, HeapCons<f32>), SonloError> {
+        let selector = device_filter.map(|filter| MicSelector::NameContains(filter.to_owned()));
+        Self::start_with_selector(selector.as_ref(), manifest, aec)
+    }
+
+    /// Starts capture using a typed microphone selector with the sample gate closed.
+    pub fn start_with_selector(
+        selector: Option<&MicSelector>,
+        manifest: &DeviceManifest,
+        aec: AecConfig,
+    ) -> Result<(Self, HeapCons<f32>), SonloError> {
         let inputs = enumerate_cpal_input_devices();
         let qualified = qualify_input_devices(&inputs, manifest);
-        let selected = select_qualified_physical_mic(&qualified, device_filter)?;
+        let selected = select_qualified_physical_mic(&qualified, selector)?;
         let output = inspect_default_output_device();
         let output_route = output
             .as_ref()
@@ -593,13 +610,17 @@ mod tests {
         let qualified = qualify_input_devices(&[self_mic, first, usb.clone()], &manifest);
 
         assert_eq!(
-            select_qualified_physical_mic(&qualified, Some("uSb mIc")),
+            select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::NameContains("uSb mIc".into())),
+            ),
             Ok(&usb)
         );
         for filter in ["absent", &manifest.visible_device_name] {
-            let Err(SonloError::Audio(message)) =
-                select_qualified_physical_mic(&qualified, Some(filter))
-            else {
+            let Err(SonloError::Audio(message)) = select_qualified_physical_mic(
+                &qualified,
+                Some(&MicSelector::NameContains(filter.to_owned())),
+            ) else {
                 panic!("filter {filter:?} must reject unqualified inputs");
             };
             assert!(message.contains("Built-in Mic"));

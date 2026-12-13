@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use sonlo_ai::{resolve_provider_endpoint_url, AiProviderKind, TranslationPipeline};
-use sonlo_audio::capture::{AecConfig, AecMode};
+use sonlo_audio::capture::{AecConfig, AecMode, MicSelector};
 use sonlo_audio::devices::{
     enumerate_cpal_input_devices, inspect_default_output_device, qualify_input_devices,
     OutputRouteKind,
@@ -283,7 +283,7 @@ impl NativeAppEngine {
             SessionInputSource::SyntheticMockVoice
         } else {
             SessionInputSource::PhysicalMic {
-                device_filter: config.input_device,
+                selector: config.input_device.map(MicSelector::ExactName),
                 aec_config,
             }
         };

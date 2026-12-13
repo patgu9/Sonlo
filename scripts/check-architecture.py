@@ -1172,8 +1172,118 @@ def check_secret_debug_redaction(root: Path, errors: list[str]) -> None:
                 )
 
 
+MAC_CORE = "apps/macos/Sources/SonloMacCore"
+ALLOWED_SWIFT_UNCHECKED_SENDABLE = {
+    (f"{MAC_CORE}/Model/SettingsStore.swift", "@unchecked Sendable"): LegacySuppression(
+        1,
+        "UserDefaults is documented thread-safe by Apple but not yet Sendable in the macOS SDK.",
+        LEGACY_SUPPRESSION_EXPIRY,
+    ),
+    (f"{MAC_CORE}/Engine/EngineProcessClient.swift", "@unchecked Sendable"): LegacySuppression(
+        1, "ProcessEngineSessionHandle serializes all mutable state on its private ioQueue.", LEGACY_SUPPRESSION_EXPIRY
+    ),
+    (f"{MAC_CORE}/Services/CarbonHotkeyController.swift", "@unchecked Sendable"): LegacySuppression(
+        1,
+        "CarbonHotkeyController keeps mutable state on MainActor while cleaning up C handles in nonisolated deinit.",
+        LEGACY_SUPPRESSION_EXPIRY,
+    ),
+}
+
+
+def strip_swift_comments_and_strings(text: str, *, keep_strings: bool = False) -> str:
+    """Preserve offsets and executable interpolation expressions, including nested literals."""
+    code = list(text)
+    token = re.compile(r'//[^\n]*|/\*|[()]|(#*)("""|")')
+
+    def mask(start: int, end: int) -> None:
+        code[start:end] = mask_source(text[start:end])
+
+    def scan(pos: int, depth: int = 0) -> int:
+        while match := token.search(text, pos):
+            pos = match.end()
+            if match[0] in ("(", ")"):
+                if depth:
+                    depth += 1 if match[0] == "(" else -1
+                    if not depth:
+                        return pos
+            elif match[0].startswith("//"):
+                mask(match.start(), pos)
+            elif match[0] == "/*":
+                level = 1
+                for marker in RUST_BLOCK_COMMENT_MARKER.finditer(text, pos):
+                    level += 1 if marker[0] == "/*" else -1
+                    if not level:
+                        pos = marker.end()
+                        break
+                else:
+                    pos = len(text)
+                mask(match.start(), pos)
+            else:
+                start = match.start()
+                escape = "\\" + match[1]
+                end = match[2] + match[1]
+                while pos < len(text):
+                    if text.startswith(end, pos):
+                        pos += len(end)
+                        break
+                    if text.startswith(escape, pos):
+                        pos += len(escape)
+                        if text.startswith("(", pos):
+                            if not keep_strings:
+                                mask(start, pos)
+                            pos = scan(pos + 1, 1)
+                            start = pos
+                        else:
+                            pos += 1
+                    else:
+                        pos += 1
+                if not keep_strings:
+                    mask(start, pos)
+        return len(text)
+
+    scan(0)
+    return "".join(code)
+
+
+def swift_sources(root: Path) -> Iterator[tuple[str, str, str]]:
+    for path in sorted(root.glob("apps/macos/Sources/**/*.swift")):
+        text = path.read_text(encoding="utf-8")
+        yield path.relative_to(root).as_posix(), text, strip_swift_comments_and_strings(text)
+
+
+def check_macos_concurrency(root: Path, errors: list[str]) -> None:
+    observed: Counter[tuple[str, str]] = Counter()
+    patterns = {
+        "@unchecked Sendable": r"@\s*unchecked\s+Sendable\b",
+        "nonisolated(unsafe)": r"\bnonisolated\s*\(\s*unsafe\s*\)",
+    }
+    for rel, _, code in swift_sources(root):
+        for spelling, pattern in patterns.items():
+            key = (rel, spelling)
+            entry = ALLOWED_SWIFT_UNCHECKED_SENDABLE.get(key)
+            for match in re.finditer(pattern, code):
+                observed[key] += 1
+                if entry is None or observed[key] > entry.max_count:
+                    line = code.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: {spelling} exceeds ALLOWED_SWIFT_UNCHECKED_SENDABLE in scripts/check-architecture.py. "
+                        "Use @MainActor isolation, an immutable Sendable value type, or an actor."
+                    )
+    for key, entry in ALLOWED_SWIFT_UNCHECKED_SENDABLE.items():
+        rel, spelling = key
+        if date.today() > entry.expires:
+            errors.append(
+                f"{rel}: {spelling} expired on {entry.expires} ({entry.reason}). Remove the expired exemption."
+            )
+        if root == ROOT and observed[key] < entry.max_count:
+            errors.append(
+                f"{rel}: stale ALLOWED_SWIFT_UNCHECKED_SENDABLE entry for {spelling}. Reduce max_count to {observed[key]} or remove the entry."
+            )
+
+
 def main() -> int:
     checks = {
+        "macos_concurrency": check_macos_concurrency,
         "metadata": check_cargo_metadata,
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,

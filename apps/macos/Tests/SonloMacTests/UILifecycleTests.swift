@@ -1544,6 +1544,61 @@ extension UILifecycleTests {
         #expect(withHint == withoutHint)
     }
 
+    @MainActor @Test func deniedFnShowsAlertAndOnlyGrantOpensSettings() async throws {
+        let permission = FakeModifierMonitoringPermissionProvider()
+        let (model, ephemeral, _, _, _) = makeIsolatedModel(fnPermission: permission)
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .general)
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.close()
+        }
+        let f8 = HotkeyBinding(keyCode: 100, carbonModifiers: 0)
+        model.setHotkeyBinding(f8)
+        model.startSession()
+        defer { model.stopSession() }
+        window.display()
+        #expect(window.attachedSheet == nil)
+        model.beginHotkeyRecording()
+        window.display()
+        for flags: NSEvent.ModifierFlags in [.function, []] {
+            NSApplication.shared.sendEvent(try makeKeyEvent(
+                type: .flagsChanged, characters: "", modifiers: flags, keyCode: 63
+            ))
+        }
+
+        func button(_ title: String, in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == title { return button }
+            for child in view.subviews {
+                if let match = button(title, in: child) { return match }
+            }
+            return nil
+        }
+
+        for action in ["取消", "去授权"] {
+            if action == "去授权" { model.resetHotkeyToDefault() }
+            #expect(!model.isRecordingHotkey && model.hotkeyRegistered && model.hotkeyBinding == f8)
+            #expect(model.isSessionRunning && permission.opens == 0)
+            for _ in 0..<100 where window.attachedSheet == nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let content = try #require(window.attachedSheet?.contentView)
+            let choice = try #require(button(action, in: content))
+            choice.performClick(nil)
+            for _ in 0..<100 where window.attachedSheet != nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(window.attachedSheet == nil)
+            #expect(permission.opens == (action == "取消" ? 0 : 1))
+        }
+        permission.authorized = true
+        model.refreshFnPermission()
+        model.resetHotkeyToDefault()
+        window.display()
+        #expect(model.hotkeyBinding == .fn && window.attachedSheet == nil)
+    }
+
     @MainActor @Test func settingsRebindsFnAfterReturningFromSystemSettings() {
         let permission = FakeModifierMonitoringPermissionProvider()
         let (model, ephemeral, _, _, hotkey) = makeIsolatedModel(fnPermission: permission)

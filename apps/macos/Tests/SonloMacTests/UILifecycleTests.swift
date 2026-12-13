@@ -703,35 +703,40 @@ struct UILifecycleTests {
         #expect(engine.snapshotState().sessions.isEmpty)
 
         let items = controller.menu.items
-        try #require(items.count == 9)
-        #expect(items[0].identifier == MenuBarItemIdentifier.openSettings)
-        #expect(items[0].title == "打开 Sonlo…")
-        #expect(items[0].keyEquivalent == ",")
-        #expect(items[0].keyEquivalentModifierMask == [.command])
-
+        try #require(items.count == 11)
+        #expect(items[0].identifier == MenuBarItemIdentifier.statusHeader)
+        #expect(items[0].isSectionHeader)
+        #expect(items[0].title == "Sonlo · 未启动")
         #expect(items[1].identifier == MenuBarItemIdentifier.toggleSession)
         #expect(items[1].title == "启动翻译会话")
-
-        #expect(items[2].isSeparatorItem == true)
-
-        #expect(items[3].identifier == MenuBarItemIdentifier.microphoneMenu)
-        #expect(items[3].title == "跟随系统默认麦克风")
-        #expect(items[3].submenu != nil)
-
+        #expect(items[2].isSeparatorItem)
+        #expect(items[3].identifier == MenuBarItemIdentifier.configurationHeader)
+        #expect(items[3].isSectionHeader)
+        #expect(items[3].title == "翻译配置")
         #expect(items[4].identifier == MenuBarItemIdentifier.languageMenu)
-        #expect(items[4].title == LanguageCatalog.displayName(for: model.targetLanguage))
-        #expect(items[4].submenu != nil)
-
-        #expect(items[5].title == "翻译服务")
-        #expect(items[6].isSeparatorItem == true)
-
-        #expect(items[7].identifier == MenuBarItemIdentifier.checkForUpdates)
-        #expect(items[7].title == "检查更新…")
-
-        #expect(items[8].identifier == MenuBarItemIdentifier.quit)
-        #expect(items[8].title == "退出 Sonlo")
-        #expect(items[8].keyEquivalent == "q")
+        #expect(items[4].title == "翻译至英语")
+        #expect(items[5].identifier == MenuBarItemIdentifier.modelMenu)
+        #expect(items[5].title == "翻译服务：Gemini Live")
+        #expect(items[6].identifier == MenuBarItemIdentifier.microphoneMenu)
+        #expect(items[6].title == "麦克风：跟随系统默认")
+        for item in items[4...6] {
+            #expect(item.submenu != nil)
+        }
+        #expect(items[7].isSeparatorItem)
+        #expect(items[8].identifier == MenuBarItemIdentifier.openSettings)
+        #expect(items[8].title == "打开 Sonlo…")
+        #expect(items[8].keyEquivalent == ",")
         #expect(items[8].keyEquivalentModifierMask == [.command])
+        #expect(items[9].identifier == MenuBarItemIdentifier.checkForUpdates)
+        #expect(items[9].title == "检查更新…")
+        #expect(items[10].identifier == MenuBarItemIdentifier.quit)
+        #expect(items[10].title == "退出 Sonlo")
+        #expect(items[10].keyEquivalent == "q")
+        #expect(items[10].keyEquivalentModifierMask == [.command])
+        #expect(items[10].image == nil)
+        for index in [1, 4, 5, 6, 8, 9] {
+            #expect(items[index].image?.isTemplate == true)
+        }
 
         let forbiddenTitles = ["扬声器监听", "待机时隐藏悬浮窗", "版本", "v0.", "⌥", "⌃"]
         for item in items {
@@ -750,11 +755,13 @@ struct UILifecycleTests {
         #expect(openedSections == [nil])
 
         let idlePresentation = MenuBarPresentation.make(from: model)
+        #expect(idlePresentation.primarySessionSymbolName == "play.fill")
         #expect(idlePresentation.statusSymbolName == "waveform")
         #expect(idlePresentation.primarySessionTitle == "启动翻译会话")
 
         model.startSession()
         let activePresentation = MenuBarPresentation.make(from: model)
+        #expect(activePresentation.primarySessionSymbolName == "stop.fill")
         #expect(activePresentation.statusSymbolName == "waveform.circle.fill")
         #expect(activePresentation.primarySessionTitle == "停止翻译会话")
 
@@ -791,7 +798,7 @@ struct UILifecycleTests {
             let installedItem = try #require(controller.statusItem)
             #expect(installedItem.menu === controller.menu)
             #expect(installedItem.button?.image != nil)
-            #expect(installedItem.button?.toolTip == "Sonlo · \(model.statusLabel)")
+            #expect(installedItem.button?.toolTip == "Sonlo · 未启动 · 翻译至英语")
 
             controller.installStatusItem()
             #expect(controller.statusItem === installedItem)
@@ -826,12 +833,65 @@ struct UILifecycleTests {
             let installedItem = try #require(coordinator.menuBarController.statusItem)
             #expect(installedItem.menu === coordinator.menuBarController.menu)
             #expect(installedItem.button?.image != nil)
-            #expect(installedItem.button?.toolTip == "Sonlo · \(model.statusLabel)")
+            #expect(installedItem.button?.toolTip == "Sonlo · 待完成配置 · 翻译至英语")
             #expect(coordinator.settingsWindowController.window == nil)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
             #expect(lifecycle.started == true)
         }
+    }
+
+    @MainActor
+    @Test func openMenuTracksStatusAndLanguageWithoutReplacingUnchangedOptions() async throws {
+        let (model, ephemeral, engine, mic, _) = makeIsolatedModel(micState: .notDetermined)
+        defer { ephemeral.cleanup() }
+        let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in })
+        controller.installStatusItem()
+        let statusItem = try #require(controller.statusItem)
+        defer { NSStatusBar.system.removeStatusItem(statusItem) }
+        let button = try #require(statusItem.button)
+        let menu = controller.menu
+        controller.menuWillOpen(menu)
+        defer { controller.menuDidClose(menu) }
+        let header = try #require(findMenuItem(in: menu, identifier: MenuBarItemIdentifier.statusHeader))
+        let root = try #require(findMenuItem(in: menu, identifier: MenuBarItemIdentifier.languageMenu))
+        let languages = try #require(root.submenu)
+        let models = try #require(findMenuItem(in: menu, identifier: MenuBarItemIdentifier.modelMenu)?.submenu)
+        let languageItems = languages.items
+        let modelItems = models.items
+        #expect(header.title == "Sonlo · 待完成配置")
+        #expect(button.toolTip == "Sonlo · 待完成配置 · 翻译至英语")
+        mic.state = .authorized
+        model.refreshPermissionStatus()
+        await waitForCondition { header.title == "Sonlo · 未启动" }
+        #expect(header.title == "Sonlo · 未启动")
+        #expect(button.toolTip == "Sonlo · 未启动 · 翻译至英语")
+        #expect(languages.items.elementsEqual(languageItems, by: { $0 === $1 }))
+        let ja = try #require(languages.item(withTitle: "日语 (ja)"))
+        languages.performActionForItem(at: languages.index(of: ja))
+        #expect(root.title == "翻译至日语")
+        #expect(ja.state == .on)
+        #expect(languages.item(withTitle: "英语 (en)")?.state == .off)
+        #expect(languages.items.elementsEqual(languageItems, by: { $0 === $1 }))
+        model.startSession()
+        defer { model.stopSession() }
+        await waitForCondition { header.title == "Sonlo · 连接中" }
+        #expect(header.title == "Sonlo · 连接中")
+        #expect(button.toolTip == "Sonlo · 连接中 · 翻译至日语")
+        let session = try #require(engine.snapshotState().sessions.first)
+        session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "ja"))))
+        await waitForCondition { header.title == "Sonlo · 已就绪（静音）" }
+        #expect(header.title == "Sonlo · 已就绪（静音）")
+        #expect(button.toolTip == "Sonlo · 已就绪（静音） · 翻译至日语")
+        #expect(languages.items.elementsEqual(languageItems, by: { $0 === $1 }))
+        #expect(models.items.elementsEqual(modelItems, by: { $0 === $1 }))
+        model.setTargetLanguage("th")
+        await waitForCondition { root.title == "翻译至泰语" }
+        #expect(root.title == "翻译至泰语")
+        #expect(languages.item(withTitle: "泰语 (th)")?.state == .on)
+        languages.performActionForItem(at: 0)
+        #expect(root.title == "翻译至英语")
+        #expect(languages.item(withTitle: "泰语 (th)") == nil)
     }
 
     @MainActor
@@ -878,7 +938,7 @@ struct UILifecycleTests {
         await waitForCondition {
             engine.snapshotState().queryCount >= 1
                 && findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.title
-                    == "MacBook Pro Microphone（默认）"
+                    == "麦克风：MacBook Pro Microphone（默认）"
         }
         #expect(engine.snapshotState().queryCount == 1)
 
@@ -945,7 +1005,7 @@ struct UILifecycleTests {
 
         await waitForCondition {
             engine.snapshotState().queryCount >= 1
-                && micItemBeforeRefresh.title == "MacBook Pro Microphone（默认）"
+                && micItemBeforeRefresh.title == "麦克风：MacBook Pro Microphone（默认）"
         }
 
         let micItemAfterRefresh = try #require(
@@ -953,7 +1013,7 @@ struct UILifecycleTests {
         )
         #expect(micItemAfterRefresh === micItemBeforeRefresh)
         #expect(micItemAfterRefresh.submenu === micSubmenuBeforeRefresh)
-        #expect(micItemAfterRefresh.title == "MacBook Pro Microphone（默认）")
+        #expect(micItemAfterRefresh.title == "麦克风：MacBook Pro Microphone（默认）")
 
         let submenuTitles = micSubmenuBeforeRefresh.items.filter { !$0.isSeparatorItem }.map(\.title)
         #expect(submenuTitles == [
@@ -993,7 +1053,7 @@ struct UILifecycleTests {
 
         await waitForCondition {
             engine.snapshotState().queryCount >= 1
-                && micMenuItem.title == "MacBook Pro Microphone（默认）"
+                && micMenuItem.title == "麦克风：MacBook Pro Microphone（默认）"
         }
 
         let itemsBeforeUnrelatedChanges = micSubmenu.items
@@ -1012,7 +1072,7 @@ struct UILifecycleTests {
         }
 
         #expect(controller.isMenuOpen == true)
-        #expect(micMenuItem.title == "MacBook Pro Microphone（默认）")
+        #expect(micMenuItem.title == "麦克风：MacBook Pro Microphone（默认）")
         let itemsAfterUnrelatedChanges = micSubmenu.items
         #expect(itemsAfterUnrelatedChanges.count == itemsBeforeUnrelatedChanges.count)
         for (before, after) in zip(itemsBeforeUnrelatedChanges, itemsAfterUnrelatedChanges) {
@@ -1021,7 +1081,7 @@ struct UILifecycleTests {
 
         model.setSelectedInputDevice("USB Studio Mic")
         await waitForCondition {
-            micMenuItem.title == "USB Studio Mic"
+            micMenuItem.title == "麦克风：USB Studio Mic"
         }
         let selectedUSBItem = try #require(
             micSubmenu.items.first { ($0.representedObject as? String) == "USB Studio Mic" }
@@ -1062,6 +1122,7 @@ struct UILifecycleTests {
             for (index, entry) in expectedItems.enumerated() {
                 let (prereq, expectedTitle, expectedSection) = entry
                 let item = try #require(findMenuItem(in: menu, identifier: MenuBarItemIdentifier.prerequisite(prereq)))
+                #expect(item.image?.isTemplate == true)
                 #expect(item.title == expectedTitle)
 
                 try triggerMenuItem(in: menu, identifier: MenuBarItemIdentifier.prerequisite(prereq))
@@ -1223,7 +1284,7 @@ struct UILifecycleTests {
         model.startSession()
         await waitForCondition {
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.title
-                == "MacBook Pro Microphone（默认）"
+                == "麦克风：MacBook Pro Microphone（默认）"
         }
 
         let micMenuItem = try #require(
@@ -1246,10 +1307,11 @@ struct UILifecycleTests {
         let updatedMicMenuItem = try #require(
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)
         )
-        #expect(updatedMicMenuItem.title == verbatimMicName)
+        #expect(updatedMicMenuItem.title == "麦克风：  USB Mic  ")
         let restartItem = try #require(
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.restartSession)
         )
+        #expect(restartItem.image?.isTemplate == true)
         #expect(restartItem.title == "重启会话以生效")
 
         try triggerMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.restartSession)
@@ -1280,13 +1342,13 @@ struct UILifecycleTests {
         await waitForCondition {
             engine.snapshotState().queryCount >= 2
                 && findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.title
-                    == "\(verbatimMicName)（离线）"
+                    == "麦克风：  USB Mic  （离线）"
         }
 
         let offlineMicMenu = try #require(
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)
         )
-        #expect(offlineMicMenu.title == "\(verbatimMicName)（离线）")
+        #expect(offlineMicMenu.title == "麦克风：  USB Mic  （离线）")
         let offlineItem = try #require(
             offlineMicMenu.submenu?.items.first { $0.title == "\(verbatimMicName)（离线）" }
         )
@@ -1310,12 +1372,13 @@ struct UILifecycleTests {
         model.setTargetLanguage("th")
         await waitForCondition {
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.languageMenu)?.title
-                == LanguageCatalog.displayName(for: "th")
+                == "翻译至泰语"
         }
 
         let languageItem = try #require(
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.languageMenu)
         )
+        #expect(languageItem.title == "翻译至泰语")
         let languageSubmenu = try #require(languageItem.submenu)
         let thaiItem = try #require(
             languageSubmenu.items.first { ($0.representedObject as? String) == "th" }
@@ -1339,7 +1402,7 @@ struct UILifecycleTests {
 
         await waitForCondition {
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.languageMenu)?.title
-                == LanguageCatalog.displayName(for: "ja")
+                == "翻译至日语"
         }
 
         let secondSession = try #require(engine.snapshotState().sessions.last)
@@ -1367,6 +1430,7 @@ struct UILifecycleTests {
         let alertItem = try #require(
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.alertNotice)
         )
+        #expect(alertItem.image?.isTemplate == true)
         #expect(alertItem.title.hasPrefix("提示："))
         try triggerMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.alertNotice)
         #expect(openedSections == [.general, nil])
@@ -1753,7 +1817,10 @@ extension UILifecycleTests {
         model.setDefaultModel(.liveTranslate)
         #expect(model.defaultModel == .livePrompt)
         model.handleHotkeyReleased()
-        let menu = try #require(controller.menu.item(withTitle: "翻译服务")?.submenu)
+        let root = try #require(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.modelMenu))
+        #expect(root.title == "翻译服务：Gemini Live")
+        let menu = try #require(root.submenu)
+        #expect(menu.items.last?.identifier == MenuBarItemIdentifier.manageModels)
         #expect(menu.items.map(\.title) == ["Gemini Live", "Gemini Live Translate", "", "管理模型…"])
         #expect(menu.items.first?.state == .on)
         controller.menuWillOpen(controller.menu)
@@ -1768,15 +1835,18 @@ extension UILifecycleTests {
         #expect(model.defaultModel == .liveTranslate)
         #expect(engine.snapshotState().configs.map(\.pipeline) == [.livePrompt, .liveTranslate])
         await waitForCondition { menu.items.count == 3 }
+        #expect(root.title == "翻译服务：Gemini Live Translate")
         #expect(menu.items.map(\.title) == ["Gemini Live Translate", "", "管理模型…"])
         #expect(menu.items.first?.state == .on)
         model.setModelEnabled(.livePrompt, enabled: true)
         model.setDefaultModel(.livePrompt)
         await waitForCondition { menu.items.first?.title == "Gemini Live" }
+        #expect(root.title == "翻译服务：Gemini Live")
         #expect(menu.items.first?.title == "Gemini Live")
         #expect(menu.items.first?.state == .on)
         model.deleteAPIKey()
         await waitForCondition { menu.items.count == 1 }
+        #expect(root.title == "翻译服务：未配置")
         #expect(menu.items.map(\.title) == ["管理模型…"])
         menu.performActionForItem(at: 0)
         #expect(opened == .apiKey)

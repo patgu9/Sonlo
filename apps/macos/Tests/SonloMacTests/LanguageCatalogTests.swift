@@ -3,6 +3,16 @@ import Testing
 
 @Suite("Language Catalog")
 struct LanguageCatalogTests {
+    @Test func shortNamesPreferChineseThenEnglishAndPreserveUnknownCodes() {
+        #expect(LanguageCatalog.shortDisplayName(for: "en") == "英语")
+        #expect(LanguageCatalog.shortDisplayName(for: "en-US") == "英语（美国）")
+        #expect(LanguageCatalog.shortDisplayName(for: "zh-CN") == "简体中文")
+        #expect(LanguageCatalog.shortDisplayName(for: "ja") == "日语")
+        #expect(LanguageCatalog.shortDisplayName(for: "th") == "泰语")
+        #expect(LanguageCatalog.shortDisplayName(for: "xx-YY") == "xx-YY")
+        #expect(SupportedLanguage(code: "en", englishName: "English").shortDisplayName == "English")
+    }
+
     @Test func catalogMatchesCoreSupportedLanguagesAndNormalizes() {
         #expect(LanguageCatalog.defaultCode == "en")
         #expect(LanguageCatalog.all.count >= 70)

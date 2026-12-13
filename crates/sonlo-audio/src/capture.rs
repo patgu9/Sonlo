@@ -236,34 +236,60 @@ fn select_qualified_physical_mic<'a>(
     qualified: &'a QualifiedDevices,
     selector: Option<&MicSelector>,
 ) -> Result<&'a AudioDeviceInfo, SonloError> {
-    if let Some(MicSelector::ExactName(filter) | MicSelector::NameContains(filter)) = selector {
-        let needle = filter.to_lowercase();
-        return qualified
-            .physical_mics
-            .iter()
-            .find(|mic| mic.name.to_lowercase().contains(&needle))
-            .ok_or_else(|| {
+    match selector {
+        Some(MicSelector::ExactName(name)) => {
+            let mut matches = qualified
+                .physical_mics
+                .iter()
+                .filter(|mic| mic.name == *name);
+            let Some(selected) = matches.next() else {
                 let available: Vec<&str> = qualified
                     .physical_mics
                     .iter()
                     .map(|mic| mic.name.as_str())
                     .collect();
-                SonloError::Audio(format!(
-                    "no qualified physical input matches --input-device {filter:?}. Available: {available:?}"
-                ))
-            });
+                return Err(SonloError::Audio(format!(
+                    "no qualified physical input matches {name:?}. Available: {available:?}"
+                )));
+            };
+            if matches.next().is_some() {
+                return Err(SonloError::Audio(format!(
+                    "qualified physical input name {name:?} is ambiguous"
+                )));
+            }
+            Ok(selected)
+        }
+        Some(MicSelector::NameContains(filter)) => {
+            let needle = filter.to_lowercase();
+            qualified
+                .physical_mics
+                .iter()
+                .find(|mic| mic.name.to_lowercase().contains(&needle))
+                .ok_or_else(|| {
+                    let available: Vec<&str> = qualified
+                        .physical_mics
+                        .iter()
+                        .map(|mic| mic.name.as_str())
+                        .collect();
+                    SonloError::Audio(format!(
+                        "no qualified physical input matches --input-device {filter:?}. Available: {available:?}"
+                    ))
+                })
+        }
+        None => {
+            if let Some(error) = &qualified.default_input_error {
+                return Err(SonloError::Audio(format!(
+                    "default input failed anti-loopback qualification ({error:?}). Select a physical input with --input-device"
+                )));
+            }
+            qualified
+                .physical_mics
+                .iter()
+                .find(|mic| mic.is_default_input)
+                .or_else(|| qualified.physical_mics.first())
+                .ok_or_else(|| SonloError::Audio("no qualified physical input available".into()))
+        }
     }
-    if let Some(error) = &qualified.default_input_error {
-        return Err(SonloError::Audio(format!(
-            "default input failed anti-loopback qualification ({error:?}). Select a physical input with --input-device"
-        )));
-    }
-    qualified
-        .physical_mics
-        .iter()
-        .find(|mic| mic.is_default_input)
-        .or_else(|| qualified.physical_mics.first())
-        .ok_or_else(|| SonloError::Audio("no qualified physical input available".into()))
 }
 
 #[derive(Default)]
@@ -708,9 +734,7 @@ mod tests {
         assert!(matches!(
             select_qualified_physical_mic(
                 &offline,
-                Some(&MicSelector::ExactName(
-                    manifest.visible_device_name.clone()
-                )),
+                Some(&MicSelector::ExactName(manifest.visible_device_name)),
             ),
             Err(SonloError::Audio(_))
         ));

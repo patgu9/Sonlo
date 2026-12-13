@@ -103,11 +103,17 @@ public struct MenuBarPopoverView: View {
                 }
                 .font(.callout)
 
-                Toggle("扬声器监听", isOn: $model.monitorSpeakersBinding)
-                    .toggleStyle(.switch)
+                Toggle(isOn: $model.monitorSpeakersBinding) {
+                    Text("扬声器监听")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .toggleStyle(.switch)
 
-                Toggle("待机时隐藏悬浮窗", isOn: $model.hideHUDWhenIdleBinding)
-                    .toggleStyle(.switch)
+                Toggle(isOn: $model.hideHUDWhenIdleBinding) {
+                    Text("待机时隐藏悬浮窗")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .toggleStyle(.switch)
 
                 if model.needsSessionRestartForAudioChange {
                     HStack(spacing: 8) {

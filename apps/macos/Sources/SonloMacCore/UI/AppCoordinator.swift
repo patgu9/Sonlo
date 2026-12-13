@@ -47,7 +47,8 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
 
     @discardableResult
     public func openSettings(section: SettingsSection? = nil) -> NSWindow {
-        settingsWindowController.openSettings(section: section)
+        menuBarController.closePopover()
+        return settingsWindowController.openSettings(section: section)
     }
 
     @discardableResult
@@ -175,6 +176,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        menuBarController.closePopover()
         model.handleSystemSafetyEvent(.appWillTerminate)
         lifecycleMonitor.stop()
         hudController.hide()

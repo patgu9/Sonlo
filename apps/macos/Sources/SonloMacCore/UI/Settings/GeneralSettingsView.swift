@@ -2,13 +2,24 @@ import SwiftUI
 
 struct GeneralSettingsView: View {
     @Bindable var model: AppModel
+    @State private var monitor = HotkeyRecorderMonitor()
     @State private var isShowingLanguagePicker = false
 
     var body: some View {
         Form {
             Section("快捷键") {
                 LabeledContent("按住说话快捷键") {
-                    HotkeyRecorderFieldView(model: model)
+                    HStack(spacing: 8) {
+                        if !model.fnAuthorized {
+                            Text("使用 Fn 需授权").foregroundStyle(.secondary)
+                            Button("去授权", action: model.openHotkeyPermissionSettings).buttonStyle(.link)
+                        }
+                        HotkeyRecorderFieldView(model: model, monitor: monitor)
+                        if model.hotkeyBinding != .defaultBinding {
+                            Button("恢复默认 Fn", action: model.resetHotkeyToDefault).buttonStyle(.link)
+                        }
+                    }
+                    .font(.footnote)
                 }
                 hotkeyStatus.font(.footnote)
             }
@@ -35,6 +46,7 @@ struct GeneralSettingsView: View {
                 Text("开启后，会话待机时不显示胶囊提示条；开始说话、收到字幕或网络不稳定时仍会自动显示。")
             }
         }
+        .onAppear(perform: model.refreshFnPermission)
         .sheet(isPresented: $isShowingLanguagePicker) {
             LanguagePickerSheetView(model: model)
         }
@@ -43,10 +55,8 @@ struct GeneralSettingsView: View {
     @ViewBuilder
     private var hotkeyStatus: some View {
         switch model.hotkeyRecordingStatus {
-        case .listening:
-            Text("按下组合键、F1–F20 或 Fn 键完成录制，按 Esc 取消。").foregroundStyle(.secondary)
-        case let .validationError(message):
-            Text(message).foregroundStyle(.secondary)
+        case .listening, .validationError:
+            EmptyView()
         case let .blockingConflict(candidate, conflict):
             Label("\(candidate.compactHint) · \(conflict.message)", systemImage: "xmark.octagon.fill")
                 .foregroundStyle(.red)
@@ -58,37 +68,18 @@ struct GeneralSettingsView: View {
                     Button("仍要使用", action: model.confirmPendingHotkeyWarning)
                     Button("重新录制", action: model.retryHotkeyRecording)
                 }
+                .background(RecorderHitRegion { monitor.warningActions = $0 }.allowsHitTesting(false))
             }
         case .idle:
-            if !model.hotkeyRegistered || model.hotkeyConflict != nil {
-                VStack(alignment: .leading) {
-                    Label(model.hotkeyConflict?.message ?? "快捷键尚未注册。", systemImage: "exclamationmark.triangle.fill")
+            if let conflict = model.hotkeyConflict, conflict.kind != .permissionRequired {
+                HStack {
+                    Label(conflict.message, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        if model.hotkeyConflict?.kind == .permissionRequired {
-                            Button("打开系统设置", action: model.openHotkeyPermissionSettings)
-                        }
-                        Button("重新检测", action: model.recheckAndRebindHotkey)
-                        Spacer()
-                        resetButton
-                    }
-                }
-            } else {
-                HStack {
-                    Label("快捷键可用，未检测到冲突", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.secondary)
                     Spacer()
-                    resetButton
+                    Button("重新检测", action: model.recheckAndRebindHotkey)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private var resetButton: some View {
-        if model.hotkeyBinding != .defaultBinding {
-            Button("恢复默认 Fn", action: model.resetHotkeyToDefault).buttonStyle(.link)
         }
     }
 

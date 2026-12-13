@@ -1,18 +1,28 @@
 import SwiftUI
 
+struct RecorderHitRegion: NSViewRepresentable {
+    let attach: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        attach(view)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
 struct HotkeyRecorderFieldView: View {
     let model: AppModel
-    @State private var monitor = HotkeyRecorderMonitor()
+    let monitor: HotkeyRecorderMonitor
 
-    @ViewBuilder
-    private var chord: some View {
-        if !model.isRecordingHotkey {
-            Text(model.hotkeyBinding.compactHint)
-                .foregroundStyle(model.isPTTPressed ? Color.white : Color.primary)
-        } else if case let .listening(symbols) = model.hotkeyRecordingStatus, !symbols.isEmpty {
-            Text(symbols.joined(separator: " ")).bold()
-        } else {
-            Text("按下快捷键…").foregroundStyle(.secondary)
+    private var fieldText: String {
+        switch model.hotkeyRecordingStatus {
+        case .idle: model.hotkeyBinding.compactHint
+        case let .validationError(message): message
+        case let .listening(symbols): symbols.isEmpty ? "按下快捷键…" : symbols.joined(separator: " ")
+        case let .blockingConflict(candidate, _), let .pendingWarningConfirmation(candidate, _):
+            candidate.compactHint
         }
     }
 
@@ -20,12 +30,13 @@ struct HotkeyRecorderFieldView: View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         let recording = model.isRecordingHotkey
         Button(action: model.beginHotkeyRecording) {
-            chord
+            Text(fieldText)
                 .font(.callout.weight(.semibold))
-                .padding(.horizontal, recording ? 28 : 10)
-                .frame(minWidth: 168)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 104)
                 .frame(height: 28)
-                .background(shape.fill(model.isPTTPressed ? Color.green : Color.primary.opacity(0.14)))
+                .background(shape.fill(Color.primary.opacity(0.08)))
                 .overlay {
                     shape.strokeBorder(recording ? Color.accentColor : Color.primary.opacity(0.12),
                                        lineWidth: recording ? 1.5 : 0.5)
@@ -33,19 +44,9 @@ struct HotkeyRecorderFieldView: View {
                 .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(recording ? "正在录制按住说话快捷键，请按下快捷键" : "录制按住说话快捷键，当前为 \(model.hotkeyBinding.displayName)")
-        .overlay(alignment: .trailing) {
-            if recording {
-                Button(action: model.cancelHotkeyRecording) {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("取消录制快捷键")
-            }
-        }
+        .background(RecorderHitRegion { monitor.field = $0 }.allowsHitTesting(false))
+        .accessibilityLabel(recording ? "正在录制按住说话快捷键" : "录制按住说话快捷键")
+        .accessibilityValue(fieldText)
         .onChange(of: model.isRecordingHotkey, initial: true) { _, recording in
             if recording {
                 monitor.start(

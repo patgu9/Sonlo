@@ -27,8 +27,6 @@ public final class AppModel {
     public var isRecordingHotkey: Bool { hotkeyRecordingStatus != .idle }
     public private(set) var hideHUDWhenIdle: Bool
     public private(set) var fnAuthorized = false
-    public func refreshFnPermission() {}
-
     public private(set) var hotkeyRegistered: Bool = false
     public private(set) var isCaptionLingering: Bool = false
 
@@ -175,6 +173,7 @@ public final class AppModel {
         self.selectedInputDeviceName = persisted.selectedInputDeviceName
         self.monitorSpeakers = persisted.monitorSpeakers
         self.hotkeyBinding = persisted.hotkeyBinding
+        self.fnAuthorized = modifierPermissionProvider.isAuthorized()
         self.hideHUDWhenIdle = persisted.hideHUDWhenIdle
 
         self.hasAPIKey = keychainStore.hasAPIKey()
@@ -290,6 +289,29 @@ public final class AppModel {
         persistSettings()
     }
 
+    public func refreshFnPermission() {
+        fnAuthorized = modifierPermissionProvider.isAuthorized()
+        guard hotkeyBinding.isFnKey, !isRecordingHotkey else { return }
+        if !fnAuthorized {
+            if hotkeyRegistered {
+                if isPTTPressed { handleHotkeyReleased() }
+                registrationID = UUID()
+                hotkeyController.unregister()
+                hotkeyRegistered = false
+            }
+            hotkeyConflict = .permissionRequired
+        } else if !hotkeyRegistered {
+            registerCurrentHotkey(reportFailure: false)
+        }
+    }
+
+    private func canRecord(_ candidate: HotkeyBinding) -> Bool {
+        guard candidate.isFnKey else { return true }
+        fnAuthorized = modifierPermissionProvider.isAuthorized()
+        if !fnAuthorized { cancelHotkeyRecording() }
+        return fnAuthorized
+    }
+
     public func resetHotkeyToDefault() {
         setHotkeyBinding(.defaultBinding)
     }
@@ -299,6 +321,12 @@ public final class AppModel {
     }
 
     public func setHotkeyBinding(_ binding: HotkeyBinding) {
+        if binding.isFnKey {
+            guard canRecord(binding) else { return }
+            beginHotkeyRecording()
+            handleRecordedKeyCandidate(binding)
+            return
+        }
         endRecording()
         if isPTTPressed { handleHotkeyReleased() }
         hotkeyBinding = binding
@@ -324,9 +352,10 @@ public final class AppModel {
     public func handleRecordedKeyCandidate(_ candidate: HotkeyBinding) {
         guard isRecordingHotkey, candidate.isFnKey || !candidate.isModifierOnlyKey else { return }
         guard candidate.isValidForPushToTalk else {
-            hotkeyRecordingStatus = .validationError(message: "请按住修饰键组合、F1–F20 或单按 Fn 键。")
+            hotkeyRecordingStatus = .validationError(message: "请加修饰键")
             return
         }
+        guard canRecord(candidate) else { return }
         if let conflict = hotkeyConflictChecker.checkConflict(for: candidate) {
             hotkeyRecordingStatus = conflict.severity == .blocking
                 ? .blockingConflict(candidate: candidate, conflict: conflict)
@@ -338,24 +367,24 @@ public final class AppModel {
 
     public func confirmPendingHotkeyWarning() {
         guard case let .pendingWarningConfirmation(candidate, conflict) = hotkeyRecordingStatus else { return }
+        guard canRecord(candidate) else { return }
         applyRecordedHotkey(candidate, warning: conflict)
     }
 
     private func applyRecordedHotkey(_ candidate: HotkeyBinding, warning: HotkeyConflict?) {
-        let result = register(candidate)
-        if case let .failed(status) = result {
+        switch register(candidate) {
+        case .permissionRequired:
+            fnAuthorized = false
+            cancelHotkeyRecording()
+        case let .failed(status):
             hotkeyRecordingStatus = .blockingConflict(candidate: candidate, conflict: .registrationFailed(osStatus: status))
-            return
-        }
-        hotkeyBinding = candidate
-        endRecording()
-        hotkeyRegistered = result == .registered
-        hotkeyConflict = hotkeyRegistered ? warning : .permissionRequired
-        persistSettings()
-        if hotkeyRegistered {
+        case .registered:
+            hotkeyBinding = candidate
+            endRecording()
+            hotkeyRegistered = true
+            hotkeyConflict = warning
+            persistSettings()
             clearUnboundError()
-        } else if activeSession != nil {
-            stopSession()
         }
     }
 
@@ -383,9 +412,10 @@ public final class AppModel {
     }
 
     public func recheckAndRebindHotkey() {
+        refreshFnPermission()
         if hotkeyRegistered {
             refreshHotkeyConflicts()
-        } else {
+        } else if !hotkeyBinding.isFnKey {
             registerCurrentHotkey()
         }
     }
@@ -699,8 +729,10 @@ public final class AppModel {
             hotkeyRegistered = true
             clearUnboundError()
         case .permissionRequired:
+            fnAuthorized = false
             hotkeyRegistered = false
             hotkeyConflict = .permissionRequired
+            return
         case let .failed(status):
             hotkeyRegistered = false
             hotkeyConflict = .registrationFailed(osStatus: status)

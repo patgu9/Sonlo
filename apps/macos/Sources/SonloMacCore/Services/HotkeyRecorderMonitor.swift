@@ -15,7 +15,19 @@ final class HotkeyRecorderMonitor {
         onCancel: @escaping @MainActor () -> Void
     ) {
         stop()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        monitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            if event.type != .keyDown && event.type != .flagsChanged {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let inside = [self.field, self.warningActions].compactMap { $0 }.contains { view in
+                        let point = view.convert(event.locationInWindow, from: nil)
+                        return view.window === event.window && view.bounds.contains(point) && view.visibleRect.contains(point)
+                    }
+                    if !inside { onCancel() }
+                }
+                return event
+            }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let modifiers = HotkeyBinding.carbonModifiers(from: event.modifierFlags)

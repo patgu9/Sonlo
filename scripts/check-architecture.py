@@ -136,7 +136,7 @@ def mask_source(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
+def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False, keep_strings: bool = False) -> str:
     code: list[str] = []
     pos = 0
     while match := RUST_NON_CODE.search(text, pos):
@@ -156,7 +156,10 @@ def strip_comments_and_strings(text: str, *, keep_c_abi: bool = False) -> str:
             end = len(text) if close == -1 else close + len(terminator)
         code.append(text[pos : match.start()])
         token = text[match.start() : end]
-        code.append(token if keep_c_abi and token in ('"C"', '"C-unwind"', '"system"') else mask_source(token))
+        if keep_strings and not token.startswith(("//", "/*")):
+            code.append(token)
+        else:
+            code.append(token if keep_c_abi and token in ('"C"', '"C-unwind"', '"system"') else mask_source(token))
         pos = end
     code.append(text[pos:])
     return "".join(code)
@@ -1380,8 +1383,62 @@ def check_swift_defaults(rel: str, text: str, code: str, errors: list[str]) -> N
             )
 
 
+def contract_body(source: str, pattern: str) -> str:
+    return next((body for _, body in delimited_bodies(source, pattern)), "")
+
+
+def check_macos_contracts(root: Path, errors: list[str]) -> None:
+    rust_languages = "crates/sonlo-core/src/languages.rs"
+    swift_languages = f"{MAC_CORE}/Model/LanguageCatalog.swift"
+    rust_pipeline = "crates/sonlo-ai/src/protocol.rs"
+    swift_model = f"{MAC_CORE}/Model/TranslationModel.swift"
+
+    def source(rel: str) -> str:
+        path = root / rel
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8")
+        if rel.endswith(".rs"):
+            return strip_comments_and_strings(text, keep_strings=True)
+        return strip_swift_comments_and_strings(text, keep_strings=True)
+
+    languages = contract_body(source(rust_languages), r"\bconst\s+SUPPORTED_LANGUAGES\b[^=]*=\s*&\s*\[")
+    catalog = contract_body(source(swift_languages), r"\benum\s+LanguageCatalog\s*\{")
+    all_languages = contract_body(catalog, r"\blet\s+all\b[^=]*=\s*\[")
+    quick = contract_body(catalog, r"\blet\s+quickMenuCodes\b[^=]*=\s*\[")
+    canonical = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', languages)
+    actual = re.findall(r'\bcode\s*:\s*"([^"]+)"\s*,\s*englishName\s*:\s*"([^"]+)"', all_languages)
+    menu = re.findall(r'"([^"]*)"', quick)
+    expected_codes, codes = dict(canonical), dict(actual)
+    label = f"{swift_languages} (LanguageCatalog.all) must match {rust_languages} (SUPPORTED_LANGUAGES)"
+    if not canonical or not actual or len(expected_codes) != len(canonical) or len(codes) != len(actual):
+        errors.append(f"{label}. Restore nonempty catalogs with unique language codes.")
+    if canonical and actual and expected_codes != codes:
+        errors.append(
+            f"{label}. Restore {sorted(set(canonical) - set(actual))}, remove {sorted(set(actual) - set(canonical))}."
+        )
+    unknown = set(menu) - codes.keys()
+    duplicates = sorted(code for code, count in Counter(menu).items() if count > 1)
+    if not quick or unknown or duplicates:
+        errors.append(
+            f"{label}. Restore quickMenuCodes with unique catalog codes. Unknown {sorted(unknown)}, duplicates {duplicates}."
+        )
+
+    pipeline = contract_body(source(rust_pipeline), r"\bimpl\s+TranslationPipeline\s*\{")
+    wire = contract_body(pipeline, r"\bfn\s+as_str\b[^{]*\{")
+    model = contract_body(source(swift_model), r"\benum\s+TranslationModel\b[^{]*\{")
+    expected = set(re.findall(r'\bSelf::\w+\s*=>\s*"([^"]+)"', wire))
+    values = set(re.findall(r'\bcase\s+\w+\s*=\s*"([^"]+)"', model))
+    if not expected or expected != values:
+        errors.append(
+            f"{swift_model} (TranslationModel) must match {rust_pipeline} (TranslationPipeline::as_str). "
+            f"Set raw values to {sorted(expected)}, found {sorted(values)}."
+        )
+
+
 def main() -> int:
     checks = {
+        "macos_contracts": check_macos_contracts,
         "macos_concurrency": check_macos_concurrency,
         "metadata": check_cargo_metadata,
         "traits": check_traits_and_nongoals,

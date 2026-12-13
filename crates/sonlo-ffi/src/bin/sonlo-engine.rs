@@ -623,7 +623,7 @@ mod tests {
         assert_eq!(parsed.virtual_mic_ready, expected.virtual_mic_ready);
     }
 
-    /// [TC-FFI-013]
+    /// [TC-FFI-018]
     #[test]
     fn sonlo_engine_explicit_pipeline_reaches_session_config() {
         for pipeline in ["live-prompt", "live-translate"] {

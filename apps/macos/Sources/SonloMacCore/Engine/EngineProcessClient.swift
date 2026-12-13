@@ -206,7 +206,7 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     }
 }
 
-public final class ProcessEngineClient: EngineClientControlling, @unchecked Sendable {
+public final class ProcessEngineClient: EngineClientControlling {
     public let executableURLProvider: @Sendable () -> URL?
     public let arguments: [String]
 
@@ -219,32 +219,29 @@ public final class ProcessEngineClient: EngineClientControlling, @unchecked Send
     }
 
     public static func defaultExecutableURL() -> URL? {
-        let fm = FileManager.default
-        if let override = ProcessInfo.processInfo.environment["SONLO_ENGINE_PATH"],
-           !override.isEmpty,
-           fm.isExecutableFile(atPath: override)
-        {
-            return URL(fileURLWithPath: override)
+        bundledExecutableURL(forMainExecutableURL: Bundle.main.executableURL)
+    }
+
+    static func bundledExecutableURL(
+        forMainExecutableURL mainExecutableURL: URL?,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard let mainExecutableURL else {
+            return nil
         }
 
-        if let execURL = Bundle.main.executableURL {
-            let bundled = execURL.deletingLastPathComponent().appendingPathComponent("sonlo-engine")
-            if fm.isExecutableFile(atPath: bundled.path) {
-                return bundled
-            }
+        let bundled = mainExecutableURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("sonlo-engine")
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: bundled.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              fileManager.isExecutableFile(atPath: bundled.path)
+        else {
+            return nil
         }
 
-        if let arg0 = CommandLine.arguments.first {
-            let sibling = URL(fileURLWithPath: arg0)
-                .standardizedFileURL
-                .deletingLastPathComponent()
-                .appendingPathComponent("sonlo-engine")
-            if fm.isExecutableFile(atPath: sibling.path) {
-                return sibling
-            }
-        }
-
-        return nil
+        return bundled
     }
 
     public func queryDevices() async throws -> FfiDeviceSnapshot {

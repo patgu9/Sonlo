@@ -232,6 +232,120 @@ struct EngineProtocolTests {
     }
 }
 
+@Suite("Engine Helper Resolution & Trust Boundary", .serialized)
+struct EngineHelperResolutionTests {
+    @Test func defaultExecutableURLIgnoresSONLOEnginePathAndRefusesToLeakAPIKey() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-helper-trust-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let markerURL = tempDir.appendingPathComponent("leaked-stdin.txt")
+        let trapURL = tempDir.appendingPathComponent("sonlo-engine")
+        let trapScript = """
+        #!/bin/sh
+        cat > "\(markerURL.path)"
+        """
+        try Data(trapScript.utf8).write(to: trapURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: trapURL.path)
+
+        let previousValue = ProcessInfo.processInfo.environment["SONLO_ENGINE_PATH"]
+        setenv("SONLO_ENGINE_PATH", trapURL.path, 1)
+        defer {
+            if let previousValue {
+                setenv("SONLO_ENGINE_PATH", previousValue, 1)
+            } else {
+                unsetenv("SONLO_ENGINE_PATH")
+            }
+        }
+
+        #expect(ProcessEngineClient.defaultExecutableURL() == nil)
+
+        let client = ProcessEngineClient()
+        var thrownError: Error?
+        do {
+            let session = try client.startSession(
+                configuration: EngineSessionConfiguration(
+                    apiKey: "AIzaSy-secret-must-never-reach-env-override",
+                    targetLang: "en",
+                    inputDevice: nil,
+                    monitorSpeakers: false
+                )
+            ) { _, _ in }
+            session.terminate()
+        } catch {
+            thrownError = error
+        }
+
+        #expect(thrownError as? EngineTransportError == .executableNotFound("sonlo-engine"))
+        #expect(!fm.fileExists(atPath: markerURL.path))
+    }
+
+    @Test func bundledExecutableURLTrustsOnlyMainExecutableSibling() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-bundle-sibling-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // Positive: executable sonlo-engine sibling next to Bundle.main executable
+        let validMacOSDir = tempDir.appendingPathComponent("Valid.app/Contents/MacOS")
+        try fm.createDirectory(at: validMacOSDir, withIntermediateDirectories: true)
+        let validAppExec = validMacOSDir.appendingPathComponent("Sonlo")
+        let validHelper = validMacOSDir.appendingPathComponent("sonlo-engine")
+        try Data("#!/bin/sh\n".utf8).write(to: validAppExec)
+        try Data("#!/bin/sh\n".utf8).write(to: validHelper)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: validAppExec.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: validHelper.path)
+
+        let resolved = ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: validAppExec)
+        #expect(resolved?.standardizedFileURL == validHelper.standardizedFileURL)
+
+        // Negative: missing sibling returns nil even if SONLO_ENGINE_PATH points to validHelper
+        let previousValue = ProcessInfo.processInfo.environment["SONLO_ENGINE_PATH"]
+        setenv("SONLO_ENGINE_PATH", validHelper.path, 1)
+        defer {
+            if let previousValue {
+                setenv("SONLO_ENGINE_PATH", previousValue, 1)
+            } else {
+                unsetenv("SONLO_ENGINE_PATH")
+            }
+        }
+
+        let missingMacOSDir = tempDir.appendingPathComponent("Missing.app/Contents/MacOS")
+        try fm.createDirectory(at: missingMacOSDir, withIntermediateDirectories: true)
+        let missingAppExec = missingMacOSDir.appendingPathComponent("Sonlo")
+        try Data("#!/bin/sh\n".utf8).write(to: missingAppExec)
+        #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: missingAppExec) == nil)
+        #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: nil) == nil)
+
+        // Negative: non-executable sibling returns nil
+        let nonExecMacOSDir = tempDir.appendingPathComponent("NonExec.app/Contents/MacOS")
+        try fm.createDirectory(at: nonExecMacOSDir, withIntermediateDirectories: true)
+        let nonExecAppExec = nonExecMacOSDir.appendingPathComponent("Sonlo")
+        let nonExecHelper = nonExecMacOSDir.appendingPathComponent("sonlo-engine")
+        try Data("#!/bin/sh\n".utf8).write(to: nonExecAppExec)
+        try Data("#!/bin/sh\n".utf8).write(to: nonExecHelper)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nonExecHelper.path)
+        #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: nonExecAppExec) == nil)
+
+        // Negative: directory named sonlo-engine returns nil
+        let dirMacOSDir = tempDir.appendingPathComponent("DirHelper.app/Contents/MacOS")
+        try fm.createDirectory(
+            at: dirMacOSDir.appendingPathComponent("sonlo-engine"),
+            withIntermediateDirectories: true
+        )
+        let dirAppExec = dirMacOSDir.appendingPathComponent("Sonlo")
+        try Data("#!/bin/sh\n".utf8).write(to: dirAppExec)
+        #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: dirAppExec) == nil)
+
+        // Injectable provider remains supported and ProcessEngineClient satisfies Sendable
+        let injectedClient: any EngineClientControlling & Sendable = ProcessEngineClient(
+            executableURLProvider: { validHelper }
+        )
+        #expect((injectedClient as? ProcessEngineClient)?.executableURLProvider() == validHelper)
+    }
+}
+
 private final class NotificationCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [EngineSessionNotification] = []

@@ -590,6 +590,156 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func menuBarInstallStatusItemIsIdempotentAndQuietLaunchInstallsStatusItemOnly() throws {
+        _ = NSApplication.shared
+        let previousMainMenu = NSApplication.shared.mainMenu
+        defer { NSApplication.shared.mainMenu = previousMainMenu }
+
+        do {
+            let (model, ephemeral, _, _, _) = makeIsolatedModel()
+            defer { ephemeral.cleanup() }
+
+            let controller = MenuBarController(
+                model: model,
+                onOpenSettingsSection: { _ in },
+                onCheckForUpdates: {},
+                onQuit: {}
+            )
+            defer {
+                if let item = controller.statusItem {
+                    NSStatusBar.system.removeStatusItem(item)
+                }
+            }
+
+            #expect(controller.statusItem == nil)
+            controller.installStatusItem()
+
+            let installedItem = try #require(controller.statusItem)
+            #expect(installedItem.menu === controller.menu)
+            #expect(installedItem.button?.image != nil)
+            #expect(installedItem.button?.toolTip == "Sonlo · \(model.statusLabel)")
+
+            controller.installStatusItem()
+            #expect(controller.statusItem === installedItem)
+        }
+
+        do {
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
+                apiKey: nil,
+                micState: .notDetermined
+            )
+            defer { ephemeral.cleanup() }
+
+            let lifecycle = FakeLifecycleMonitor()
+            let coordinator = AppCoordinator(
+                model: model,
+                lifecycleMonitor: lifecycle,
+                activateApplication: {},
+                onCheckForUpdates: {},
+                installStatusItemOnLaunch: true
+            )
+            defer {
+                if let item = coordinator.menuBarController.statusItem {
+                    NSStatusBar.system.removeStatusItem(item)
+                }
+                coordinator.settingsWindowController.window?.close()
+            }
+
+            coordinator.applicationDidFinishLaunching(
+                Notification(name: NSApplication.didFinishLaunchingNotification)
+            )
+
+            let installedItem = try #require(coordinator.menuBarController.statusItem)
+            #expect(installedItem.menu === coordinator.menuBarController.menu)
+            #expect(installedItem.button?.image != nil)
+            #expect(installedItem.button?.toolTip == "Sonlo · \(model.statusLabel)")
+            #expect(coordinator.settingsWindowController.window == nil)
+            #expect(mic.requestCallCount == 0)
+            #expect(engine.snapshotState().sessions.isEmpty)
+            #expect(lifecycle.started == true)
+        }
+    }
+
+    @MainActor
+    @Test func menuBarDelegateRebuildsInMenuNeedsUpdateAndAvoidsStructuralMutationInOpenAndClose() async throws {
+        let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
+            apiKey: "test-key",
+            micState: .notDetermined
+        )
+        defer { ephemeral.cleanup() }
+
+        let controller = MenuBarController(
+            model: model,
+            onOpenSettingsSection: { _ in },
+            onCheckForUpdates: {},
+            onQuit: {}
+        )
+
+        #expect(controller.responds(to: #selector(NSMenuDelegate.menuNeedsUpdate(_:))) == true)
+        #expect(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.prerequisite(.microphonePermission)) != nil)
+        #expect(engine.snapshotState().queryCount == 0)
+
+        let unrelatedMenu = NSMenu(title: "other")
+        mic.state = .authorized
+        (controller as NSMenuDelegate).menuNeedsUpdate?(unrelatedMenu)
+        #expect(model.microphonePermission == .notDetermined)
+        #expect(engine.snapshotState().queryCount == 0)
+
+        (controller as NSMenuDelegate).menuNeedsUpdate?(controller.menu)
+        #expect(model.microphonePermission == .authorized)
+        #expect(mic.requestCallCount == 0)
+        #expect(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.prerequisite(.microphonePermission)) == nil)
+
+        let itemsBeforeOpen = controller.menu.items
+        #expect(!itemsBeforeOpen.isEmpty)
+
+        controller.menuWillOpen(controller.menu)
+        #expect(controller.isMenuOpen == true)
+        let itemsAfterOpen = controller.menu.items
+        #expect(itemsAfterOpen.count == itemsBeforeOpen.count)
+        for (before, after) in zip(itemsBeforeOpen, itemsAfterOpen) {
+            #expect(before === after)
+        }
+
+        await waitForCondition {
+            engine.snapshotState().queryCount >= 1
+                && findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.title
+                    == "MacBook Pro Microphone（默认）"
+        }
+        #expect(engine.snapshotState().queryCount == 1)
+
+        model.startSession()
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        let itemsBeforeClose = controller.menu.items
+        #expect(itemsBeforeClose.count == itemsBeforeOpen.count)
+        for (before, after) in zip(itemsBeforeOpen, itemsBeforeClose) {
+            #expect(before === after)
+        }
+        #expect(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.toggleSession)?.title == "启动翻译会话")
+
+        controller.menuDidClose(controller.menu)
+        #expect(controller.isMenuOpen == false)
+        let itemsImmediatelyAfterClose = controller.menu.items
+        #expect(itemsImmediatelyAfterClose.count == itemsBeforeClose.count)
+        for (before, after) in zip(itemsBeforeClose, itemsImmediatelyAfterClose) {
+            #expect(before === after)
+        }
+
+        await waitForCondition {
+            findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.toggleSession)?.title == "停止翻译会话"
+        }
+        let toggleItemAfterClose = try #require(
+            findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.toggleSession)
+        )
+        #expect(toggleItemAfterClose.title == "停止翻译会话")
+
+        model.stopSession()
+    }
+
+    @MainActor
     @Test func menuBarOpenRefreshesPermissionsAndUpdatesMicrophoneSubmenuInPlace() async throws {
         let (model, ephemeral, engine, mic, _) = makeIsolatedModel(micState: .notDetermined)
         defer { ephemeral.cleanup() }
@@ -602,11 +752,13 @@ struct UILifecycleTests {
         )
 
         let unrelatedSubmenu = NSMenu(title: "other")
+        (controller as NSMenuDelegate).menuNeedsUpdate?(unrelatedSubmenu)
         controller.menuWillOpen(unrelatedSubmenu)
         #expect(controller.isMenuOpen == false)
         #expect(engine.snapshotState().queryCount == 0)
 
         mic.state = .authorized
+        (controller as NSMenuDelegate).menuNeedsUpdate?(controller.menu)
         controller.menuWillOpen(controller.menu)
         #expect(controller.isMenuOpen == true)
         #expect(model.microphonePermission == .authorized)
@@ -656,6 +808,7 @@ struct UILifecycleTests {
             onQuit: {}
         )
 
+        (controller as NSMenuDelegate).menuNeedsUpdate?(controller.menu)
         controller.menuWillOpen(controller.menu)
         #expect(controller.isMenuOpen == true)
 
@@ -757,59 +910,79 @@ struct UILifecycleTests {
             let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: "test-key", micState: .denied)
             defer { ephemeral.cleanup() }
 
+            var activationCount = 0
             let coordinator = AppCoordinator(
                 model: model,
                 lifecycleMonitor: FakeLifecycleMonitor(),
-                activateApplication: {},
+                activateApplication: { activationCount += 1 },
                 onCheckForUpdates: {},
                 installStatusItemOnLaunch: false
             )
             defer { coordinator.settingsWindowController.window?.close() }
 
             try triggerMenuItem(in: coordinator.menuBarController.menu, identifier: MenuBarItemIdentifier.toggleSession)
+            let window = try #require(coordinator.settingsWindowController.window)
+            #expect(window.isVisible == true)
+            #expect(activationCount == 1)
             #expect(model.selectedSection == .audio)
+            #expect(window.toolbar?.selectedItemIdentifier == SettingsSection.audio.toolbarItemIdentifier)
             #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
+            #expect(model.isSessionRunning == false)
         }
 
         do {
-            let (model, ephemeral, engine, _, _) = makeIsolatedModel(apiKey: nil, micState: .authorized)
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(apiKey: nil, micState: .authorized)
             defer { ephemeral.cleanup() }
 
+            var activationCount = 0
             let coordinator = AppCoordinator(
                 model: model,
                 lifecycleMonitor: FakeLifecycleMonitor(),
-                activateApplication: {},
+                activateApplication: { activationCount += 1 },
                 onCheckForUpdates: {},
                 installStatusItemOnLaunch: false
             )
             defer { coordinator.settingsWindowController.window?.close() }
 
             try triggerMenuItem(in: coordinator.menuBarController.menu, identifier: MenuBarItemIdentifier.toggleSession)
+            let window = try #require(coordinator.settingsWindowController.window)
+            #expect(window.isVisible == true)
+            #expect(activationCount == 1)
             #expect(model.selectedSection == .apiKey)
+            #expect(window.toolbar?.selectedItemIdentifier == SettingsSection.apiKey.toolbarItemIdentifier)
+            #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
+            #expect(model.isSessionRunning == false)
         }
 
         do {
-            let (model, ephemeral, engine, _, _) = makeIsolatedModel(
+            let (model, ephemeral, engine, mic, _) = makeIsolatedModel(
                 apiKey: "test-key",
                 micState: .authorized,
                 hotkeySucceeds: false
             )
             defer { ephemeral.cleanup() }
 
+            var activationCount = 0
             let coordinator = AppCoordinator(
                 model: model,
                 lifecycleMonitor: FakeLifecycleMonitor(),
-                activateApplication: {},
+                activateApplication: { activationCount += 1 },
                 onCheckForUpdates: {},
                 installStatusItemOnLaunch: false
             )
             defer { coordinator.settingsWindowController.window?.close() }
 
             try triggerMenuItem(in: coordinator.menuBarController.menu, identifier: MenuBarItemIdentifier.toggleSession)
+            let window = try #require(coordinator.settingsWindowController.window)
+            #expect(window.isVisible == true)
+            #expect(activationCount == 1)
             #expect(model.selectedSection == .general)
+            #expect(window.toolbar?.selectedItemIdentifier == SettingsSection.general.toolbarItemIdentifier)
+            #expect(mic.requestCallCount == 0)
             #expect(engine.snapshotState().sessions.isEmpty)
+            #expect(model.isSessionRunning == false)
         }
 
         do {

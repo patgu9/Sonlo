@@ -18,7 +18,7 @@ use sonlo_ffi::{
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 enum HelperCommand {
-    Devices,
+    Devices {},
     Start {
         #[serde(deserialize_with = "deserialize_zeroizing_string")]
         api_key: Zeroizing<String>,
@@ -30,16 +30,16 @@ enum HelperCommand {
         #[serde(default)]
         monitor_speakers: bool,
     },
-    Down,
-    Up,
-    Lock,
-    Stop,
+    Down {},
+    Up {},
+    Lock {},
+    Stop {},
 }
 
 impl fmt::Debug for HelperCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Devices => f.write_str("Devices"),
+            Self::Devices {} => f.write_str("Devices"),
             Self::Start {
                 api_key: _,
                 pipeline: _,
@@ -53,10 +53,10 @@ impl fmt::Debug for HelperCommand {
                 .field("input_device", input_device)
                 .field("monitor_speakers", monitor_speakers)
                 .finish(),
-            Self::Down => f.write_str("Down"),
-            Self::Up => f.write_str("Up"),
-            Self::Lock => f.write_str("Lock"),
-            Self::Stop => f.write_str("Stop"),
+            Self::Down {} => f.write_str("Down"),
+            Self::Up {} => f.write_str("Up"),
+            Self::Lock {} => f.write_str("Lock"),
+            Self::Stop {} => f.write_str("Stop"),
         }
     }
 }
@@ -230,6 +230,46 @@ fn sanitize_event(event: FfiAppEvent) -> FfiAppEvent {
     }
 }
 
+const MAX_COMMAND_LINE_BYTES: usize = 64 * 1024;
+
+enum LineStatus {
+    Ready,
+    Oversized,
+    Eof,
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    raw_line: &mut Zeroizing<Vec<u8>>,
+) -> io::Result<LineStatus> {
+    raw_line.zeroize();
+    let mut status = LineStatus::Ready;
+    loop {
+        let buf = match reader.fill_buf() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if buf.is_empty() {
+            return Ok(if raw_line.is_empty() {
+                LineStatus::Eof
+            } else {
+                status
+            });
+        }
+        let newline = buf.iter().position(|&byte| byte == b'\n');
+        let len = newline.unwrap_or(buf.len());
+        let remaining = MAX_COMMAND_LINE_BYTES - raw_line.len();
+        raw_line.extend_from_slice(&buf[..len.min(remaining)]);
+        if len > remaining {
+            status = LineStatus::Oversized;
+        }
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(status);
+        }
+    }
+}
+
 fn run_session_loop<E, R, W>(engine: &E, mut reader: R, writer: W)
 where
     E: EngineFacade,
@@ -237,20 +277,22 @@ where
     W: Write + Send + 'static,
 {
     let line_writer = Arc::new(JsonLineWriter::new(writer));
-    let mut raw_line = Zeroizing::new(Vec::<u8>::new());
+    let mut raw_line = Zeroizing::new(Vec::with_capacity(MAX_COMMAND_LINE_BYTES));
     let mut session_started = false;
 
     loop {
-        raw_line.zeroize();
-        raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
-            Ok(0) | Err(_) => {
+        match read_bounded_line(&mut reader, &mut raw_line) {
+            Ok(LineStatus::Eof) | Err(_) => {
                 if session_started {
                     let _ = engine.stop_session();
                 }
                 break;
             }
-            Ok(_) => {}
+            Ok(LineStatus::Oversized) => {
+                line_writer.write_failure("invalid_command");
+                continue;
+            }
+            Ok(LineStatus::Ready) => {}
         }
 
         let Ok(text) = std::str::from_utf8(&raw_line) else {
@@ -267,7 +309,7 @@ where
         };
 
         match cmd {
-            HelperCommand::Devices => match engine.inspect_devices() {
+            HelperCommand::Devices {} => match engine.inspect_devices() {
                 Ok(devices) => line_writer.write_json(&DevicesResponse { devices }),
                 Err(err) => line_writer.write_failure(ffi_error_code(&err)),
             },
@@ -306,17 +348,17 @@ where
                     Err(err) => line_writer.write_failure(ffi_error_code(&err)),
                 }
             }
-            HelperCommand::Down => {
+            HelperCommand::Down {} => {
                 if let Err(err) = engine.ptt_down() {
                     line_writer.write_failure(ffi_error_code(&err));
                 }
             }
-            HelperCommand::Up => {
+            HelperCommand::Up {} => {
                 if let Err(err) = engine.ptt_up() {
                     line_writer.write_failure(ffi_error_code(&err));
                 }
             }
-            HelperCommand::Lock => {
+            HelperCommand::Lock {} => {
                 if let Err(err) = engine.on_screen_lock() {
                     if !matches!(err, FfiError::NotRunning) {
                         line_writer.write_failure(ffi_error_code(&err));
@@ -329,7 +371,7 @@ where
                 }
                 break;
             }
-            HelperCommand::Stop => {
+            HelperCommand::Stop {} => {
                 if let Err(err) = engine.stop_session() {
                     if !matches!(err, FfiError::NotRunning) {
                         line_writer.write_failure(ffi_error_code(&err));

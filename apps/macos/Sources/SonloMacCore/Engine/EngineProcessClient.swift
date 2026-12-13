@@ -55,6 +55,14 @@ public protocol EngineClientControlling: Sendable {
     ) throws -> any EngineSessionHandling
 }
 
+private func makeEngineStdinPipe() throws -> Pipe {
+    let stdinPipe = Pipe()
+    guard fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+        throw EngineTransportError.launchFailed(String(cString: strerror(errno)))
+    }
+    return stdinPipe
+}
+
 private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecked Sendable {
     let sessionID: UUID
     private let process: Process
@@ -80,7 +88,7 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     ) throws {
         self.sessionID = sessionID
         self.process = Process()
-        self.stdinPipe = Pipe()
+        self.stdinPipe = try makeEngineStdinPipe()
         self.stdoutPipe = Pipe()
         self.ioQueue = DispatchQueue(label: "dev.sonlo.macos.engine.\(sessionID.uuidString)")
         self.onNotification = onNotification
@@ -297,7 +305,7 @@ public final class ProcessEngineClient: EngineClientControlling {
 
     private static func runDevicesQuerySync(executableURL: URL, arguments: [String]) throws -> FfiDeviceSnapshot {
         let process = Process()
-        let stdinPipe = Pipe()
+        let stdinPipe = try makeEngineStdinPipe()
         let stdoutPipe = Pipe()
         process.executableURL = executableURL
         process.arguments = arguments

@@ -12,6 +12,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private var microphoneMenuItem: NSMenuItem?
     private var languageMenuItem: NSMenuItem?
+    private var renderedMicrophoneRootTitle: String?
+    private var renderedMicrophoneOptions: [MenuBarMicrophoneOption]?
     private let microphoneSubmenu: NSMenu = NSMenu(title: "输入麦克风")
     private let languageSubmenu: NSMenu = NSMenu(title: "目标语言")
 
@@ -49,29 +51,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
         rebuildMenu()
         startObserving()
-    }
-
-    public convenience init(
-        model: AppModel,
-        onOpenSettings: @escaping @MainActor () -> Void,
-        onCheckForUpdates: (@MainActor () -> Void)? = nil,
-        onQuit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
-        activateApplication: @escaping @MainActor () -> Void = {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-    ) {
-        self.init(
-            model: model,
-            onOpenSettingsSection: { section in
-                if let section {
-                    model.selectedSection = section
-                }
-                onOpenSettings()
-            },
-            onCheckForUpdates: onCheckForUpdates,
-            onQuit: onQuit,
-            activateApplication: activateApplication
-        )
     }
 
     public func installStatusItem() {
@@ -190,7 +169,13 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func updateMicrophoneSubmenuInPlace() {
         let presentation = MenuBarPresentation.make(from: model)
+        if presentation.microphoneRootTitle == renderedMicrophoneRootTitle,
+           presentation.microphoneOptions == renderedMicrophoneOptions
+        {
+            return
+        }
         microphoneMenuItem?.title = presentation.microphoneRootTitle
+        renderedMicrophoneRootTitle = presentation.microphoneRootTitle
         populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
     }
 
@@ -263,6 +248,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         micRootItem.identifier = MenuBarItemIdentifier.microphoneMenu
         micRootItem.submenu = microphoneSubmenu
         microphoneMenuItem = micRootItem
+        renderedMicrophoneRootTitle = presentation.microphoneRootTitle
         menu.addItem(micRootItem)
 
         populateLanguageSubmenu(languageSubmenu)
@@ -343,6 +329,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         refreshItem.target = self
         refreshItem.identifier = MenuBarItemIdentifier.refreshDevices
         submenu.addItem(refreshItem)
+        renderedMicrophoneOptions = options
     }
 
     private func populateLanguageSubmenu(_ submenu: NSMenu) {

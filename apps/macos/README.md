@@ -5,10 +5,10 @@ GPL-3.0-only native macOS menu bar app built with **SwiftPM + SwiftUI + AppKit**
 ## Highlights
 
 - **Quiet Menu Bar Launch**: Starts in `.accessory` (`LSUIElement`) mode with a template waveform status icon (`waveform` idle, `waveform.circle.fill` active, `waveform.badge.mic` live speaking), no Dock icon, and no automatic microphone permission prompts or audio capture on startup.
-- **Menu Bar Control Center Popover**: Single left-click transient popover for daily meeting control:
-  - Live session status, start/stop toggle, and inline readiness checklist routing missing prerequisites directly to the matching Settings tab (`音频` → `API 密钥` → `通用`).
-  - Non-blocking audio output advisory when neither `Sonlo Virtual Mic` nor speaker monitoring is active.
-  - Quick target language switcher (default `en`, backed by the canonical BCP-47 catalog from `crates/sonlo-core/src/languages.rs`), active push-to-talk keycaps, speaker monitor toggle, hide-HUD-when-idle toggle, inline session restart prompt when audio changes mid-session, wrapped dismissible alerts, and footer **设置…** / **退出 Sonlo** actions.
+- **Native Menu Bar Dropdown (`NSMenu`)**: Minimalist 3-group native macOS status bar menu for daily meeting control (configuration switches such as speaker monitor, hotkey, and idle HUD visibility stay in Settings):
+  - **Session & Attention Group**: **打开 Sonlo…** (`⌘,`), **启动/停止翻译会话** toggle, plus conditional attention items when needed (mid-session **重启会话以生效**, missing-prerequisite setup items routing directly to the matching Settings tab `音频` → `API 密钥` → `通用`, and concise alert notices).
+  - **Audio & Language Submenus**: **输入麦克风 >** submenu (preserving exact physical device names verbatim, offline device suffix, and **刷新设备列表**, updated in place while open) and **目标语言 >** submenu (13 quick languages backed by `crates/sonlo-core/src/languages.rs`, active non-quick language when selected, plus **更多语言…** opening Settings).
+  - **App Actions Group**: Mocked **检查更新…** notice and **退出 Sonlo** (`⌘Q`) with safety teardown.
 - **Compact Three-Tab Native Settings Window**: Single reusable foreground `NSWindow` (`540×460`, min `500×440`) using a macOS `.preference` top toolbar and native grouped `Form` sections:
   - **通用**: Global push-to-talk hotkey preset & keycap preview, searchable full BCP-47 language picker sheet (with native empty-search state), and idle HUD visibility toggle.
   - **音频**: Microphone authorization status/request/System Settings deep-link, physical microphone selection (preserving exact device names verbatim with loopback warning), speaker monitor toggle, output route & AEC capability, and `Sonlo Virtual Mic` readiness check with collapsible setup guide and Audio MIDI Setup launcher.

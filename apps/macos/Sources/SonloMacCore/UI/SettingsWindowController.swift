@@ -63,7 +63,6 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Keep the single NSWindow instance alive for clean reuse on next openSettings().
         uiState.clearSensitiveDraft()
         sender.orderOut(nil)
         return false

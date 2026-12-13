@@ -202,7 +202,6 @@ public final class AppModel: ObservableObject {
         self.monitorSpeakers = persisted.monitorSpeakers
         self.hotkeyPreset = persisted.hotkeyPreset
 
-        // Quiet launch: read passive status only; never request permissions or capture audio.
         self.hasAPIKey = keychainStore.hasAPIKey()
         self.microphonePermission = microphonePermissionProvider.authorizationState()
         self.transportState = .disconnected
@@ -248,7 +247,6 @@ public final class AppModel: ObservableObject {
         targetLanguage = normalized
         persistSettings()
 
-        // If a session is running and idle, restart it smoothly with the updated language.
         if isSessionRunning {
             stopSession()
             startSession()
@@ -269,7 +267,6 @@ public final class AppModel: ObservableObject {
     }
 
     public func setHotkeyPreset(_ preset: HotkeyPreset) {
-        // Release active hold-to-talk before unregistering the previous hotkey so capture cannot stay stuck open.
         if isPTTPressed {
             handleHotkeyReleased()
         }
@@ -537,7 +534,6 @@ public final class AppModel: ObservableObject {
     }
 
     private func handleSessionNotification(sessionID: UUID, notification: EngineSessionNotification) {
-        // Strictly drop any event or exit callback from superseded/stale helper processes.
         guard sessionID == activeSessionID else { return }
 
         switch notification {
@@ -601,7 +597,6 @@ public final class AppModel: ObservableObject {
             }
 
         case let .transcriptUpdate(turnGen, isInput, text, languageCode, finished):
-            // Ignore stale updates from earlier turns.
             guard turnGen >= transcript.turnGen else { return }
             if turnGen > transcript.turnGen {
                 transcript = TranscriptState(turnGen: turnGen)

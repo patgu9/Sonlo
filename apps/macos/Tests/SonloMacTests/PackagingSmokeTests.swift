@@ -5,11 +5,11 @@ import Testing
 struct PackagingSmokeTests {
     private static var repoRoot: URL {
         URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // SonloMacTests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // macos
-            .deletingLastPathComponent() // apps
-            .deletingLastPathComponent() // repo root
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
     }
 
     private static var buildScriptURL: URL {
@@ -126,7 +126,6 @@ struct PackagingSmokeTests {
         let fm = FileManager.default
         let manifestData = try Data(contentsOf: Self.manifestSourceURL)
 
-        // 1. Valid signed bundle with identical manifest and working devices query passes
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-valid-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -141,7 +140,6 @@ struct PackagingSmokeTests {
             #expect(result.status == 0, "Expected valid bundle smoke check to pass, stderr: \(result.stderr)")
         }
 
-        // 2. Missing device-manifest.json fails
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-missing-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -156,7 +154,6 @@ struct PackagingSmokeTests {
             #expect(result.status != 0)
         }
 
-        // 3. Mismatched device-manifest.json (even when validly signed) fails
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-mismatch-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -171,7 +168,6 @@ struct PackagingSmokeTests {
             #expect(result.status != 0)
         }
 
-        // 4. Tampered bundle after signing fails signature verification even with identical manifest
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-tampered-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -187,7 +183,6 @@ struct PackagingSmokeTests {
             #expect(result.status != 0)
         }
 
-        // 5. Failing devices query fails even when manifest and signature are valid
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-devices-fail-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -208,8 +203,6 @@ struct PackagingSmokeTests {
         let manifestData = try Data(contentsOf: Self.manifestSourceURL)
         let finderInfoHex = "0000000000000000200000000000000000000000000000000000000000000000"
 
-        // Valid signed bundle that gains com.apple.FinderInfo detritus after signing
-        // must still pass --smoke-only when verified via a clean relocated copy.
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-finderinfo-valid-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -230,7 +223,6 @@ struct PackagingSmokeTests {
             #expect(result.status == 0, "Expected valid signed bundle with FinderInfo detritus to pass smoke check, stderr: \(result.stderr)")
         }
 
-        // Tampered bundle with the same FinderInfo detritus must still fail signature verification.
         do {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("sonlo-smoke-finderinfo-tampered-\(UUID().uuidString)")
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)

@@ -140,7 +140,6 @@ struct EngineProtocolTests {
     @Test func jsonLineBufferPreservesSplitMultibyteUTF8AndFlushesAtEOF() throws {
         var buffer = JSONLineBuffer()
         let line1 = Data("{\"text\":\"你好世界\"}\r\n{\"text\":\"second\"}\n{\"tail\":\"eof\"}".utf8)
-        // Split deliberately inside multi-byte UTF-8 sequence of '你' (bytes 9..12)
         let part1 = line1.prefix(10)
         let part2 = line1.dropFirst(10).prefix(15)
         let part3 = line1.dropFirst(25)
@@ -287,7 +286,6 @@ struct EngineHelperResolutionTests {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
-        // Positive: executable sonlo-engine sibling next to Bundle.main executable
         let validMacOSDir = tempDir.appendingPathComponent("Valid.app/Contents/MacOS")
         try fm.createDirectory(at: validMacOSDir, withIntermediateDirectories: true)
         let validAppExec = validMacOSDir.appendingPathComponent("Sonlo")
@@ -300,7 +298,6 @@ struct EngineHelperResolutionTests {
         let resolved = ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: validAppExec)
         #expect(resolved?.standardizedFileURL == validHelper.standardizedFileURL)
 
-        // Negative: missing sibling returns nil even if SONLO_ENGINE_PATH points to validHelper
         let previousValue = ProcessInfo.processInfo.environment["SONLO_ENGINE_PATH"]
         setenv("SONLO_ENGINE_PATH", validHelper.path, 1)
         defer {
@@ -318,7 +315,6 @@ struct EngineHelperResolutionTests {
         #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: missingAppExec) == nil)
         #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: nil) == nil)
 
-        // Negative: non-executable sibling returns nil
         let nonExecMacOSDir = tempDir.appendingPathComponent("NonExec.app/Contents/MacOS")
         try fm.createDirectory(at: nonExecMacOSDir, withIntermediateDirectories: true)
         let nonExecAppExec = nonExecMacOSDir.appendingPathComponent("Sonlo")
@@ -328,7 +324,6 @@ struct EngineHelperResolutionTests {
         try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nonExecHelper.path)
         #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: nonExecAppExec) == nil)
 
-        // Negative: directory named sonlo-engine returns nil
         let dirMacOSDir = tempDir.appendingPathComponent("DirHelper.app/Contents/MacOS")
         try fm.createDirectory(
             at: dirMacOSDir.appendingPathComponent("sonlo-engine"),
@@ -338,7 +333,6 @@ struct EngineHelperResolutionTests {
         try Data("#!/bin/sh\n".utf8).write(to: dirAppExec)
         #expect(ProcessEngineClient.bundledExecutableURL(forMainExecutableURL: dirAppExec) == nil)
 
-        // Injectable provider remains supported and ProcessEngineClient satisfies Sendable
         let injectedClient: any EngineClientControlling & Sendable = ProcessEngineClient(
             executableURLProvider: { validHelper }
         )

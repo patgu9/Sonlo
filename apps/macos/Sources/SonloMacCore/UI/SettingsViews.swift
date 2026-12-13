@@ -1,6 +1,5 @@
 import SwiftUI
 
-// MARK: - Shared Design Tokens & Reusable Chrome
 
 private enum SonloPalette {
     static let accent = Color(red: 0.22, green: 0.49, blue: 0.96)
@@ -222,7 +221,6 @@ public final class SettingsTransientState: ObservableObject, CustomDebugStringCo
     }
 }
 
-// MARK: - Root Settings Window
 
 public struct SettingsRootView: View {
     @ObservedObject private var model: AppModel
@@ -272,7 +270,6 @@ private struct SidebarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Brand header
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -300,7 +297,6 @@ private struct SidebarView: View {
             .padding(.top, 14)
             .padding(.bottom, 16)
 
-            // Navigation items
             VStack(spacing: 3) {
                 ForEach(SettingsSection.allCases) { section in
                     let isSelected = model.selectedSection == section
@@ -340,7 +336,6 @@ private struct SidebarView: View {
             Divider()
                 .padding(.horizontal, 12)
 
-            // Live status footer
             HStack(spacing: 8) {
                 Circle()
                     .fill(SonloPalette.statusColor(for: model.transportState))
@@ -420,7 +415,6 @@ private struct BannerStrip: View {
     }
 }
 
-// MARK: - Section 1: Overview
 
 private struct OverviewSectionView: View {
     @ObservedObject var model: AppModel
@@ -435,7 +429,6 @@ private struct OverviewSectionView: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Hero session card
             HStack(spacing: 16) {
                 ZStack {
                     Circle()
@@ -504,7 +497,6 @@ private struct OverviewSectionView: View {
                     )
             )
 
-            // Hold-to-talk shortcut & keycaps card
             SettingsCard(
                 title: "按住说话快捷键",
                 subtitle: "在其他应用中也能使用：按住快捷键说话翻译，松开自动静音。"
@@ -544,7 +536,6 @@ private struct OverviewSectionView: View {
                 }
             }
 
-            // Quick config & readiness summary
             SettingsCard(title: "快速配置与就绪状态") {
                 SettingsRow(
                     icon: "globe",
@@ -664,7 +655,6 @@ private struct OverviewSectionView: View {
     }
 }
 
-// MARK: - Section 2: Audio & Language
 
 private struct AudioLanguageSectionView: View {
     @ObservedObject var model: AppModel
@@ -690,7 +680,6 @@ private struct AudioLanguageSectionView: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Input mic & speaker monitor
             SettingsCard(
                 title: "麦克风与监听",
                 subtitle: "修改输入麦克风或扬声器监听后，将在下次启动会话时生效。"
@@ -767,7 +756,6 @@ private struct AudioLanguageSectionView: View {
                 }
             }
 
-            // Full language selector
             SettingsCard(
                 title: "目标语言（共 \(LanguageCatalog.all.count) 种语言）",
                 subtitle: "当前选择：\(LanguageCatalog.displayName(for: model.targetLanguage))"
@@ -832,7 +820,6 @@ private struct AudioLanguageSectionView: View {
     }
 }
 
-// MARK: - Section 3: Gemini API Key
 
 private struct APIKeySectionView: View {
     @ObservedObject var model: AppModel
@@ -912,7 +899,6 @@ private struct APIKeySectionView: View {
     }
 }
 
-// MARK: - Section 4: Permissions & Virtual Mic
 
 private struct PermissionsDevicesSectionView: View {
     @ObservedObject var model: AppModel
@@ -927,7 +913,6 @@ private struct PermissionsDevicesSectionView: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Microphone permission
             SettingsCard(title: "系统权限") {
                 SettingsRow(
                     icon: "mic.badge.plus",
@@ -964,7 +949,6 @@ private struct PermissionsDevicesSectionView: View {
                 }
             }
 
-            // Virtual Mic readiness & recovery
             SettingsCard(
                 title: "Sonlo 虚拟麦克风",
                 subtitle: "用于将翻译后的语音输出到 Zoom、Google Meet、Teams 等会议软件。"
@@ -1055,7 +1039,6 @@ private struct PermissionsDevicesSectionView: View {
     }
 }
 
-// MARK: - Minimal Floating HUD
 
 public struct FloatingHUDView: View {
     @ObservedObject private var model: AppModel
@@ -1066,7 +1049,6 @@ public struct FloatingHUDView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Compact status header
             HStack(spacing: 8) {
                 Circle()
                     .fill(SonloPalette.statusColor(for: model.transportState))
@@ -1094,7 +1076,6 @@ public struct FloatingHUDView: View {
                     )
             }
 
-            // Live transcript or compact keycap hint
             if model.transcript.hasContent {
                 VStack(alignment: .leading, spacing: 4) {
                     if !model.transcript.inputText.isEmpty {

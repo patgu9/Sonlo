@@ -62,7 +62,6 @@ struct AppModelStateTests {
         #expect(model.activeAECStatus == "voice_processing_io")
         #expect(model.shouldShowHUD == true)
 
-        // Hold hotkey -> down
         hotkey.simulatePress()
         #expect(model.isPTTPressed == true)
         #expect(session.commands().contains(.down))
@@ -77,12 +76,10 @@ struct AppModelStateTests {
         #expect(model.transcript.inputText == "大家好")
         #expect(model.transcript.outputText == "Hello everyone")
 
-        // Stale older turn_gen update must be ignored
         session.emit(.message(.event(.transcriptUpdate(turnGen: 1, isInput: false, text: "Stale text", languageCode: "en", finished: true))))
         await Task.yield()
         #expect(model.transcript.outputText == "Hello everyone")
 
-        // Release hotkey -> up
         hotkey.simulateRelease()
         #expect(model.isPTTPressed == false)
         #expect(session.commands().contains(.up))
@@ -113,7 +110,6 @@ struct AppModelStateTests {
             engineClient: engine
         )
 
-        // Session 1 encounters helper failure while PTT is held
         model.startSession()
         let firstSession = try #require(engine.snapshotState().sessions.first)
         firstSession.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
@@ -131,7 +127,6 @@ struct AppModelStateTests {
         #expect(model.lastErrorMessage != nil)
         #expect(!(model.lastErrorMessage ?? "").isEmpty)
 
-        // Recovery: start Session 2 cleanly
         model.startSession()
         let sessions = engine.snapshotState().sessions
         #expect(sessions.count == 2)
@@ -143,7 +138,6 @@ struct AppModelStateTests {
         #expect(model.transportState == .ready)
         #expect(model.lastErrorMessage == nil)
 
-        // Late/stale events from Session 1 must NOT corrupt Session 2
         firstSession.emit(.message(.event(.stateChanged(state: .disconnected, stateLabel: "未连接", targetLang: "en"))))
         firstSession.emit(.message(.failure(code: "stale_crash")))
         firstSession.emit(.terminated(exitCode: 1))
@@ -259,7 +253,6 @@ struct AppModelStateTests {
         #expect(model.hotkeyRegistered == true)
         #expect(model.isSessionRunning == true)
 
-        // If switching hotkey preset fails registration while session is running, fail closed and stop session.
         hotkey.onBeforeRegister = nil
         hotkey.shouldSucceed = false
         model.setHotkeyPreset(.f5)
@@ -289,7 +282,6 @@ struct AppModelStateTests {
             engineClient: engine
         )
 
-        // Case 1: Pipe write error on release (all subsequent sends fail) -> terminate handle and stop session.
         model.startSession()
         let session1 = try #require(engine.snapshotState().sessions.last)
         session1.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
@@ -308,7 +300,6 @@ struct AppModelStateTests {
         #expect(containsChinese(err1))
         #expect(!err1.contains("broken_pipe_secret"))
 
-        // Case 2: Only `.up` fails -> sends `.lock` (or `.stop`) to fail closed and stops session.
         model.startSession()
         let session2 = try #require(engine.snapshotState().sessions.last)
         session2.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
@@ -328,7 +319,6 @@ struct AppModelStateTests {
         #expect(containsChinese(err2))
         #expect(!err2.contains("up_write_error"))
 
-        // Case 3: `setHotkeyPreset` while held when `.up` fails -> still fails closed and preserves error banner.
         model.startSession()
         let session3 = try #require(engine.snapshotState().sessions.last)
         session3.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
@@ -374,7 +364,6 @@ struct AppModelStateTests {
         #expect(containsChinese(blockedMessage))
         #expect(!blockedMessage.contains("hotkey_unbound"))
 
-        // Once hotkey registration succeeds again, starting a session works cleanly.
         hotkey.shouldSucceed = true
         model.setHotkeyPreset(.controlSpace)
         #expect(model.hotkeyRegistered == true)
@@ -400,7 +389,6 @@ struct AppModelStateTests {
             engineClient: engine
         )
 
-        // Idle helper failure closes session via `.stop` before dropping handle.
         model.startSession()
         let idleSession = try #require(engine.snapshotState().sessions.last)
         idleSession.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
@@ -416,7 +404,6 @@ struct AppModelStateTests {
         #expect(containsChinese(audioMsg))
         #expect(!audioMsg.contains("audio_error"))
 
-        // Held-PTT helper failure closes session via `.lock` before dropping handle.
         model.startSession()
         let heldSession = try #require(engine.snapshotState().sessions.last)
         heldSession.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
@@ -434,7 +421,6 @@ struct AppModelStateTests {
         #expect(containsChinese(runtimeMsg))
         #expect(!runtimeMsg.contains("runtime_error"))
 
-        // If closing send throws on helper failure, falls back to `terminate()` before dropping handle.
         model.startSession()
         let brokenSession = try #require(engine.snapshotState().sessions.last)
         brokenSession.setSendErrorProvider { _ in EngineTransportError.writeFailed("stdin_closed") }
@@ -484,7 +470,6 @@ struct AppModelStateTests {
         #expect(containsChinese(banner))
         #expect(!banner.contains("ja"))
 
-        // Releasing PTT allows changing language and restarts the session cleanly.
         hotkey.simulateRelease()
         model.setTargetLanguage("ja")
 
@@ -515,26 +500,22 @@ struct AppModelStateTests {
         session.emit(.message(.event(.stateChanged(state: .ready, stateLabel: "已就绪（静音）", targetLang: "en"))))
         await Task.yield()
 
-        // Helper sanitized `Error` code ("session_error") -> actionable Chinese, never raw code.
         session.emit(.message(.event(.error(message: "session_error"))))
         await Task.yield()
         let sessionErrMsg = try #require(model.lastErrorMessage)
         #expect(containsChinese(sessionErrMsg))
         #expect(!sessionErrMsg.contains("session_error"))
 
-        // Helper sanitized `ConnectionStatus` degraded code ("connection_degraded") -> actionable Chinese.
         session.emit(.message(.event(.connectionStatus(degraded: true, message: "connection_degraded"))))
         await Task.yield()
         let degradedMsg = try #require(model.connectionDegradedMessage)
         #expect(containsChinese(degradedMsg))
         #expect(!degradedMsg.contains("connection_degraded"))
 
-        // Reconnected clears degraded banner.
         session.emit(.message(.event(.connectionStatus(degraded: false, message: "reconnected"))))
         await Task.yield()
         #expect(model.connectionDegradedMessage == nil)
 
-        // Raw/secret strings on `.error` and `.connectionStatus` must NEVER leak into UI state.
         session.emit(.message(.event(.error(message: "wss://api.example.com?key=TOP_SECRET_123 failed"))))
         session.emit(.message(.event(.connectionStatus(degraded: true, message: "HTTP 401 Bearer TOP_SECRET_456"))))
         await Task.yield()
@@ -551,8 +532,6 @@ struct AppModelStateTests {
             #expect(!rawDegradedTranslated.contains(forbidden))
         }
 
-        // Verify every Rust `sonlo-engine` safe code maps to actionable Chinese without echoing the raw code,
-        // and distinct helper error categories map to specific messages rather than the unknown fallback.
         let unknownFallback = SessionFailureMapper.chineseMessage(forSafeCode: "RAW_UNEXPECTED_TOKEN_XYZ")
         #expect(containsChinese(unknownFallback))
         #expect(!unknownFallback.contains("RAW_UNEXPECTED_TOKEN_XYZ"))

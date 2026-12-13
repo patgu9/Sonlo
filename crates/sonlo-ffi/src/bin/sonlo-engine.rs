@@ -702,7 +702,6 @@ mod tests {
                 .expect("every event line must deserialize as externally tagged FfiAppEvent");
         }
 
-        // Verify optional physical mic name and monitor_speakers=true forwarding.
         let engine_with_mic = FakeEngine::new();
         let input_with_mic = concat!(
             "{\"cmd\":\"start\",\"api_key\":\"k2\",\"target_lang\":\"ja\",\"input_device\":\"USB Studio Mic\",\"monitor_speakers\":true}\n",
@@ -889,7 +888,6 @@ mod tests {
     /// [TC-FFI-016]
     #[test]
     fn sonlo_engine_enforces_single_session_and_terminates_on_lock_stop_and_eof() {
-        // 1. One session per process even after natural exit of the first session.
         let mut natural_engine = FakeEngine::new();
         natural_engine.natural_exit_on_start = true;
         let double_start = concat!(
@@ -915,7 +913,6 @@ mod tests {
             ]
         );
 
-        // 2. Lock runs on_screen_lock strictly before stop_session and terminates immediately.
         let lock_engine = FakeEngine::new();
         let lock_input = concat!(
             "{\"cmd\":\"start\",\"api_key\":\"k1\",\"target_lang\":\"en\",\"input_device\":null,\"monitor_speakers\":false}\n",
@@ -947,7 +944,6 @@ mod tests {
             ]
         );
 
-        // 3. Stop stops session without lock and ignores trailing commands.
         let stop_engine = FakeEngine::new();
         let stop_input = concat!(
             "{\"cmd\":\"start\",\"api_key\":\"k1\",\"target_lang\":\"en\",\"input_device\":null,\"monitor_speakers\":false}\n",
@@ -969,7 +965,6 @@ mod tests {
             vec![json!({"SessionStopped": {"turns_completed": 1}})]
         );
 
-        // 4. EOF while running cleans up via stop_session.
         let eof_engine = FakeEngine::new();
         let eof_input = "{\"cmd\":\"start\",\"api_key\":\"k1\",\"target_lang\":\"en\",\"input_device\":null,\"monitor_speakers\":false}\n";
         let eof_out = SharedBuffer::new();
@@ -987,7 +982,6 @@ mod tests {
             vec![json!({"SessionStopped": {"turns_completed": 1}})]
         );
 
-        // 5. Stop/Lock when idle terminates cleanly without spurious failure.
         for idle_cmd in ["{\"cmd\":\"stop\"}\n", "{\"cmd\":\"lock\"}\n"] {
             let idle_engine = FakeEngine::new();
             let idle_out = SharedBuffer::new();

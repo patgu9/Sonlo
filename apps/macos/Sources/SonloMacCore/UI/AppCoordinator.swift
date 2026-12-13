@@ -42,7 +42,6 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        // Quiet launch: keep menu-bar-only accessory mode, never open settings or prompt mic/capture.
         if installStatusItemOnLaunch {
             menuBarController.installStatusItem()
         }

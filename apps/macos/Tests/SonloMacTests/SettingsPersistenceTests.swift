@@ -37,13 +37,11 @@ struct SettingsPersistenceTests {
 
         #expect(first.hasAPIKey == true)
 
-        // Ensure API key was NOT written anywhere into UserDefaults
         let defaultsDump = ephemeral.defaults.dictionaryRepresentation()
         for (_, value) in defaultsDump {
             #expect(!String(describing: value).contains("AIzaSy-test-key-never-in-defaults"))
         }
 
-        // Reload in a fresh AppModel instance using the same stores
         let reloaded = AppModel(
             settingsStore: settingsStore,
             keychainStore: keychain,

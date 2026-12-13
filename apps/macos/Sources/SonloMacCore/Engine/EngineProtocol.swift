@@ -439,7 +439,6 @@ public enum EngineProtocolCodec {
             return .event(event)
         }
 
-        // Verify whether the line was valid JSON at all to surface a clearer error.
         if (try? JSONSerialization.jsonObject(with: line)) == nil {
             throw EngineProtocolError.malformedLine("invalid_json")
         }

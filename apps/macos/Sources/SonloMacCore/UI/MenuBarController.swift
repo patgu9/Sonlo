@@ -78,7 +78,6 @@ public final class MenuBarController: NSObject {
     public func rebuildMenu() {
         menu.removeAllItems()
 
-        // 1. Live status header
         let statusTitle = "状态：\(model.statusLabel)"
         let statusHeader = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusHeader.isEnabled = false
@@ -98,14 +97,12 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
-        // 2. Start / Stop session
         let toggleTitle = model.isSessionRunning ? "停止翻译会话" : "启动翻译会话"
         let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(handleToggleSession), keyEquivalent: "")
         toggleItem.target = self
         toggleItem.isEnabled = true
         menu.addItem(toggleItem)
 
-        // 3. Target language submenu
         let currentLangName = LanguageCatalog.displayName(for: model.targetLanguage)
         let languageRoot = NSMenuItem(title: "目标语言：\(currentLangName)", action: nil, keyEquivalent: "")
         let languageSubmenu = NSMenu(title: "目标语言")
@@ -134,13 +131,11 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
-        // 4. Settings (Cmd+,)
         let settingsItem = NSMenuItem(title: "设置…", action: #selector(handleOpenSettings), keyEquivalent: ",")
         settingsItem.keyEquivalentModifierMask = [.command]
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        // 5. Quit (Cmd+Q)
         let quitItem = NSMenuItem(title: "退出 Sonlo", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.keyEquivalentModifierMask = [.command]
         quitItem.target = self

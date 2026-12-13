@@ -78,7 +78,6 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
     public init() {}
 
     deinit {
-        // Best-effort cleanup if caller forgot to unregister before release.
         let handler = eventHandlerRef
         let keyRef = hotKeyRef
         if let keyRef {

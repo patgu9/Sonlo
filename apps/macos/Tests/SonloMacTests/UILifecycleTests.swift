@@ -112,7 +112,6 @@ struct UILifecycleTests {
         let quitItem = items.first { $0.keyEquivalent == "q" }
         #expect(quitItem != nil)
 
-        // Trigger settings action cleanly
         if let target = settingsItem?.target, let action = settingsItem?.action {
             _ = target.perform(action, with: settingsItem)
         }

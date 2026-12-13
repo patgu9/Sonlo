@@ -450,7 +450,6 @@ struct UILifecycleTests {
 
         let mainMenu = try #require(NSApplication.shared.mainMenu)
 
-        // Standard Edit shortcuts must route via First Responder (target == nil) for SecureField & TextField.
         let pasteItem = try #require(findMenuItem(in: mainMenu, keyEquivalent: "v", modifiers: [.command]))
         #expect(pasteItem.action == #selector(NSText.paste(_:)))
         #expect(pasteItem.target == nil)
@@ -478,8 +477,6 @@ struct UILifecycleTests {
         #expect(redoItem.action == Selector(("redo:")))
         #expect(redoItem.target == nil)
 
-        // Verify real NSTextField (search) and NSSecureTextField (API key) field editors respond to Edit selectors
-        // without touching the real system clipboard.
         let scratchWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
             styleMask: [.titled, .closable],
@@ -514,7 +511,6 @@ struct UILifecycleTests {
         _ = NSApplication.shared.sendAction(selectAllItem.action!, to: secureEditor, from: selectAllItem)
         #expect(secureEditor.selectedRange == NSRange(location: 0, length: 15))
 
-        // Cmd+, must open Settings in foreground via mainMenu key equivalent dispatch.
         let settingsItem = try #require(findMenuItem(in: mainMenu, keyEquivalent: ",", modifiers: [.command]))
         #expect(settingsItem.action != nil)
         let cmdComma = try makeKeyEvent(characters: ",", modifiers: [.command])
@@ -523,7 +519,6 @@ struct UILifecycleTests {
         #expect(activationCount == 1)
         #expect(settingsWindow.isVisible == true)
 
-        // Cmd+W must close/hide the settings window via performClose(_:) while preserving reuse.
         let closeItem = try #require(findMenuItem(in: mainMenu, keyEquivalent: "w", modifiers: [.command]))
         #expect(closeItem.action == #selector(NSWindow.performClose(_:)))
         #expect(closeItem.target == nil)
@@ -531,7 +526,6 @@ struct UILifecycleTests {
         #expect(settingsWindow.isVisible == false)
         #expect(coordinator.settingsWindowController.window === settingsWindow)
 
-        // Cmd+Q must exist in mainMenu.
         let quitItem = try #require(findMenuItem(in: mainMenu, keyEquivalent: "q", modifiers: [.command]))
         #expect(quitItem.action != nil)
     }
@@ -549,7 +543,6 @@ struct UILifecycleTests {
         #expect(engine.snapshotState().queryCount == 0)
         #expect(model.deviceSnapshot == nil)
 
-        // Opening settings must query devices and populate deviceSnapshot.
         let window = controller.openSettings(section: .audio)
         defer { window.close() }
 
@@ -558,7 +551,6 @@ struct UILifecycleTests {
         #expect(model.virtualMicReady == true)
         #expect(model.physicalMics.count == 2)
 
-        // Restoring from minimized (windowDidDeminiaturize) must re-query devices and refresh permissions.
         engine.devicesResult = .success(
             FfiDeviceSnapshot(
                 platform: .macOs,
@@ -583,7 +575,6 @@ struct UILifecycleTests {
         #expect(model.physicalMics.map(\.name) == ["External USB Mic"])
         #expect(model.microphonePermission == .denied)
 
-        // Closing and reopening settings must query devices again.
         window.close()
         engine.devicesResult = .success(
             FfiDeviceSnapshot(

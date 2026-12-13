@@ -130,6 +130,7 @@ struct UILifecycleTests {
     }
 
     private func makeKeyEvent(
+        type: NSEvent.EventType = .keyDown,
         characters: String,
         charactersIgnoringModifiers: String? = nil,
         modifiers: NSEvent.ModifierFlags,
@@ -137,7 +138,7 @@ struct UILifecycleTests {
     ) throws -> NSEvent {
         try #require(
             NSEvent.keyEvent(
-                with: .keyDown,
+                with: type,
                 location: .zero,
                 modifierFlags: modifiers,
                 timestamp: 0,
@@ -1444,10 +1445,10 @@ extension UILifecycleTests {
         checker.conflicts[model.hotkeyBinding] = warning
         let window = controller.openSettings(section: .general)
         defer { window.orderOut(nil) }
-        #expect(model.hotkeyConflict == warning && model.presetConflicts[.optionSpace] == warning)
+        #expect(model.hotkeyConflict == warning)
         checker.conflicts.removeAll()
         controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
-        #expect(model.hotkeyConflict == nil && model.presetConflicts.isEmpty)
+        #expect(model.hotkeyConflict == nil)
         checker.conflicts[model.hotkeyBinding] = warning
         controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
         #expect(model.hotkeyConflict == warning)
@@ -1489,6 +1490,62 @@ extension UILifecycleTests {
         #expect(!model.isRecordingHotkey && !model.hotkeyRegistered)
         #expect(model.hotkeyConflict?.kind == .registrationFailed(osStatus: -9878))
         #expect(model.lastErrorMessage == nil)
+    }
+
+    @MainActor @Test func settingsRebindsFnAfterReturningFromSystemSettings() {
+        let (model, ephemeral, _, _, hotkey) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        let permission = FakeModifierMonitoringPermissionProvider()
+        hotkey.fnPermission = permission
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .general)
+        defer { window.orderOut(nil) }
+        let transitions: [@MainActor () -> Void] = [
+            { controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window)) },
+            { controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window)) },
+            { controller.openSettings() },
+        ]
+        for transition in transitions {
+            permission.authorized = false
+            model.setHotkeyBinding(.fn)
+            #expect(!model.hotkeyRegistered && model.hotkeyConflict == .permissionRequired)
+            permission.authorized = true
+            transition()
+            #expect(model.hotkeyRegistered && model.hotkeyConflict == nil)
+            #expect(hotkey.registeredBindings.last == .fn)
+            #expect(model.lastErrorMessage == nil)
+        }
+    }
+
+    @MainActor @Test func recorderCommitsFnOnlyAfterUninterruptedSoloRelease() throws {
+        let monitor = HotkeyRecorderMonitor()
+        defer { monitor.stop() }
+        var captured: [HotkeyBinding] = []
+        var symbols: [String] = []
+        func start() {
+            monitor.start(onKeyDown: { captured.append($0) }, onModifiers: { symbols = $0 }, onCancel: {})
+        }
+        func flags(_ modifiers: NSEvent.ModifierFlags, code: UInt16 = 63) throws {
+            NSApplication.shared.sendEvent(try makeKeyEvent(type: .flagsChanged, characters: "", modifiers: modifiers, keyCode: code))
+        }
+        start()
+        try flags(.function)
+        #expect(symbols == ["Fn"] && captured.isEmpty)
+        try flags([])
+        #expect(captured == [.fn])
+        try flags(.function)
+        NSApplication.shared.sendEvent(try makeKeyEvent(characters: "", modifiers: .function, keyCode: 96))
+        try flags([])
+        try flags(.function)
+        try flags([.function, .shift], code: 56)
+        #expect(symbols == ["⇧"])
+        try flags(.function, code: 56)
+        try flags([])
+        try flags(.function)
+        monitor.stop()
+        start()
+        try flags([])
+        #expect(captured == [.fn, HotkeyBinding(keyCode: 96, carbonModifiers: 0)])
     }
 
     @MainActor @Test func recorderMonitorCapturesKeysAndBareEscapeOnlyWhileActive() throws {

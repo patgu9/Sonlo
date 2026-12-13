@@ -220,7 +220,7 @@ struct AppModelStateTests {
     }
 
     @MainActor
-    @Test func setHotkeyPresetWhileHeldReleasesBeforeUnregisteringAndStopsIfUnbound() async throws {
+    @Test func setHotkeyBindingWhileHeldReleasesBeforeUnregisteringAndStopsIfUnbound() async throws {
         let ephemeral = EphemeralUserDefaults()
         defer { ephemeral.cleanup() }
 
@@ -251,18 +251,18 @@ struct AppModelStateTests {
             wasPressedBeforeRegister = model.isPTTPressed
         }
 
-        model.setHotkeyPreset(.controlSpace)
+        model.setHotkeyBinding(HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
 
         #expect(commandsBeforeRegister == [.down, .up])
         #expect(wasPressedBeforeRegister == false)
         #expect(model.isPTTPressed == false)
-        #expect(model.hotkeyPreset == .controlSpace)
+        #expect(model.hotkeyBinding == HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         #expect(model.hotkeyRegistered == true)
         #expect(model.isSessionRunning == true)
 
         hotkey.onBeforeRegister = nil
         hotkey.shouldSucceed = false
-        model.setHotkeyPreset(.f5)
+        model.setHotkeyBinding(HotkeyBinding(keyCode: 96, carbonModifiers: 0))
 
         #expect(model.hotkeyRegistered == false)
         #expect(model.canStartSession == false)
@@ -335,7 +335,7 @@ struct AppModelStateTests {
         hotkey.simulatePress()
         session3.setSendErrorProvider { _ in EngineTransportError.writeFailed("preset_up_failed") }
 
-        model.setHotkeyPreset(.controlSpace)
+        model.setHotkeyBinding(HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         #expect(model.isPTTPressed == false)
         #expect(model.isSessionRunning == false)
         #expect(model.transportState == .disconnected)
@@ -374,7 +374,7 @@ struct AppModelStateTests {
         #expect(!blockedMessage.contains("hotkey_unbound"))
 
         hotkey.shouldSucceed = true
-        model.setHotkeyPreset(.controlSpace)
+        model.setHotkeyBinding(HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         #expect(model.hotkeyRegistered == true)
         #expect(model.canStartSession == true)
 
@@ -959,7 +959,7 @@ extension AppModelStateTests {
             engineClient: FakeEngineClient()
         )
         let candidate = HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)
-        let old = HotkeyPreset.optionSpace.binding
+        let old = HotkeyBinding.fn
         model.beginHotkeyRecording()
         model.handleRecordedKeyCandidate(.init(keyCode: 56, carbonModifiers: 512))
         #expect(model.hotkeyRecordingStatus == .listening(liveModifierSymbols: []))
@@ -992,24 +992,69 @@ extension AppModelStateTests {
         #expect(!model.isRecordingHotkey)
         model.beginHotkeyRecording()
         hotkey.shouldSucceed = false
-        model.handleRecordedKeyCandidate(HotkeyPreset.f5.binding)
-        #expect(model.hotkeyRecordingStatus == .blockingConflict(candidate: HotkeyPreset.f5.binding, conflict: .registrationFailed(osStatus: -9878)))
+        model.handleRecordedKeyCandidate(HotkeyBinding(keyCode: 96, carbonModifiers: 0))
+        #expect(model.hotkeyRecordingStatus == .blockingConflict(candidate: HotkeyBinding(keyCode: 96, carbonModifiers: 0), conflict: .registrationFailed(osStatus: -9878)))
         #expect(store.load().hotkeyBinding == candidate)
         hotkey.shouldSucceed = true
         model.cancelHotkeyRecording()
         #expect(model.hotkeyRegistered && model.hotkeyBinding == candidate)
         #expect(hotkey.registeredBindings.last == candidate)
         model.beginHotkeyRecording()
-        model.handleRecordedKeyCandidate(HotkeyPreset.f5.binding)
-        #expect(model.hotkeyPreset == .f5 && model.hotkeyConflict == nil)
-        #expect(store.load().hotkeyPreset == .f5 && !model.isRecordingHotkey)
+        model.handleRecordedKeyCandidate(HotkeyBinding(keyCode: 96, carbonModifiers: 0))
+        #expect(model.hotkeyBinding == HotkeyBinding(keyCode: 96, carbonModifiers: 0) && model.hotkeyConflict == nil)
+        #expect(store.load().hotkeyBinding == HotkeyBinding(keyCode: 96, carbonModifiers: 0) && !model.isRecordingHotkey)
         hotkey.shouldSucceed = false
-        model.setHotkeyPreset(.controlSpace)
+        model.setHotkeyBinding(HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         model.refreshHotkeyConflicts()
         #expect(model.hotkeyConflict?.kind == .registrationFailed(osStatus: -9878))
         #expect(!model.canStartSession)
         hotkey.shouldSucceed = true
         model.recheckAndRebindHotkey()
         #expect(model.canStartSession && model.lastErrorMessage == nil && model.hotkeyConflict == nil)
+    }
+}
+
+extension AppModelStateTests {
+    @MainActor @Test func recordingFnWithoutPermissionPersistsStopsAndRecovers() throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+        let store = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let permission = FakeModifierMonitoringPermissionProvider()
+        hotkey.fnPermission = permission
+        let model = AppModel(
+            settingsStore: store,
+            keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            modifierPermissionProvider: permission,
+            engineClient: engine
+        )
+        #expect(!model.hotkeyRegistered && model.hotkeyConflict == .permissionRequired)
+        #expect(model.lastErrorMessage == nil && permission.opens == 0)
+        let custom = HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)
+        model.setHotkeyBinding(custom)
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        model.beginHotkeyRecording()
+        model.handleRecordedKeyCandidate(.fn)
+        #expect(model.hotkeyBinding == .fn && store.load().hotkeyBinding == .fn)
+        #expect(!model.isRecordingHotkey && !model.hotkeyRegistered)
+        #expect(model.hotkeyConflict == .permissionRequired && !model.canStartSession)
+        #expect(session.commands().contains(.stop) && !model.isSessionRunning)
+        model.openHotkeyPermissionSettings()
+        #expect(permission.opens == 1)
+        model.recheckAndRebindHotkey()
+        #expect(model.lastErrorMessage != nil)
+        permission.authorized = true
+        model.recheckAndRebindHotkey()
+        #expect(model.hotkeyRegistered && model.hotkeyConflict == nil)
+        #expect(model.lastErrorMessage == nil && hotkey.registeredBindings.last == .fn)
+        model.setHotkeyBinding(custom)
+        model.resetHotkeyToDefault()
+        #expect(model.hotkeyBinding == .fn && store.load().hotkeyBinding == .fn)
+        #expect(hotkey.registeredBindings.last == .fn)
     }
 }

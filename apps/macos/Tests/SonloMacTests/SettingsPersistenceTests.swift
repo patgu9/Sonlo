@@ -27,13 +27,13 @@ struct SettingsPersistenceTests {
         #expect(first.targetLanguage == "en")
         #expect(first.selectedInputDeviceName == nil)
         #expect(first.monitorSpeakers == false)
-        #expect(first.hotkeyPreset == .optionSpace)
+        #expect(first.hotkeyBinding == .fn)
         #expect(first.hasAPIKey == false)
 
         first.setTargetLanguage("ja")
         first.setSelectedInputDevice("USB Studio Mic")
         first.setMonitorSpeakers(true)
-        first.setHotkeyPreset(.controlSpace)
+        first.setHotkeyBinding(HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         first.saveAPIKey("AIzaSy-test-key-never-in-defaults")
 
         #expect(first.hasAPIKey == true)
@@ -55,7 +55,7 @@ struct SettingsPersistenceTests {
         #expect(reloaded.targetLanguage == "ja")
         #expect(reloaded.selectedInputDeviceName == "USB Studio Mic")
         #expect(reloaded.monitorSpeakers == true)
-        #expect(reloaded.hotkeyPreset == .controlSpace)
+        #expect(reloaded.hotkeyBinding == HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         #expect(reloaded.hasAPIKey == true)
 
         reloaded.deleteAPIKey()
@@ -175,24 +175,33 @@ extension SettingsPersistenceTests {
         let store = UserDefaultsSettingsStore(userDefaults: defaults)
         let legacy = "sonlo.settings.hotkeyPreset"
         let custom = "sonlo.settings.customHotkey"
-        defaults.set("controlSpace", forKey: legacy)
-        #expect(store.load().hotkeyBinding == HotkeyPreset.controlSpace.binding)
+        #expect(store.load().hotkeyBinding == .fn)
+        defaults.set("unknown", forKey: legacy)
+        #expect(store.load().hotkeyBinding == .fn)
+        for (raw, code, flags) in [("optionSpace", 49, 0x800), ("optionCommandSpace", 49, 0x900),
+                                   ("f5", 96, 0), ("controlSpace", 49, 0x1000)] {
+            defaults.set(raw, forKey: legacy)
+            #expect(store.load().hotkeyBinding == HotkeyBinding(keyCode: UInt32(code), carbonModifiers: UInt32(flags)))
+        }
         defaults.set(Data("broken".utf8), forKey: custom)
-        #expect(store.load().hotkeyBinding == HotkeyPreset.controlSpace.binding)
+        #expect(store.load().hotkeyBinding == HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         defaults.set(try JSONEncoder().encode(HotkeyBinding(keyCode: 0, carbonModifiers: 0)), forKey: custom)
-        #expect(store.load().hotkeyBinding == HotkeyPreset.controlSpace.binding)
+        #expect(store.load().hotkeyBinding == HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         let binding = HotkeyBinding(keyCode: 40, carbonModifiers: 0x1200)
         store.save(PersistedSettings(hotkeyBinding: binding))
         #expect(defaults.object(forKey: legacy) == nil)
         #expect(defaults.data(forKey: custom) != nil)
         defaults.set("f5", forKey: legacy)
         #expect(store.load().hotkeyBinding == binding)
-        #expect(store.load().hotkeyPreset == nil)
-        defaults.set(try JSONEncoder().encode(HotkeyPreset.optionCommandSpace.binding), forKey: custom)
-        let restored = store.load()
-        #expect(restored.hotkeyPreset == .optionCommandSpace)
-        store.save(restored)
-        #expect(defaults.object(forKey: custom) == nil)
-        #expect(defaults.string(forKey: legacy) == "optionCommandSpace")
+        for value in [HotkeyBinding(keyCode: 49, carbonModifiers: 0x900), .fn] {
+            defaults.set("f5", forKey: legacy)
+            defaults.set(try JSONEncoder().encode(value), forKey: custom)
+            let restored = store.load()
+            #expect(restored.hotkeyBinding == value)
+            store.save(restored)
+            #expect(defaults.object(forKey: legacy) == nil)
+            let data = try #require(defaults.data(forKey: custom))
+            #expect(try JSONDecoder().decode(HotkeyBinding.self, from: data) == value)
+        }
     }
 }

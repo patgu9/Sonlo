@@ -72,6 +72,7 @@ final class FakeMicrophonePermissionProvider: MicrophonePermissionProviding, @un
 final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
     @MainActor private(set) var registeredBindings: [HotkeyBinding] = []
     @MainActor private(set) var unregisterCount: Int = 0
+    @MainActor var fnPermission: FakeModifierMonitoringPermissionProvider?
     @MainActor var shouldSucceed: Bool = true
     @MainActor var onBeforeUnregister: (@MainActor () -> Void)?
     @MainActor var onBeforeRegister: (@MainActor (HotkeyBinding) -> Void)?
@@ -88,6 +89,7 @@ final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
         if self.onPressed != nil || self.onReleased != nil {
             unregister()
         }
+        if binding.isFnKey, fnPermission?.isAuthorized() == false { return .permissionRequired }
         guard shouldSucceed else { return .failed(osStatus: -9878) }
         registeredBindings.append(binding)
         self.onPressed = onPressed

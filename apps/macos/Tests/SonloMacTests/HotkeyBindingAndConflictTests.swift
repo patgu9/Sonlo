@@ -22,11 +22,77 @@ struct HotkeyBindingAndConflictTests {
         let encoded = Data(#"{"keyCode":40,"carbonModifiers":135680}"#.utf8)
         let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
         #expect(decoded == chord(kVK_ANSI_K, controlKey | shiftKey))
-        for preset in HotkeyPreset.allCases {
-            #expect(preset.binding.matchedPreset == preset)
-            #expect(preset.binding.displayName == preset.displayName)
-            #expect(preset.binding.keycapSymbols == preset.keycapSymbols)
+        #expect(chord(kVK_Space, optionKey).displayName == "⌥ Space")
+        #expect(chord(kVK_ANSI_4, shiftKey | cmdKey).displayName == "⇧ ⌘ 4")
+    }
+
+    @Test func standaloneFnIsTheDefaultBinding() {
+        let fn = chord(kVK_Function)
+        #expect(HotkeyBinding.defaultBinding == .fn)
+        #expect(HotkeyBinding.fn == fn)
+        #expect(fn.isFnKey && fn.isValidForPushToTalk)
+        #expect(!chord(kVK_Function, cmdKey).isFnKey)
+        #expect(!chord(kVK_Command).isValidForPushToTalk)
+        #expect(fn.keySymbol == "Fn")
+        #expect(fn.keycapSymbols == ["Fn"])
+        #expect(fn.compactHint == "Fn" && fn.displayName == "Fn")
+    }
+
+    @MainActor @Test func fnUsageWarnsOnlyForKnownSystemActions() {
+        let actions = [1: "切换输入法", 2: "显示表情与符号", 3: "开始听写"]
+        for usage: Int? in [nil, 0, 1, 2, 3, 4] {
+            let checker = SystemHotkeyConflictChecker(
+                symbolicHotKeyProvider: SymbolicKeys(entries: []),
+                fnKeyUsageProvider: FakeFnKeyUsageProvider(usage: usage)
+            )
+            let conflict = checker.checkConflict(for: .fn)
+            if let usage, let action = actions[usage] {
+                #expect(conflict?.severity == .warning)
+                #expect(conflict?.kind == .fnSystemAction(actionName: action))
+            } else {
+                #expect(conflict == nil)
+            }
+            #expect(checker.checkConflict(for: chord(kVK_F5)) == nil)
         }
+    }
+
+    @MainActor @Test func fnMonitoringRequiresPermissionAndTracksOnlySoloTransitions() {
+        let permission = FakeModifierMonitoringPermissionProvider()
+        let controller = CarbonHotkeyController(modifierPermissionProvider: permission)
+        defer { controller.unregister() }
+        var events: [Bool] = []
+        func bind(_ binding: HotkeyBinding) -> HotkeyRegistrationResult {
+            controller.register(binding: binding, onPressed: { events.append(true) }, onReleased: { events.append(false) })
+        }
+        func flags(_ code: Int, _ flags: NSEvent.ModifierFlags) {
+            controller.handleFnFlagsChanged(keyCode: UInt32(code), modifierFlags: flags)
+        }
+        _ = bind(chord(kVK_F19, controlKey | optionKey))
+        #expect(permission.checks == 0)
+        #expect(bind(.fn) == .permissionRequired)
+        #expect(permission.checks == 1 && permission.opens == 0)
+        flags(kVK_Function, .function)
+        #expect(events.isEmpty)
+        permission.authorized = true
+        #expect(bind(.fn) == .registered)
+        flags(kVK_Function, [.function, .command])
+        flags(kVK_Command, .function)
+        flags(kVK_LeftArrow, .function)
+        flags(kVK_F5, .function)
+        #expect(events.isEmpty)
+        flags(kVK_Function, .function)
+        flags(kVK_Function, .function)
+        #expect(events == [true])
+        flags(kVK_Function, [])
+        flags(kVK_Function, [])
+        #expect(events == [true, false])
+        flags(kVK_Function, .function)
+        controller.unregister()
+        flags(kVK_Function, [])
+        #expect(bind(.fn) == .registered)
+        flags(kVK_Function, .function)
+        flags(kVK_Function, [])
+        #expect(events == [true, false, true, true, false])
     }
 
     @Test func rejectsBareTypingAndModifiersButAllowsFunctionKeys() {

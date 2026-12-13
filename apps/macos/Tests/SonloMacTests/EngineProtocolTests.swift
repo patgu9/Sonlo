@@ -194,6 +194,34 @@ struct EngineProtocolTests {
         #expect(afterEOF == nil)
     }
 
+    @Test func sendAfterChildClosesStdinThrowsWriteFailedWithoutSIGPIPE() throws {
+        let script = """
+        import os, sys, time
+        sys.stdin.readline()
+        os.close(0)
+        print('{"failure":"stdin_closed"}', flush=True)
+        time.sleep(5)
+        """
+        let client = ProcessEngineClient(
+            executableURLProvider: { URL(fileURLWithPath: "/usr/bin/python3") },
+            arguments: ["-u", "-c", script]
+        )
+        let closed = DispatchSemaphore(value: 0)
+        let session = try client.startSession(
+            configuration: .init(apiKey: "test", targetLang: "en", inputDevice: nil, monitorSpeakers: false)
+        ) { _, item in
+            if item == .message(.failure(code: "stdin_closed")) {
+                closed.signal()
+            }
+        }
+        defer { session.terminate() }
+        try #require(closed.wait(timeout: .now() + 3) == .success)
+        do {
+            try session.send(.down)
+            Issue.record("Expected a write failure after the child closed stdin")
+        } catch EngineTransportError.writeFailed {}
+    }
+
     @Test func terminateReleasesHandleImmediatelyStillTerminatesChildProcess() async throws {
         let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: pidFile) }

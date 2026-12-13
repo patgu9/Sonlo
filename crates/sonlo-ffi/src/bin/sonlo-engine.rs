@@ -623,6 +623,59 @@ mod tests {
         assert_eq!(parsed.virtual_mic_ready, expected.virtual_mic_ready);
     }
 
+    /// [TC-FFI-019]
+    #[test]
+    fn sonlo_engine_unknown_fields_on_unit_commands_emit_invalid_command() {
+        let engine = FakeEngine::new();
+        let out = SharedBuffer::new();
+        let input = concat!(
+            "{\"cmd\":\"stop\",\"extra\":1}\n",
+            "{\"cmd\":\"down\",\"extra\":1}\n",
+            "{\"cmd\":\"lock\",\"extra\":1}\n",
+            "{\"cmd\":\"devices\",\"extra\":1}\n",
+            "{\"cmd\":\"down\"}\n",
+        );
+
+        run_session_loop(&engine, Cursor::new(input), out.clone());
+
+        assert_eq!(
+            out.json_lines(),
+            vec![
+                json!({"failure": "invalid_command"}),
+                json!({"failure": "invalid_command"}),
+                json!({"failure": "invalid_command"}),
+                json!({"failure": "invalid_command"}),
+                json!({"failure": "not_running"}),
+            ]
+        );
+        assert_eq!(engine.calls(), vec![EngineCall::Down]);
+    }
+
+    /// [TC-FFI-020]
+    #[test]
+    fn sonlo_engine_oversized_command_line_is_rejected_and_recovers() {
+        let engine = FakeEngine::new();
+        let out = SharedBuffer::new();
+        let start = json!({
+            "cmd": "start",
+            "api_key": "k",
+            "target_lang": "en",
+            "input_device": "x".repeat(70 * 1024),
+        });
+        let input = format!("{start}\n{{\"cmd\":\"up\"}}\n");
+
+        run_session_loop(&engine, io::BufReader::new(input.as_bytes()), out.clone());
+
+        assert_eq!(
+            out.json_lines(),
+            vec![
+                json!({"failure": "invalid_command"}),
+                json!({"failure": "not_running"}),
+            ]
+        );
+        assert_eq!(engine.calls(), vec![EngineCall::Up]);
+    }
+
     /// [TC-FFI-018]
     #[test]
     fn sonlo_engine_explicit_pipeline_reaches_session_config() {

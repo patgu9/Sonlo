@@ -29,18 +29,24 @@ Run unit & UI lifecycle tests (isolated from real Keychain, microphone, and perm
 
 ```bash
 cd apps/macos
-swift test
+swift test --scratch-path ../../target/swift-macos
 ```
 
 Build the release Swift executable:
 
 ```bash
 cd apps/macos
-swift build -c release
+swift build -c release --scratch-path ../../target/swift-macos
 ```
 
-Build `sonlo-engine`, build the release Swift app, package `apps/macos/dist/Sonlo.app`, and ad-hoc sign:
+Build `sonlo-engine`, build the release Swift app, bundle `drivers/macos-blackhole/generated/device-manifest.json` into `Contents/Resources/device-manifest.json`, ad-hoc sign `apps/macos/dist/Sonlo.app`, and run the relocated packaged smoke check:
 
 ```bash
 ./apps/macos/build.sh
+```
+
+Run only the packaged smoke check against an existing bundle (verifying manifest equality, code signature, and relocated `devices` query):
+
+```bash
+./apps/macos/build.sh --smoke-only apps/macos/dist/Sonlo.app
 ```

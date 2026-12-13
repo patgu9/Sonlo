@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import SonloMacCore
 
@@ -1496,6 +1497,51 @@ extension UILifecycleTests {
         #expect(!model.isRecordingHotkey && !model.hotkeyRegistered)
         #expect(model.hotkeyConflict?.kind == .registrationFailed(osStatus: -9878))
         #expect(model.lastErrorMessage == nil)
+    }
+
+    @MainActor @Test func fnPermissionHintKeepsRecorderAlignedAtMinimumWidth() throws {
+        func recorderTop(authorized: Bool) throws -> CGFloat {
+            let permission = FakeModifierMonitoringPermissionProvider()
+            permission.authorized = authorized
+            let (model, ephemeral, _, _, _) = makeIsolatedModel(fnPermission: permission)
+            defer { ephemeral.cleanup() }
+            model.refreshFnPermission()
+            try #require(model.fnAuthorized == authorized)
+
+            let host = NSHostingView(rootView: SettingsRootView(model: model, openAPIKeyWindow: { _ in }))
+            let size = NSSize(width: SonloDesignTokens.settingsMinWidth, height: SonloDesignTokens.settingsMinHeight)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.contentView = host
+            window.setContentSize(size)
+            window.display()
+            try #require(host.bounds.size == size)
+
+            func findView(in view: NSView, matching matches: (NSView) -> Bool) -> NSView? {
+                if matches(view) { return view }
+                for child in view.subviews {
+                    if let match = findView(in: child, matching: matches) { return match }
+                }
+                return nil
+            }
+            let hintText = "使用 Fn 需授权"
+            let hint = findView(in: host) { $0.accessibilityValue() as? String == hintText }
+            if authorized {
+                #expect(hint == nil)
+            } else {
+                let displayed = try #require(hint)
+                let singleLine = NSHostingView(rootView: Text(hintText).font(.footnote).fixedSize())
+                #expect(displayed.bounds.height == singleLine.fittingSize.height)
+            }
+            let recorder = try #require(findView(in: host) {
+                type(of: $0) == NSView.self && $0.bounds.size == NSSize(width: 104, height: 28)
+            })
+            return size.height - recorder.convert(recorder.bounds, to: nil).maxY
+        }
+
+        let withHint = try recorderTop(authorized: false)
+        let withoutHint = try recorderTop(authorized: true)
+        #expect(withHint == withoutHint)
     }
 
     @MainActor @Test func settingsRebindsFnAfterReturningFromSystemSettings() {

@@ -19,6 +19,7 @@ struct UILifecycleTests {
     @MainActor
     @Test func settingsSidebarClickMovesFocusFromGeneral() async throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data("{}".utf8) })
         defer { ephemeral.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
@@ -67,6 +68,14 @@ struct UILifecycleTests {
             #expect(!previous.contains(apiKey))
         }
         #expect(model.selectedSection == .apiKey)
+        let voice = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
+        controller.openSettings(section: voice)
+        await layout(window)
+        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
+        window.close()
+        controller.openSettings()
+        await layout(window)
+        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
     }
 
     @MainActor
@@ -197,7 +206,7 @@ struct UILifecycleTests {
         #expect(firstWindow.titlebarAppearsTransparent)
         #expect(firstWindow.frame.size == NSSize(width: 820, height: 600))
         #expect(firstWindow.minSize == NSSize(width: 700, height: 460))
-        #expect(SettingsSection.allCases.map(\.title) == ["通用", "音频", "模型"])
+        #expect(SettingsSection.allCases.map(\.title) == ["通用", "音频", "模型", "音色选择"])
         #expect(firstWindow.title == "模型")
 
         let secondWindow = controller.openSettings(section: .audio)
@@ -224,6 +233,7 @@ struct UILifecycleTests {
     @MainActor
     @Test func settingsWindowKeepsSizesAfterLayoutAcrossSections() async {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data("{}".utf8) })
         defer { ephemeral.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
@@ -1839,117 +1849,236 @@ extension UILifecycleTests {
     }
 
     @MainActor
-    @Test func voiceControlsAtMinimumWidth() async throws {
-        let (model, ephemeral, _, _, _) = makeIsolatedModel(apiKey: nil)
-        defer { ephemeral.cleanup() }
-        let controller = SettingsWindowController(model: model, activateApplication: {})
-        let window = controller.openSettings(section: .apiKey)
-        defer { window.close() }
-        window.setContentSize(NSSize(width: 700, height: 460))
-        window.layoutIfNeeded()
-        window.displayIfNeeded()
-        await withCheckedContinuation { continuation in
-            RunLoop.main.perform { continuation.resume() }
-        }
-        #expect(window.contentMinSize.width == 700)
+    private func controls(_ window: NSWindow) -> [String: NSRect] {
+        var frames = [String: NSRect]()
         var visited = Set<ObjectIdentifier>()
-        var labels = Set<String>()
         func collect(_ element: any NSAccessibilityProtocol) {
             guard visited.insert(ObjectIdentifier(element)).inserted else { return }
-            if element.accessibilityRole() == .button, element.accessibilityFrame().width > 0 {
-                if let label = element.accessibilityLabel() { labels.insert(label) }
-                if let title = element.accessibilityTitle() { labels.insert(title) }
+            let frame = element.accessibilityFrame()
+            if frame.width > 0 {
+                for name in [element.accessibilityLabel(), element.accessibilityTitle(),
+                             element.accessibilityValue() as? String].compactMap({ $0 }) {
+                    frames[name] = frame
+                }
             }
             for child in (element as? NSView)?.subviews ?? [] { collect(child) }
             for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
                 collect(child)
             }
         }
-        collect(try #require(window.contentView))
-        #expect(labels.contains("Gemini Live 音色"))
-        #expect(labels.contains("Gemini Live Translate 音色"))
+        if let root = window.contentView { collect(root) }
+        return frames
     }
 
     @MainActor
-    @Test func configuredProviderLabelsAtMinimumWidth() async throws {
-        let (model, ephemeral, _, _, _) = makeIsolatedModel()
-        defer { ephemeral.cleanup() }
-        model.setModelEnabled(.liveTranslate, enabled: true)
-        try #require(model.enabledModels == [.livePrompt, .liveTranslate])
-        try #require(model.defaultModel == .livePrompt)
-        let voice = try #require(GeminiVoice("A" + String(repeating: "b", count: 63)))
-        for option in TranslationModel.allCases { model.setVoice(voice, for: option) }
+    private func layout(_ window: NSWindow) async {
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform { continuation.resume() }
+        }
+        window.display()
+    }
+
+    @MainActor
+    @Test func sharedVoiceModelLayoutAndKeyReplacement() async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel(apiKey: nil)
+        defer { suite.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .apiKey)
         defer { window.close() }
-        let content = try #require(window.contentView)
-        func voiceOffsets(width: CGFloat) async throws -> [CGFloat] {
-            window.setContentSize(NSSize(width: width, height: 460))
-            window.layoutIfNeeded()
-            window.displayIfNeeded()
-            await withCheckedContinuation { continuation in
-                RunLoop.main.perform { continuation.resume() }
+        controller.openAPIKeyWindow()
+        controller.uiState.draftAPIKey = "fixture"
+        controller.saveAPIKeyDraft()
+        #expect(model.enabledModels == [.livePrompt])
+        model.setModelEnabled(.liveTranslate, enabled: true)
+        model.setDefaultModel(.liveTranslate)
+        controller.openAPIKeyWindow()
+        controller.uiState.draftAPIKey = "replacement"
+        controller.saveAPIKeyDraft()
+        #expect(model.enabledModels == [.livePrompt, .liveTranslate])
+        #expect(model.defaultModel == .liveTranslate)
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: appearance)
+            var titleHeight: CGFloat?
+            for size in [NSSize(width: 820, height: 600), NSSize(width: 700, height: 460)] {
+                window.setContentSize(size)
+                await layout(window)
+                #expect(window.contentView?.bounds.size == size)
+                let frames = controls(window)
+                #expect(frames["Gemini Live 音色"] == nil && frames["Gemini Live Translate 音色"] == nil)
+                let live = try #require(frames["启用 Gemini Live"])
+                let translate = try #require(frames["启用 Gemini Live Translate"])
+                #expect(abs(live.midX - translate.midX) <= 1)
+                let title = try #require(frames["Gemini Live Translate"])
+                #expect(title.height == (titleHeight ?? title.height))
+                titleHeight = title.height
+                let key = try #require(frames["Google API 密钥"])
+                #expect(abs(key.minX - title.minX) <= 1)
+                #expect(frames["管理 Google API 密钥"] != nil)
             }
-            try #require(content.bounds.width == width)
-            var visited = Set<ObjectIdentifier>()
-            var frames = [String: NSRect]()
-            func collect(_ element: any NSAccessibilityProtocol) {
-                guard visited.insert(ObjectIdentifier(element)).inserted else { return }
-                if element.accessibilityRole() == .button, let label = element.accessibilityLabel() {
-                    frames[label] = element.accessibilityFrame()
-                }
-                for child in (element as? NSView)?.subviews ?? [] { collect(child) }
-                for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
-                    collect(child)
-                }
-            }
-            collect(content)
-            return try TranslationModel.allCases.map { option in
-                let frame = try #require(frames["\(option.title) 音色"])
-                try #require(frame.width > 0 && frame.height > 0)
-                return frame.minX - window.frame.minX
-            }
-        }
-
-        // Each voice button immediately follows Google. Wrapping shortens the provider's column.
-        let singleLine = try await voiceOffsets(width: 820)
-        let minimum = try await voiceOffsets(width: 700)
-        for (actual, expected) in zip(minimum, singleLine) {
-            #expect(abs(actual - expected) <= 1)
         }
     }
 
     @MainActor
-    @Test func voicePersistenceAndNextSession() async throws {
+    @Test func sharedVoicePersistenceAndNextSession() async throws {
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup(); model.stopSession() }
         let store = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
         let first = try #require(GeminiVoice("Novel"))
-        let second = try #require(GeminiVoice("A"))
-        model.setVoice(first, for: .livePrompt)
-        model.setVoice(second, for: .liveTranslate)
         model.startSession()
-        model.setVoice(nil, for: .livePrompt)
-        #expect(engine.snapshotState().configs.map(\.voice) == [first])
+        model.setVoice(first)
+        #expect(store.load().geminiVoice == first)
+        #expect(engine.snapshotState().configs.map(\.voice) == [nil])
         model.setDefaultModel(.liveTranslate)
-        #expect(engine.snapshotState().configs.map(\.voice) == [first, second])
-        func reload() -> AppModel {
-            AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(initialKey: nil),
-                     microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
-                     hotkeyController: FakeHotkeyController(), hotkeyConflictChecker: FakeHotkeyConflictChecker(),
-                     engineClient: FakeEngineClient())
-        }
-        let offline = reload()
-        #expect(offline.voices == [.liveTranslate: second])
+        model.setDefaultModel(.livePrompt)
+        model.setVoice(nil)
+        #expect(engine.snapshotState().configs.map(\.voice) == [nil, first, first])
+        model.setDefaultModel(.liveTranslate)
+        #expect(engine.snapshotState().configs.map(\.voice) == [nil, first, first, nil])
+        model.setVoice(first)
+        let offline = AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(initialKey: nil),
+                               microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+                               hotkeyController: FakeHotkeyController(), hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+                               engineClient: FakeEngineClient())
+        #expect(offline.geminiVoice == first)
         let catalog = GeminiVoiceCatalog { request in
             #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "test-key")
             return Data(#"{"voices":[{"type":"prebuilt","id":"novel","display_name":"Novel"}]}"#.utf8)
         }
         await #expect(throws: (any Error).self) { try await offline.loadVoices(using: catalog) }
         #expect(try await model.loadVoices(using: catalog).first?.voice == first)
-        #expect(model.voices == [.liveTranslate: second])
-        ephemeral.defaults.set(["live-translate": "custom/id"], forKey: "sonlo.settings.voices")
-        #expect(reload().voices.isEmpty)
+        #expect(model.geminiVoice == first)
+    }
+
+    @MainActor
+    @Test func sharedVoiceSetupRetryAndReopen() async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel(apiKey: nil)
+        defer { suite.cleanup() }
+        var requests = 0
+        let page = VoicePageState(catalog: GeminiVoiceCatalog { _ in
+            requests += 1
+            if requests == 1 { throw URLError(.notConnectedToInternet) }
+            if requests == 2 { return Data("{}".utf8) }
+            return Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8)
+        })
+        model.voicePage = page
+        let section = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: section)
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await layout(window)
+        #expect(page.state == .needsSetup && requests == 0)
+        #expect(controls(window)["前往模型"] != nil)
+        model.selectedSection = .apiKey
+        #expect(model.saveAPIKey("fixture"))
+        let kore = try #require(GeminiVoice("Kore"))
+        model.setVoice(kore)
+        model.startSession()
+        model.stopSession()
+        await layout(window)
+        #expect(requests == 0)
+        model.selectedSection = section
+        await waitForCondition { page.state == .failed }
+        #expect(page.state == .failed && requests == 1)
+        await layout(window)
+        #expect(controls(window)["Kore"] != nil)
+        model.setVoice(nil)
+        #expect(model.geminiVoice == nil)
+        page.retry(model)
+        await waitForCondition { page.state == .empty }
+        #expect(page.state == .empty && requests == 2)
+        page.retry(model)
+        let puck = try #require(GeminiVoice("Puck"))
+        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "")])
+        await waitForCondition { page.state == loaded }
+        #expect(page.state == loaded && requests == 3)
+        model.setVoice(puck)
+        window.close()
+        #expect(controller.openSettings() === window)
+        await layout(window)
+        #expect(window.title == "音色选择" && window.minSize == NSSize(width: 700, height: 460))
+        #expect(controls(window)["试听 Puck"] != nil)
+        #expect(page.state == loaded && model.geminiVoice == puck && requests == 3)
+    }
+
+    @MainActor
+    @Test func sharedVoiceStaleLoadsAndPreviewCancellation() async throws {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup(); model.stopSession() }
+        var pending = [CheckedContinuation<Data, Error>]()
+        var samples = 0
+        var playing = false
+        let preview = VoicePreviewController(request: { _ in
+            samples += 1
+            return Data()
+        }, play: { _, _ in
+            playing = true
+            return { playing = false }
+        })
+        let page = VoicePageState(catalog: GeminiVoiceCatalog { _ in
+            try await withCheckedThrowingContinuation { pending.append($0) }
+        }, preview: preview)
+        model.voicePage = page
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .apiKey)
+        defer {
+            window.close()
+            for request in pending { request.resume(throwing: CancellationError()) }
+        }
+        model.startSession()
+        await layout(window)
+        #expect(pending.isEmpty && samples == 0)
+        let section = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
+        model.selectedSection = section
+        await waitForCondition { pending.count == 1 }
+        try #require(pending.count == 1)
+        model.handleHotkeyPressed()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.defaultModel == .livePrompt && page.state == .loading)
+        model.handleHotkeyReleased()
+        model.setDefaultModel(.liveTranslate)
+        await waitForCondition { pending.count == 2 }
+        #expect(engine.snapshotState().configs.map(\.pipeline) == [.livePrompt, .liveTranslate])
+        #expect(model.selectedSection == section)
+        window.close()
+        model.setDefaultModel(.livePrompt)
+        await layout(window)
+        #expect(pending.count == 2)
+        controller.openSettings()
+        await waitForCondition { pending.count == 3 }
+        try #require(pending.count == 3)
+        pending.removeLast().resume(returning: Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8))
+        let puck = try #require(GeminiVoice("Puck"))
+        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "")])
+        await waitForCondition { page.state == loaded }
+        pending.removeFirst().resume(returning: Data("{}".utf8))
+        pending.removeFirst().resume(throwing: URLError(.cancelled))
+        await layout(window)
+        #expect(page.state == loaded && samples == 0)
+        page.toggle(puck, model: model)
+        model.handleHotkeyPressed()
+        page.toggle(puck, model: model)
+        model.handleHotkeyReleased()
+        await layout(window)
+        #expect(samples == 0 && !playing)
+        for action in 0..<5 {
+            page.toggle(puck, model: model)
+            await waitForCondition { playing }
+            try #require(playing)
+            #expect(model.geminiVoice == nil)
+            switch action {
+            case 0: model.setDefaultModel(.liveTranslate)
+            case 1: model.handleHotkeyPressed(); model.handleHotkeyReleased()
+            case 2: model.selectedSection = .audio; model.selectedSection = section
+            case 3: window.close(); controller.openSettings()
+            default: model.setVoice(puck)
+            }
+            #expect(!playing && preview.active == nil)
+            #expect(page.state == loaded && pending.isEmpty)
+        }
+        #expect(samples == 5 && model.geminiVoice == puck)
     }
 
     @MainActor

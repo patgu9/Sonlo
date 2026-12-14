@@ -92,3 +92,57 @@ struct VoiceTests {
         #expect(!playing && preview.active == nil)
     }
 }
+
+@MainActor
+struct SharedVoiceTests {
+    @Test func importUsesRawModelOnlyOnce() throws {
+        for (raw, name, expected) in [
+            ("live-prompt", "Kore", "Kore"), ("live-translate", "Kore", "Puck"),
+            ("live-prompt", "bad/id", ""), ("unknown", "Kore", ""), ("", "Kore", ""),
+            ("live-translate", "Sadaltager", "")
+        ] {
+            let suite = EphemeralUserDefaults()
+            defer { suite.cleanup() }
+            let defaults = suite.defaults
+            let legacy = ["live-prompt": name, "live-translate": name == "Sadaltager" ? "" : "Puck"]
+            defaults.set(legacy, forKey: "sonlo.settings.voices")
+            defaults.set(Array(legacy.keys), forKey: "sonlo.settings.enabledModels")
+            if !raw.isEmpty { defaults.set(raw, forKey: "sonlo.settings.defaultModel") }
+            let store = UserDefaultsSettingsStore(userDefaults: defaults)
+            var settings = store.load()
+            #expect(settings.geminiVoice?.name == GeminiVoice(expected)?.name)
+            #expect(defaults.string(forKey: "sonlo.settings.geminiVoice") == expected)
+            settings.defaultModel = .liveTranslate
+            store.save(settings)
+            #expect(store.load().geminiVoice?.name == GeminiVoice(expected)?.name)
+            settings.geminiVoice = nil
+            store.save(settings)
+            for _ in 0..<2 {
+                #expect(UserDefaultsSettingsStore(userDefaults: defaults).load().geminiVoice == nil)
+                #expect(defaults.string(forKey: "sonlo.settings.geminiVoice") == "")
+                #expect(defaults.dictionary(forKey: "sonlo.settings.voices") as? [String: String] == legacy)
+            }
+            defaults.set("invalid", forKey: "sonlo.settings.geminiVoice")
+            #expect(store.load().geminiVoice == nil)
+        }
+    }
+
+    @Test func pinAndResetPreserveCatalogOrderAndHints() throws {
+        let kore = try #require(GeminiVoice("Kore"))
+        let puck = try #require(GeminiVoice("Puck"))
+        let zephyr = try #require(GeminiVoice("Zephyr"))
+        let entries = [kore, puck, zephyr].map { VoiceEntry(voice: $0, hint: "低音") }
+        for (selection, names) in [(zephyr, [zephyr, kore, puck]), (puck, [puck, kore, zephyr])] {
+            let rows = VoiceListOrdering.rows(catalog: entries, selected: selection)
+            #expect(rows.map(\.id) == [nil] + names.map(Optional.some))
+            #expect(rows.filter(\.selected).map(\.id) == [selection])
+            #expect(rows.dropFirst().first?.hint == "低音")
+            let offline = VoiceListOrdering.rows(catalog: [], selected: selection)
+            #expect(offline.map(\.id) == [nil, selection])
+            #expect(offline.map(\.selected) == [false, true])
+        }
+        let reset = VoiceListOrdering.rows(catalog: entries, selected: nil)
+        #expect(reset.map(\.id) == [nil, kore, puck, zephyr])
+        #expect(reset.map(\.selected) == [true, false, false, false])
+    }
+}

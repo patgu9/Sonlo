@@ -41,7 +41,7 @@ struct APIKeySettingsView: View {
                 }
                 Picker("备用模型", selection: Binding(
                     get: { model.backupModel },
-                    set: model.setBackupModel
+                    set: { model.setBackupModel($0) }
                 )) {
                     Text("关闭").tag(TranslationModel?.none)
                     ForEach(candidates, id: \.self) { option in

@@ -16,7 +16,7 @@ struct VoiceSettingsView: View {
                 Section {
                     if let current = model.defaultModel, page.state != .needsSetup {
                         Picker("当前翻译模型", selection: Binding(
-                            get: { model.defaultModel ?? current }, set: model.setDefaultModel
+                            get: { model.defaultModel ?? current }, set: { model.setDefaultModel($0) }
                         )) {
                             ForEach(TranslationModel.allCases.filter(model.enabledModels.contains), id: \.self) {
                                 Text($0.title).tag($0)

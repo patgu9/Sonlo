@@ -563,9 +563,14 @@ async fn device_events_default_change_and_loopback_require_new_press() {
 /// [TC-RT-022]
 #[tokio::test]
 async fn device_events_no_default_rejects_start_before_opening_other_mics() {
+    reject_missing_default(None).await;
+    reject_missing_default(Some(MicSelector::SystemDefault)).await;
+}
+
+async fn reject_missing_default(selector: Option<MicSelector>) {
     let mut config = mock_session_config(echo_peer().await, None);
     config.input_source = SessionInputSource::PhysicalMic {
-        selector: None,
+        selector,
         aec_config: AecConfig::default(),
     };
     let hw = Rc::new(Hardware::default());

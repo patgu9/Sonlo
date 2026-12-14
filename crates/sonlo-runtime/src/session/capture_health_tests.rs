@@ -253,6 +253,10 @@ async fn exercise_session(scenario: Scenario) {
         (Some(fixture), tests::Recording::default()),
     ));
     let drive = Box::pin(async move {
+        assert!(matches!(
+            events.recv().await.expect("startup"),
+            SessionEvent::StartupReady(_)
+        ));
         let down = if toggle || terminal {
             SessionCommand::SpaceKeyEvent
         } else {

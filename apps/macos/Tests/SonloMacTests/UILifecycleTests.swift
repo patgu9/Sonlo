@@ -1839,6 +1839,39 @@ extension UILifecycleTests {
     }
 
     @MainActor
+    @Test func voicePersistenceAndNextSession() async throws {
+        let (model, ephemeral, engine, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup(); model.stopSession() }
+        let store = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let first = try #require(GeminiVoice("Novel"))
+        let second = try #require(GeminiVoice("A"))
+        model.setVoice(first, for: .livePrompt)
+        model.setVoice(second, for: .liveTranslate)
+        model.startSession()
+        model.setVoice(nil, for: .livePrompt)
+        #expect(engine.snapshotState().configs.map(\.voice) == [first])
+        model.setDefaultModel(.liveTranslate)
+        #expect(engine.snapshotState().configs.map(\.voice) == [first, second])
+        func reload() -> AppModel {
+            AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(initialKey: nil),
+                     microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+                     hotkeyController: FakeHotkeyController(), hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+                     engineClient: FakeEngineClient())
+        }
+        let offline = reload()
+        #expect(offline.voices == [.liveTranslate: second])
+        let catalog = GeminiVoiceCatalog { request in
+            #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "test-key")
+            return Data(#"{"voices":[{"type":"prebuilt","id":"novel","display_name":"Novel"}]}"#.utf8)
+        }
+        await #expect(throws: (any Error).self) { try await offline.loadVoices(using: catalog) }
+        #expect(try await model.loadVoices(using: catalog).first?.voice == first)
+        #expect(model.voices == [.liveTranslate: second])
+        ephemeral.defaults.set(["live-translate": "custom/id"], forKey: "sonlo.settings.voices")
+        #expect(reload().voices.isEmpty)
+    }
+
+    @MainActor
     @Test func translationModelMenuTracksSelectionAndSession() async throws {
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }

@@ -500,6 +500,36 @@ async fn ffi_pipeline_explicit_options_reach_wire_setup() {
     );
 }
 
+/// [TC-FFI-019] Both model paths forward an explicit voice to the socket.
+#[tokio::test]
+async fn ffi_voice_selection_reaches_both_setups() {
+    for pipeline in ["live-prompt", "live-translate"] {
+        let mut expected = capture_ffi_setup(json!({"pipeline":pipeline})).await;
+        let generation = &mut expected["generationConfig"];
+        assert!(generation.get("speechConfig").is_none());
+        generation["speechConfig"] =
+            json!({"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Novel"}}});
+        let actual = capture_ffi_setup(json!({"pipeline":pipeline,"voice_name":"Novel"})).await;
+        assert_eq!(actual, expected);
+    }
+}
+
+/// [TC-FFI-020] Invalid voice names are rejected before creating a session.
+#[test]
+fn ffi_voice_invalid_selection_returns_invalid_config() {
+    let engine = NativeAppEngine::new().expect("engine");
+    for invalid in ["custom/token", "en-US-Kore", "", "kore"] {
+        let mut config = mock_ffi_config("ws://127.0.0.1:1/ws".into());
+        config.voice_name = Some(invalid.into());
+        let result = engine.start_session(
+            config,
+            Zeroizing::new("mock".into()),
+            Arc::new(RecordingSink::new()),
+        );
+        assert!(matches!(result, Err(FfiError::InvalidConfig(_))));
+    }
+}
+
 /// [TC-FFI-009] Reject invalid pipeline names before starting a session thread.
 #[test]
 fn ffi_pipeline_invalid_name_returns_invalid_config() {

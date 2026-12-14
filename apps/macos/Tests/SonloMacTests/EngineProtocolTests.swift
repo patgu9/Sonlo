@@ -28,6 +28,7 @@ struct EngineProtocolTests {
         let nilObject = try #require(
             JSONSerialization.jsonObject(with: startNilMic) as? [String: Any]
         )
+        #expect(nilObject["voice_name"] == nil)
         #expect(nilObject["pipeline"] == nil)
         for (model, expected) in [(TranslationModel.livePrompt, "live-prompt"), (.liveTranslate, "live-translate")] {
             let command = EngineCommand.start(
@@ -302,6 +303,7 @@ struct EngineProtocolTests {
                 sys.stdout.flush()
                 break
             elif cmd == "start":
+                assert msg.get("voice_name") == "Novel"
                 assert msg.get("pipeline") == "live-translate"
                 part = json.dumps({"SessionReady": {"target_lang": msg["target_lang"], "route": "Sonlo Virtual Mic", "aec_status": "active"}}) + "\\n"
                 sys.stdout.write(part[:12])
@@ -329,15 +331,12 @@ struct EngineProtocolTests {
         #expect(snapshot.physicalMics.first?.name == "Test Mic")
 
         let collector = NotificationCollector()
-        let session = try client.startSession(
-            configuration: EngineSessionConfiguration(
-                apiKey: "test-key",
-                targetLang: "en",
-                inputDevice: nil,
-                monitorSpeakers: false,
-                pipeline: .liveTranslate
-            )
-        ) { _, notification in
+        var configuration = EngineSessionConfiguration(
+            apiKey: "test-key", targetLang: "en", inputDevice: nil,
+            monitorSpeakers: false, pipeline: .liveTranslate
+        )
+        configuration.voice = GeminiVoice("Novel")
+        let session = try client.startSession(configuration: configuration) { _, notification in
             collector.append(notification)
         }
 

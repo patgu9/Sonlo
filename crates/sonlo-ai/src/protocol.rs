@@ -819,6 +819,43 @@ mod tests {
         }
     }
 
+    /// [TC-AI-044] Both pipelines preserve all setup fields except the explicit voice.
+    #[test]
+    fn gemini_voice_explicit_selection_only_adds_prebuilt_config() {
+        for invalid in [
+            "",
+            "kore",
+            "A1",
+            "KORE",
+            "Éva",
+            "A-b",
+            "Kore ",
+            "Kore\n",
+            &format!("A{}", "b".repeat(64)),
+        ] {
+            assert!(GeminiVoice::new(invalid).is_none());
+        }
+        for name in ["A", "Novel", &format!("A{}", "b".repeat(63))] {
+            let voice = GeminiVoice::new(name).expect("valid studio voice");
+            for pipeline in [
+                TranslationPipeline::LivePrompt,
+                TranslationPipeline::LiveTranslate,
+            ] {
+                let mut request = SetupMessageRequest {
+                    pipeline,
+                    ..prompt_request()
+                };
+                let mut expected = build_setup_message_from_request(&request);
+                let generation = &mut expected["setup"]["generationConfig"];
+                assert!(generation.get("speechConfig").is_none());
+                generation["speechConfig"] =
+                    json!({"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}});
+                request.voice_name = Some(&voice);
+                assert_eq!(build_setup_message_from_request(&request), expected);
+            }
+        }
+    }
+
     fn prompt_request() -> SetupMessageRequest<'static> {
         SetupMessageRequest {
             voice_name: None,

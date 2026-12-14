@@ -38,7 +38,8 @@ struct VoiceSettingsView: View {
                         HStack {
                             Button {
                                 model.setVoice(row.id)
-                                scroll.scrollTo("model", anchor: .top)
+                                // Centering the first section also restores the grouped form’s top inset.
+                                scroll.scrollTo("model", anchor: .center)
                             } label: {
                                 HStack {
                                     Image(systemName: "checkmark")

@@ -2,7 +2,6 @@ import Foundation
 
 public enum FfiPlatform: String, Codable, Equatable, Sendable {
     case macOs = "mac_os"
-    case windows = "windows"
     case other = "other"
 
     public init(from decoder: Decoder) throws {
@@ -43,7 +42,6 @@ public enum OutputRouteKind: String, Codable, Equatable, Sendable {
 
 public enum PlatformAecCapability: String, Codable, Equatable, Sendable {
     case macOsVoiceProcessingIo = "mac_os_voice_processing_io"
-    case windowsWasapiAec = "windows_wasapi_aec"
     case none = "none"
 
     public init(from decoder: Decoder) throws {
@@ -56,8 +54,6 @@ public enum PlatformAecCapability: String, Codable, Equatable, Sendable {
         switch self {
         case .macOsVoiceProcessingIo:
             return "macOS 语音处理回声消除 (VoiceProcessingIO)"
-        case .windowsWasapiAec:
-            return "Windows WASAPI 回声消除"
         case .none:
             return "未启用硬件回声消除"
         }
@@ -70,6 +66,7 @@ public enum TransportState: String, Codable, Equatable, Hashable, Sendable {
     case ready = "Ready"
     case translating = "Translating"
     case tail = "Tail"
+    case offlineMuted = "OfflineMuted"
     case passthroughIdle = "PassthroughIdle"
     case passthroughLive = "PassthroughLive"
 
@@ -85,10 +82,12 @@ public enum TransportState: String, Codable, Equatable, Hashable, Sendable {
             return "拾音与翻译中"
         case .tail:
             return "尾音播报中"
+        case .offlineMuted:
+            return "连接中断（已静音）"
         case .passthroughIdle:
-            return "原声直通（待机静音）"
+            return "已静音（重新按键可发原声）"
         case .passthroughLive:
-            return "原声直通（原声输出中）"
+            return "原声直通（未翻译）"
         }
     }
 
@@ -100,20 +99,24 @@ public enum TransportState: String, Codable, Equatable, Hashable, Sendable {
         switch self {
         case .translating, .tail, .passthroughLive:
             return true
-        case .disconnected, .connecting, .ready, .passthroughIdle:
+        case .disconnected, .connecting, .ready, .offlineMuted, .passthroughIdle:
             return false
         }
     }
 }
 
-public struct FfiAudioDevice: Codable, Equatable, Identifiable, Sendable {
+public struct FfiAudioDevice: Codable, Equatable, Identifiable, Sendable, CustomDebugStringConvertible {
+    public var debugDescription: String { "FfiAudioDevice(<redacted>)" }
+
     public let uid: String
     public let name: String
+    public let uidReliable: Bool?
     public let isDefault: Bool
 
     public var id: String { uid }
 
-    public init(uid: String, name: String, isDefault: Bool) {
+    public init(uid: String, name: String, isDefault: Bool, uidReliable: Bool? = nil) {
+        self.uidReliable = uidReliable
         self.uid = uid
         self.name = name
         self.isDefault = isDefault
@@ -122,6 +125,7 @@ public struct FfiAudioDevice: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case uid
         case name
+        case uidReliable = "uid_reliable"
         case isDefault = "is_default"
     }
 }
@@ -160,40 +164,103 @@ public struct FfiDeviceSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-public enum FfiAppEvent: Equatable, Sendable {
-    case sessionReady(targetLang: String, route: String, aecStatus: String)
+public enum DeviceReason: String, Decodable, Sendable {
+    case inputLost = "input_lost"
+    case defaultChanged = "default_changed"
+    case loopback
+    case writerLost = "writer_lost"
+    case restored
+}
+
+public struct ConfirmedConfiguration: Equatable, Sendable, Decodable {
+    public let pipeline: TranslationModel
+    public let modelID: String
+    public let inputDevice: String?
+    public let monitorSpeakers: Bool
+    public let voice: GeminiVoice?
+
+    enum CodingKeys: String, CodingKey {
+        case pipeline
+        case modelID = "model_id"
+        case inputDevice = "input_device"
+        case monitorSpeakers = "monitor_speakers"
+        case voice = "voice_name"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let rawPipeline = try fields.decode(String.self, forKey: .pipeline)
+        modelID = try fields.decode(String.self, forKey: .modelID)
+        let device = try fields.decode(String?.self, forKey: .inputDevice)
+        inputDevice = device?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : device
+        monitorSpeakers = try fields.decode(Bool.self, forKey: .monitorSpeakers)
+        guard let pipeline = TranslationModel(rawValue: rawPipeline),
+              !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw EngineProtocolError.unknownMessage }
+        self.pipeline = pipeline
+        if let name = try fields.decode(String?.self, forKey: .voice) {
+            guard let voice = GeminiVoice(name) else { throw EngineProtocolError.unknownMessage }
+            self.voice = voice
+        } else {
+            voice = nil
+        }
+    }
+}
+
+public enum FfiAppEvent: Equatable, Sendable, CustomDebugStringConvertible {
+    public var debugDescription: String { "FfiAppEvent(<redacted>)" }
+
+    case sessionReady(targetLang: String, route: String, aecStatus: String,
+                      confirmed: ConfirmedConfiguration? = nil, liveLanguage: Bool = false)
+    case languageSwitchResult(requestID: UInt64, targetLang: String, status: String, throughTurnGen: UInt64)
     case stateChanged(state: TransportState, stateLabel: String, targetLang: String)
     case languageChanged(targetLang: String, ready: Bool)
     case transcriptUpdate(turnGen: UInt64, isInput: Bool, text: String, languageCode: String?, finished: Bool)
     case turnCompleted(turnGen: UInt64, turnsCompleted: Int)
+    case deviceStatusChanged(reason: DeviceReason, state: TransportState)
     case screenLockReleased(state: TransportState)
     case connectionStatus(degraded: Bool, message: String)
     case error(message: String)
     case sessionStopped(turnsCompleted: Int)
 }
 
-public enum EngineIncomingMessage: Equatable, Sendable {
+public enum EngineIncomingMessage: Equatable, Sendable, CustomDebugStringConvertible {
+    public var debugDescription: String { "EngineIncomingMessage(<redacted>)" }
+
     case devices(FfiDeviceSnapshot)
     case event(FfiAppEvent)
     case failure(code: String)
 }
 
+enum PttTiming {
+    static let flag = ProcessInfo.processInfo.environment["SONLO_PTT_TIMING"]
+
+    static func down(flag: String?, now: () -> UInt64) -> EngineCommand {
+        flag == "1" ? .timedDown(now()) : .down
+    }
+}
+
 public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
+    case setTargetLanguage(requestID: UInt64, targetLang: String)
     case devices
-    case start(apiKey: String, targetLang: String, inputDevice: String?, monitorSpeakers: Bool, pipeline: TranslationModel? = nil, voice: GeminiVoice? = nil)
+    case start(apiKey: String, targetLang: String, inputDevice: String? = nil, inputDeviceUID: String? = nil,
+               monitorSpeakers: Bool, pipeline: TranslationModel? = nil, backupPipeline: TranslationModel? = nil,
+               voice: GeminiVoice? = nil, allowOfflinePassthrough: Bool = false)
     case down
+    case timedDown(UInt64)
     case up
     case lock
     case stop
 
     public var debugDescription: String {
         switch self {
+        case .setTargetLanguage:
+            return "EngineCommand.setTargetLanguage"
         case .devices:
             return "EngineCommand.devices"
-        case let .start(_, targetLang, inputDevice, monitorSpeakers, _, _):
-            let mic = inputDevice ?? "null"
-            return "EngineCommand.start(apiKey: <redacted>, targetLang: \(targetLang), inputDevice: \(mic), monitorSpeakers: \(monitorSpeakers))"
-        case .down:
+        case .start:
+            return "EngineCommand.start(apiKey: <redacted>)"
+        case .down, .timedDown:
             return "EngineCommand.down"
         case .up:
             return "EngineCommand.up"
@@ -205,29 +272,49 @@ public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
     }
 }
 
-public enum EngineProtocolError: Error, Equatable, Sendable {
+public enum EngineProtocolError: Error, Equatable, Sendable, CustomDebugStringConvertible {
+    public var debugDescription: String { "EngineProtocolError(<redacted>)" }
+
     case invalidUTF8
     case malformedLine(String)
     case unknownMessage
+}
+
+private struct TimedDownPayload: Encodable {
+    let cmd = "down"
+    let t0_uptime_raw_ns: UInt64
 }
 
 private struct SimpleCommandPayload: Encodable {
     let cmd: String
 }
 
+private struct LanguageCommandPayload: Encodable {
+    let cmd = "set_target_language"
+    let requestID: UInt64
+    let targetLang: String
+
+    enum CodingKeys: String, CodingKey {
+        case cmd
+        case requestID = "request_id"
+        case targetLang = "target_lang"
+    }
+}
+
 struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
     let cmd: String = "start"
     let apiKey: String
     let targetLang: String
-    let inputDevice: String?
+    var inputDevice: String? = nil
+    var inputDeviceUID: String? = nil
     let monitorSpeakers: Bool
+    var allowOfflinePassthrough = false
     var voice: GeminiVoice? = nil
     let pipeline: TranslationModel?
+    var backupPipeline: TranslationModel? = nil
 
     var debugDescription: String {
-        let mic = inputDevice ?? "null"
-        let model = pipeline?.rawValue ?? "null"
-        return "StartCommandPayload(cmd: \(cmd), apiKey: <redacted>, targetLang: \(targetLang), inputDevice: \(mic), monitorSpeakers: \(monitorSpeakers), pipeline: \(model))"
+        "StartCommandPayload(apiKey: <redacted>)"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -235,7 +322,10 @@ struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
         case apiKey = "api_key"
         case targetLang = "target_lang"
         case inputDevice = "input_device"
+        case inputDeviceUID = "input_device_uid"
         case pipeline
+        case backupPipeline = "backup_pipeline"
+        case allowOfflinePassthrough = "allow_offline_passthrough"
         case voice = "voice_name"
         case monitorSpeakers = "monitor_speakers"
     }
@@ -247,8 +337,11 @@ struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
         try container.encode(targetLang, forKey: .targetLang)
         // Always emit explicit null when inputDevice is nil per helper protocol.
         try container.encode(inputDevice, forKey: .inputDevice)
+        try container.encode(inputDeviceUID, forKey: .inputDeviceUID)
+        try container.encode(allowOfflinePassthrough, forKey: .allowOfflinePassthrough)
         try container.encodeIfPresent(voice?.name, forKey: .voice)
         try container.encodeIfPresent(pipeline?.rawValue, forKey: .pipeline)
+        try container.encodeIfPresent(backupPipeline?.rawValue, forKey: .backupPipeline)
         try container.encode(monitorSpeakers, forKey: .monitorSpeakers)
     }
 }
@@ -262,14 +355,32 @@ private struct FailureEnvelope: Decodable {
 }
 
 private struct SessionReadyPayload: Decodable {
+    let liveLanguage: Bool?
     let targetLang: String
     let route: String
     let aecStatus: String
+    let confirmed: ConfirmedConfiguration?
 
     enum CodingKeys: String, CodingKey {
         case targetLang = "target_lang"
         case route
         case aecStatus = "aec_status"
+        case confirmed
+        case liveLanguage = "live_language"
+    }
+}
+
+private struct LanguageSwitchPayload: Decodable {
+    let requestID: UInt64
+    let targetLang: String
+    let status: String
+    let throughTurnGen: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case targetLang = "target_lang"
+        case status
+        case throughTurnGen = "through_turn_gen"
     }
 }
 
@@ -321,6 +432,11 @@ private struct TurnCompletedPayload: Decodable {
     }
 }
 
+private struct DeviceStatusPayload: Decodable {
+    let reason: DeviceReason
+    let state: TransportState
+}
+
 private struct ScreenLockReleasedPayload: Decodable {
     let state: TransportState
 }
@@ -343,11 +459,13 @@ private struct SessionStoppedPayload: Decodable {
 }
 
 private struct ExternallyTaggedEventEnvelope: Decodable {
+    let languageSwitchResult: LanguageSwitchPayload?
     let sessionReady: SessionReadyPayload?
     let stateChanged: StateChangedPayload?
     let languageChanged: LanguageChangedPayload?
     let transcriptUpdate: TranscriptUpdatePayload?
     let turnCompleted: TurnCompletedPayload?
+    let deviceStatusChanged: DeviceStatusPayload?
     let screenLockReleased: ScreenLockReleasedPayload?
     let connectionStatus: ConnectionStatusPayload?
     let error: ErrorPayload?
@@ -355,10 +473,12 @@ private struct ExternallyTaggedEventEnvelope: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case sessionReady = "SessionReady"
+        case languageSwitchResult = "LanguageSwitchResult"
         case stateChanged = "StateChanged"
         case languageChanged = "LanguageChanged"
         case transcriptUpdate = "TranscriptUpdate"
         case turnCompleted = "TurnCompleted"
+        case deviceStatusChanged = "DeviceStatusChanged"
         case screenLockReleased = "ScreenLockReleased"
         case connectionStatus = "ConnectionStatus"
         case error = "Error"
@@ -367,7 +487,12 @@ private struct ExternallyTaggedEventEnvelope: Decodable {
 
     func toEvent() -> FfiAppEvent? {
         if let p = sessionReady {
-            return .sessionReady(targetLang: p.targetLang, route: p.route, aecStatus: p.aecStatus)
+            return .sessionReady(targetLang: p.targetLang, route: p.route, aecStatus: p.aecStatus, confirmed: p.confirmed,
+                                 liveLanguage: p.liveLanguage == true)
+        }
+        if let p = languageSwitchResult {
+            return .languageSwitchResult(requestID: p.requestID, targetLang: p.targetLang, status: p.status,
+                                         throughTurnGen: p.throughTurnGen)
         }
         if let p = stateChanged {
             return .stateChanged(state: p.state, stateLabel: p.stateLabel, targetLang: p.targetLang)
@@ -386,6 +511,9 @@ private struct ExternallyTaggedEventEnvelope: Decodable {
         }
         if let p = turnCompleted {
             return .turnCompleted(turnGen: p.turnGen, turnsCompleted: p.turnsCompleted)
+        }
+        if let p = deviceStatusChanged {
+            return .deviceStatusChanged(reason: p.reason, state: p.state)
         }
         if let p = screenLockReleased {
             return .screenLockReleased(state: p.state)
@@ -409,19 +537,27 @@ public enum EngineProtocolCodec {
         encoder.outputFormatting = [.withoutEscapingSlashes]
         var data: Data
         switch command {
+        case let .setTargetLanguage(requestID, targetLang):
+            data = try encoder.encode(LanguageCommandPayload(requestID: requestID, targetLang: targetLang))
         case .devices:
             data = try encoder.encode(SimpleCommandPayload(cmd: "devices"))
-        case let .start(apiKey, targetLang, inputDevice, monitorSpeakers, pipeline, voice):
+        case let .start(apiKey, targetLang, inputDevice, inputDeviceUID, monitorSpeakers, pipeline,
+                        backupPipeline, voice, allowOfflinePassthrough):
             data = try encoder.encode(
                 StartCommandPayload(
                     apiKey: apiKey,
                     targetLang: targetLang,
                     inputDevice: inputDevice,
+                    inputDeviceUID: inputDeviceUID,
                     monitorSpeakers: monitorSpeakers,
+                    allowOfflinePassthrough: allowOfflinePassthrough,
                     voice: voice,
-                    pipeline: pipeline
+                    pipeline: pipeline,
+                    backupPipeline: backupPipeline
                 )
             )
+        case let .timedDown(raw):
+            data = try encoder.encode(TimedDownPayload(t0_uptime_raw_ns: raw))
         case .down:
             data = try encoder.encode(SimpleCommandPayload(cmd: "down"))
         case .up:
@@ -433,6 +569,14 @@ public enum EngineProtocolCodec {
         }
         data.append(0x0A)
         return data
+    }
+
+    static func decodeLargeTranscript(_ line: Data) -> FfiAppEvent? {
+        guard String(data: line, encoding: .utf8) != nil,
+              let fields = try? JSONDecoder().decode([String: TranscriptUpdatePayload].self, from: line),
+              fields.count == 1, let payload = fields["TranscriptUpdate"] else { return nil }
+        return .transcriptUpdate(turnGen: payload.turnGen, isInput: payload.isInput, text: payload.text,
+                                 languageCode: payload.languageCode, finished: payload.finished)
     }
 
     public static func decodeLine(_ line: Data) throws -> EngineIncomingMessage {
@@ -461,38 +605,56 @@ public enum EngineProtocolCodec {
 }
 
 public struct JSONLineBuffer: Sendable {
+    static let stdoutLimit = 65_536
+    private static let replyPrefixes = [Data(#"{"id":"#.utf8), Data(#"{"reply":"#.utf8)]
+    static let transcriptPrefix = Data(#"{"TranscriptUpdate":"#.utf8)
+    private let limit: Int
     private var storage = Data()
+    private var discarding = false
 
-    public init() {}
+    public init() { self.init(limit: Self.stdoutLimit) }
+
+    init(limit: Int) { self.limit = limit }
 
     public mutating func append(_ chunk: Data) -> [Data] {
-        guard !chunk.isEmpty else { return [] }
-        storage.append(chunk)
-        var lines: [Data] = []
-        let newlineByte: UInt8 = 0x0A
-        let carriageReturnByte: UInt8 = 0x0D
+        append(chunk, oversized: {})
+    }
 
-        while let newlineIndex = storage.firstIndex(of: newlineByte) {
-            var line = Data(storage[..<newlineIndex])
-            let nextStart = storage.index(after: newlineIndex)
-            storage.removeSubrange(..<nextStart)
-            if line.last == carriageReturnByte {
-                line.removeLast()
+    mutating func append(_ chunk: Data, oversized: () -> Void) -> [Data] {
+        var lines: [Data] = []
+        var remaining = chunk[...]
+        while !remaining.isEmpty {
+            let end = remaining.firstIndex(of: 0x0A) ?? remaining.endIndex
+            let part = remaining[..<end]
+            if !discarding {
+                if part.count > limit - storage.count && !canExtendFrame(with: part) {
+                    storage = Data()
+                    discarding = true
+                    oversized()
+                } else {
+                    storage.append(part)
+                }
             }
-            if !line.isEmpty {
-                lines.append(line)
-            }
+            guard end != remaining.endIndex else { break }
+            if let line = finish() { lines.append(line) }
+            remaining = remaining[remaining.index(after: end)...]
         }
         return lines
     }
 
-    public mutating func finish() -> Data? {
-        guard !storage.isEmpty else { return nil }
-        var remaining = storage
-        storage.removeAll(keepingCapacity: false)
-        if remaining.last == 0x0D {
-            remaining.removeLast()
+    private func canExtendFrame(with part: Data) -> Bool {
+        guard limit == Self.stdoutLimit, part.count <= 1_048_576 - storage.count else { return false }
+        if storage.count > limit { return true }
+        return (Self.replyPrefixes + [Self.transcriptPrefix]).contains { prefix in
+            if storage.count >= prefix.count { return storage.starts(with: prefix) }
+            return prefix.starts(with: storage) && part.starts(with: prefix.dropFirst(storage.count))
         }
-        return remaining.isEmpty ? nil : remaining
+    }
+
+    public mutating func finish() -> Data? {
+        discarding = false
+        if storage.last == 0x0D { storage.removeLast() }
+        defer { storage = Data() }
+        return storage.isEmpty ? nil : storage
     }
 }

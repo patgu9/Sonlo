@@ -2,7 +2,7 @@
   "hello": {"id":1,"req":{"cmd":"hello","version":1}},
   "compatible": {"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","session","pipeline:live-prompt","pipeline:live-translate","voice_name"]}}},
   "devices": {"id":2,"req":{"cmd":"devices"}},
-  "snapshot": {"id":2,"reply":{"devices":{"platform":"mac_os","physical_mics":[{"uid":"mic-1","name":"Built-in Mic","is_default":true}],"virtual_mic_ready":true,"default_mic_loopback":false,"output_route":"headphones","aec_capability":"mac_os_voice_processing_io"}}},
+  "snapshot": {"id":2,"reply":{"devices":{"platform":"mac_os","physical_mics":[{"uid_reliable":false,"uid":"mic-1","name":"Built-in Mic","is_default":true}],"virtual_mic_ready":true,"default_mic_loopback":false,"output_route":"headphones","aec_capability":"mac_os_voice_processing_io"}}},
   "start": {"id":2,"req":{"cmd":"start","api_key":"fixture","target_lang":"en","pipeline":"live-translate","voice_name":"Novel","input_device":"USB","monitor_speakers":true}},
   "started": {"id":2,"reply":{"started":{}}},
   "down": {"id":3,"req":{"cmd":"down"}},

@@ -676,6 +676,7 @@ public final class AppModel {
     }
 
     public func handleSystemSafetyEvent(_ event: SystemSafetyEvent) {
+        voicePage.stop()
         if event == .appWillTerminate {
             endRecording()
             registrationID = UUID()

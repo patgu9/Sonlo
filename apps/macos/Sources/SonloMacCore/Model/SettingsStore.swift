@@ -95,7 +95,8 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         if let stored = userDefaults.object(forKey: Keys.geminiVoice) {
             settings.geminiVoice = (stored as? String).flatMap(GeminiVoice.init)
         } else {
-            if let savedModel, let name = userDefaults.dictionary(forKey: Keys.voices)?[savedModel.rawValue] as? String {
+            if let savedModel, settings.enabledModels.contains(savedModel),
+               let name = userDefaults.dictionary(forKey: Keys.voices)?[savedModel.rawValue] as? String {
                 settings.geminiVoice = GeminiVoice(name)
             }
             userDefaults.set(settings.geminiVoice?.name ?? "", forKey: Keys.geminiVoice)

@@ -15,7 +15,7 @@ public final class AppModel {
     public var selectedSection: SettingsSection = .general {
         didSet {
             if oldValue != selectedSection {
-                voicePreview.stop()
+                voicePage.refresh(self)
                 cancelHotkeyRecording()
             }
         }
@@ -173,7 +173,7 @@ public final class AppModel {
         self.captionLingerDuration = captionLingerDuration
 
         let persisted = settingsStore.load()
-        voices = persisted.voices
+        geminiVoice = persisted.geminiVoice
         self.targetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
         self.selectedInputDeviceName = persisted.selectedInputDeviceName
         self.monitorSpeakers = persisted.monitorSpeakers
@@ -223,13 +223,10 @@ public final class AppModel {
 
     var voicePage = VoicePageState()
     public private(set) var geminiVoice: GeminiVoice?
-    public func setVoice(_ voice: GeminiVoice?) {}
 
-    let voicePreview = VoicePreviewController()
-    public private(set) var voices: [TranslationModel: GeminiVoice] = [:]
-
-    public func setVoice(_ voice: GeminiVoice?, for model: TranslationModel) {
-        voices[model] = voice
+    public func setVoice(_ voice: GeminiVoice?) {
+        voicePage.stop()
+        geminiVoice = voice
         persistSettings()
     }
 
@@ -249,6 +246,7 @@ public final class AppModel {
             return
         }
         defaultModel = model
+        voicePage.refresh(self)
         persistSettings()
         restartSessionIfRunning()
     }
@@ -272,6 +270,7 @@ public final class AppModel {
         hasAPIKey = false
         enabledModels = []
         defaultModel = nil
+        voicePage.refresh(self)
         persistSettings()
     }
 
@@ -471,6 +470,7 @@ public final class AppModel {
             if enabledModels.isEmpty {
                 setModelEnabled(requestedModel, enabled: true)
             }
+            voicePage.refresh(self)
             lastErrorMessage = nil
             lastNoticeMessage = "Gemini API 密钥已安全保存至系统钥匙串。"
             return true
@@ -596,7 +596,10 @@ public final class AppModel {
             monitorSpeakers: monitorSpeakers,
             pipeline: defaultModel
         )
-        configuration.voice = defaultModel.flatMap { voices[$0] }
+        switch defaultModel {
+        case .livePrompt, .liveTranslate: configuration.voice = geminiVoice
+        case nil: configuration.voice = nil
+        }
 
         do {
             let handle = try engineClient.startSession(configuration: configuration) { [weak self] sessionID, notification in
@@ -645,7 +648,7 @@ public final class AppModel {
 
     public func handleHotkeyPressed() {
         guard !isRecordingHotkey, isSessionRunning, let session = activeSession, !isPTTPressed else { return }
-        voicePreview.stop()
+        voicePage.stop()
         isPTTPressed = true
         beginCaptionLingerHold()
         do {
@@ -754,7 +757,7 @@ public final class AppModel {
             enabledModels: enabledModels,
             defaultModel: defaultModel
         )
-        settings.voices = voices
+        settings.geminiVoice = geminiVoice
         settingsStore.save(settings)
     }
 

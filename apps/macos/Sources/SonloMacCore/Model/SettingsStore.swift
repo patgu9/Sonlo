@@ -3,7 +3,6 @@ import Foundation
 
 public struct PersistedSettings: Equatable, Sendable {
     public var geminiVoice: GeminiVoice?
-    public var voices: [TranslationModel: GeminiVoice] = [:]
     public var enabledModels: Set<TranslationModel>
     public var defaultModel: TranslationModel?
     public var targetLanguage: String
@@ -39,6 +38,7 @@ public protocol SettingsStoring: Sendable {
 
 public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendable {
     private enum Keys {
+        static let geminiVoice = "sonlo.settings.geminiVoice"
         static let voices = "sonlo.settings.voices"
         static let enabledModels = "sonlo.settings.enabledModels"
         static let defaultModel = "sonlo.settings.defaultModel"
@@ -81,6 +81,7 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         }
         let hideHUDWhenIdle = userDefaults.bool(forKey: Keys.hideHUDWhenIdle)
 
+        let savedModel = userDefaults.string(forKey: Keys.defaultModel).flatMap(TranslationModel.init(rawValue:))
         var settings = PersistedSettings(
             targetLanguage: targetLanguage,
             selectedInputDeviceName: selectedInputDeviceName,
@@ -89,18 +90,22 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
             hideHUDWhenIdle: hideHUDWhenIdle,
             enabledModels: Set((userDefaults.stringArray(forKey: Keys.enabledModels) ?? [])
                 .compactMap(TranslationModel.init(rawValue:))),
-            defaultModel: userDefaults.string(forKey: Keys.defaultModel).flatMap(TranslationModel.init(rawValue:))
+            defaultModel: savedModel
         )
-        let saved = userDefaults.dictionary(forKey: Keys.voices) ?? [:]
-        for model in TranslationModel.allCases {
-            settings.voices[model] = (saved[model.rawValue] as? String).flatMap(GeminiVoice.init)
+        if let stored = userDefaults.object(forKey: Keys.geminiVoice) {
+            settings.geminiVoice = (stored as? String).flatMap(GeminiVoice.init)
+        } else {
+            // An empty string records a completed import, including a reset to model defaults.
+            if let savedModel, let name = userDefaults.dictionary(forKey: Keys.voices)?[savedModel.rawValue] as? String {
+                settings.geminiVoice = GeminiVoice(name)
+            }
+            userDefaults.set(settings.geminiVoice?.name ?? "", forKey: Keys.geminiVoice)
         }
         return settings
     }
 
     public func save(_ settings: PersistedSettings) {
-        let names = Dictionary(uniqueKeysWithValues: settings.voices.map { ($0.key.rawValue, $0.value.name) })
-        userDefaults.set(names, forKey: Keys.voices)
+        userDefaults.set(settings.geminiVoice?.name ?? "", forKey: Keys.geminiVoice)
         let enabled = TranslationModel.allCases.filter(settings.enabledModels.contains)
         userDefaults.set(enabled.map(\.rawValue), forKey: Keys.enabledModels)
         userDefaults.set(settings.defaultModel?.rawValue, forKey: Keys.defaultModel)

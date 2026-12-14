@@ -1849,8 +1849,28 @@ extension UILifecycleTests {
     }
 
     @MainActor
-    private func controls(_ window: NSWindow) -> [String: NSRect] {
-        var frames = [String: NSRect]()
+    private final class ControlFrames {
+        var bounds = [String: NSRect]()
+
+        init(_ window: NSWindow) throws {
+            let original = try #require(window.contentView as? NSHostingView<SettingsRootView>)
+            let content = original.rootView.overlayPreferenceValue(SettingsControlBounds.self) { anchors in
+                GeometryReader { geometry in
+                    let frames = anchors.mapValues { geometry[$0] }
+                    Color.clear.allowsHitTesting(false)
+                        .onChange(of: frames, initial: true) { [weak self] _, value in self?.bounds = value }
+                }
+            }
+            let host = NSHostingView(rootView: content)
+            host.safeAreaRegions = original.safeAreaRegions
+            host.sizingOptions = original.sizingOptions
+            window.contentView = host
+        }
+    }
+
+    @MainActor
+    private func controls(_ window: NSWindow, _ measured: ControlFrames) -> [String: NSRect] {
+        var frames = measured.bounds
         var visited = Set<ObjectIdentifier>()
         func collect(_ element: any NSAccessibilityProtocol) {
             guard visited.insert(ObjectIdentifier(element)).inserted else { return }
@@ -1858,7 +1878,7 @@ extension UILifecycleTests {
             if frame.width > 0 {
                 for name in [element.accessibilityLabel(), element.accessibilityTitle(),
                              element.accessibilityValue() as? String].compactMap({ $0 }) {
-                    frames[name] = frame
+                    if frames[name] == nil { frames[name] = frame }
                 }
             }
             for child in (element as? NSView)?.subviews ?? [] { collect(child) }
@@ -1886,6 +1906,7 @@ extension UILifecycleTests {
         defer { suite.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .apiKey)
+        let measured = try ControlFrames(window)
         defer { window.close() }
         controller.openAPIKeyWindow()
         controller.uiState.draftAPIKey = "fixture"
@@ -1905,7 +1926,7 @@ extension UILifecycleTests {
                 window.setContentSize(size)
                 await layout(window)
                 #expect(window.contentView?.bounds.size == size)
-                let frames = controls(window)
+                let frames = controls(window, measured)
                 #expect(frames["Gemini Live 音色"] == nil && frames["Gemini Live Translate 音色"] == nil)
                 let live = try #require(frames["启用 Gemini Live"])
                 let translate = try #require(frames["启用 Gemini Live Translate"])
@@ -1966,11 +1987,12 @@ extension UILifecycleTests {
         let section = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: section)
+        let measured = try ControlFrames(window)
         defer { window.close() }
         window.setContentSize(NSSize(width: 700, height: 460))
         await layout(window)
         #expect(page.state == .needsSetup && requests == 0)
-        #expect(controls(window)["前往模型"] != nil)
+        #expect(controls(window, measured)["前往模型"] != nil)
         model.selectedSection = .apiKey
         #expect(model.saveAPIKey("fixture"))
         let kore = try #require(GeminiVoice("Kore"))
@@ -1983,7 +2005,7 @@ extension UILifecycleTests {
         await waitForCondition { page.state == .failed }
         #expect(page.state == .failed && requests == 1)
         await layout(window)
-        #expect(controls(window)["Kore"] != nil)
+        #expect(controls(window, measured)["Kore"] != nil)
         model.setVoice(nil)
         #expect(model.geminiVoice == nil)
         page.retry(model)
@@ -1999,7 +2021,7 @@ extension UILifecycleTests {
         #expect(controller.openSettings() === window)
         await layout(window)
         #expect(window.title == "音色选择" && window.minSize == NSSize(width: 700, height: 460))
-        #expect(controls(window)["试听 Puck"] != nil)
+        #expect(controls(window, measured)["试听 Puck"] != nil)
         #expect(page.state == loaded && model.geminiVoice == puck && requests == 3)
     }
 

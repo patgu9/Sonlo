@@ -56,6 +56,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         activateApplication()
         targetWindow.makeKeyAndOrderFront(nil)
         targetWindow.orderFrontRegardless()
+        model.voicePage.setWindowVisible(true, model: model)
         return targetWindow
     }
 
@@ -148,8 +149,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    public func windowDidMiniaturize(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        model.voicePage.setWindowVisible(false, model: model)
+    }
+
     public func windowDidDeminiaturize(_ notification: Notification) {
         guard let target = notification.object as? NSWindow, target === window else { return }
+        model.voicePage.setWindowVisible(true, model: model)
         model.refreshPermissionStatus()
         model.recheckAndRebindHotkey()
         scheduleDeviceRefresh()
@@ -159,7 +166,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let closing = notification.object as? NSWindow, closing === keyEditor {
             keyEditor = nil
         } else {
-            model.voicePreview.stop()
+            model.voicePage.setWindowVisible(false, model: model)
             model.cancelHotkeyRecording()
             keyEditor?.close()
         }

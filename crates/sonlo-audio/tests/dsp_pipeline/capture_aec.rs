@@ -276,9 +276,9 @@ fn bluetooth_mic_hint_checks_rate_boundary_and_device_names() {
 fn capture_plan_capability_matrix_selects_backend_and_rejects_unavailable_aec() {
     use CaptureBackendKind::{Cpal, VoiceProcessingIo};
     use OutputRouteKind::{BuiltInSpeaker, ExternalSpeaker, Headphones, Unknown, Virtual};
-    use PlatformAecCapability::{MacOsVoiceProcessingIo, None as NoAec, WindowsWasapiAec};
+    use PlatformAecCapability::{MacOsVoiceProcessingIo, None as NoAec};
 
-    for capability in [MacOsVoiceProcessingIo, WindowsWasapiAec, NoAec] {
+    for capability in [MacOsVoiceProcessingIo, NoAec] {
         for route in [
             BuiltInSpeaker,
             ExternalSpeaker,
@@ -293,15 +293,7 @@ fn capture_plan_capability_matrix_selects_backend_and_rejects_unavailable_aec() 
                 };
                 let plan = resolve_capture_plan_for_capability(&aec, route, capability);
                 let expected = match (mode, capability, route) {
-                    (AecMode::Off, _, _) => (Cpal, false),
                     (AecMode::On, MacOsVoiceProcessingIo, _) => (VoiceProcessingIo, false),
-                    (AecMode::On, WindowsWasapiAec, _) => {
-                        let Err(SonloError::Audio(message)) = plan else {
-                            panic!("expected Audio error for On + WindowsWasapiAec, got {plan:?}");
-                        };
-                        assert_eq!(message, "Windows WASAPI AEC backend is not yet implemented");
-                        continue;
-                    }
                     (AecMode::On, NoAec, _) => {
                         let Err(SonloError::Audio(message)) = plan else {
                             panic!("expected Audio error for On + None, got {plan:?}");
@@ -312,7 +304,7 @@ fn capture_plan_capability_matrix_selects_backend_and_rejects_unavailable_aec() 
                     (AecMode::Auto, MacOsVoiceProcessingIo, BuiltInSpeaker | ExternalSpeaker) => {
                         (VoiceProcessingIo, true)
                     }
-                    (AecMode::Auto, MacOsVoiceProcessingIo | WindowsWasapiAec | NoAec, _) => {
+                    (AecMode::Off | AecMode::Auto, MacOsVoiceProcessingIo | NoAec, _) => {
                         (Cpal, false)
                     }
                 };
@@ -345,10 +337,6 @@ fn platform_aec_capability_reports_host_support_and_serializes_snake_case() {
         (
             PlatformAecCapability::MacOsVoiceProcessingIo,
             "mac_os_voice_processing_io",
-        ),
-        (
-            PlatformAecCapability::WindowsWasapiAec,
-            "windows_wasapi_aec",
         ),
         (PlatformAecCapability::None, "none"),
     ] {

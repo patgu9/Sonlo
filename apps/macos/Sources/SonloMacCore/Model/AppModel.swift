@@ -14,7 +14,10 @@ public final class AppModel {
 
     public var selectedSection: SettingsSection = .general {
         didSet {
-            if oldValue != selectedSection { cancelHotkeyRecording() }
+            if oldValue != selectedSection {
+                voicePreview.stop()
+                cancelHotkeyRecording()
+            }
         }
     }
 
@@ -170,6 +173,7 @@ public final class AppModel {
         self.captionLingerDuration = captionLingerDuration
 
         let persisted = settingsStore.load()
+        voices = persisted.voices
         self.targetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
         self.selectedInputDeviceName = persisted.selectedInputDeviceName
         self.monitorSpeakers = persisted.monitorSpeakers
@@ -220,9 +224,18 @@ public final class AppModel {
     let voicePreview = VoicePreviewController()
     public private(set) var voices: [TranslationModel: GeminiVoice] = [:]
 
-    public func setVoice(_ voice: GeminiVoice?, for model: TranslationModel) {}
+    public func setVoice(_ voice: GeminiVoice?, for model: TranslationModel) {
+        voices[model] = voice
+        persistSettings()
+    }
 
-    func loadVoices(using catalog: GeminiVoiceCatalog) async throws -> [VoiceEntry] { [] }
+    func loadVoices(using catalog: GeminiVoiceCatalog = GeminiVoiceCatalog()) async throws -> [VoiceEntry] {
+        guard let key = try? keychainStore.loadAPIKey(),
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VoiceCatalogError.missingKey
+        }
+        return try await catalog.fetch(key: key)
+    }
 
     public func setDefaultModel(_ model: TranslationModel) {
         guard enabledModels.contains(model), model != defaultModel else { return }
@@ -572,13 +585,14 @@ public final class AppModel {
         isPTTPressed = false
         transcript = TranscriptState()
 
-        let configuration = EngineSessionConfiguration(
+        var configuration = EngineSessionConfiguration(
             apiKey: apiKey,
             targetLang: targetLanguage,
             inputDevice: selectedInputDeviceName,
             monitorSpeakers: monitorSpeakers,
             pipeline: defaultModel
         )
+        configuration.voice = defaultModel.flatMap { voices[$0] }
 
         do {
             let handle = try engineClient.startSession(configuration: configuration) { [weak self] sessionID, notification in
@@ -627,6 +641,7 @@ public final class AppModel {
 
     public func handleHotkeyPressed() {
         guard !isRecordingHotkey, isSessionRunning, let session = activeSession, !isPTTPressed else { return }
+        voicePreview.stop()
         isPTTPressed = true
         beginCaptionLingerHold()
         do {
@@ -726,17 +741,17 @@ public final class AppModel {
     }
 
     private func persistSettings() {
-        settingsStore.save(
-            PersistedSettings(
-                targetLanguage: targetLanguage,
-                selectedInputDeviceName: selectedInputDeviceName,
-                monitorSpeakers: monitorSpeakers,
-                hotkeyBinding: hotkeyBinding,
-                hideHUDWhenIdle: hideHUDWhenIdle,
-                enabledModels: enabledModels,
-                defaultModel: defaultModel
-            )
+        var settings = PersistedSettings(
+            targetLanguage: targetLanguage,
+            selectedInputDeviceName: selectedInputDeviceName,
+            monitorSpeakers: monitorSpeakers,
+            hotkeyBinding: hotkeyBinding,
+            hideHUDWhenIdle: hideHUDWhenIdle,
+            enabledModels: enabledModels,
+            defaultModel: defaultModel
         )
+        settings.voices = voices
+        settingsStore.save(settings)
     }
 
     private func registerCurrentHotkey(reportFailure: Bool = true) {

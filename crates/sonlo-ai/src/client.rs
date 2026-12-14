@@ -642,7 +642,7 @@ impl AiLiveClient {
             cfg.model.as_str()
         };
         let setup_json = build_setup_message_from_request(&SetupMessageRequest {
-            voice_name: None,
+            voice_name: cfg.voice_name.as_ref(),
             pipeline: cfg.pipeline,
             model_id,
             target_language_code: &cfg.target_language,

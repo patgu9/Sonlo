@@ -232,8 +232,10 @@ pub fn build_live_prompt_system_instruction(
 pub struct GeminiVoice(String);
 
 impl GeminiVoice {
-    pub fn new(_name: &str) -> Option<Self> {
-        None
+    pub fn new(name: &str) -> Option<Self> {
+        let (first, rest) = name.as_bytes().split_first()?;
+        (name.len() <= 64 && first.is_ascii_uppercase() && rest.iter().all(u8::is_ascii_lowercase))
+            .then(|| Self(name.to_owned()))
     }
 }
 
@@ -423,6 +425,12 @@ pub fn build_setup_message_from_request(req: &SetupMessageRequest<'_>) -> Value 
         .filter(|_| req.source_opts.include_transcription_language_codes)
     {
         setup["inputAudioTranscription"]["languageCodes"] = json!([src]);
+    }
+
+    if let Some(voice) = req.voice_name {
+        setup["generationConfig"]["speechConfig"] = json!({
+            "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice.0 } }
+        });
     }
 
     let instruction = match req.pipeline {

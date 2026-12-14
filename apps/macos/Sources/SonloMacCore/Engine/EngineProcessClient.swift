@@ -370,7 +370,8 @@ public final class ProcessEngineClient: EngineClientControlling {
             targetLang: configuration.targetLang,
             inputDevice: configuration.inputDevice,
             monitorSpeakers: configuration.monitorSpeakers,
-            pipeline: configuration.pipeline
+            pipeline: configuration.pipeline,
+            voice: configuration.voice
         )
 
         return try ProcessEngineSessionHandle(

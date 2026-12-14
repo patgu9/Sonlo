@@ -318,7 +318,7 @@ where
             },
             HelperCommand::Start {
                 api_key,
-                voice_name: _,
+                voice_name,
                 pipeline,
                 target_lang,
                 input_device,
@@ -331,7 +331,7 @@ where
                 let normalized_input =
                     input_device.and_then(|name| (!name.trim().is_empty()).then_some(name));
                 let config = FfiSessionConfig {
-                    voice_name: None,
+                    voice_name,
                     pipeline,
                     system_prompt: None,
                     terms_prompt: None,

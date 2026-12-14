@@ -6,7 +6,7 @@ Replaces unstructured prose rules with deterministic CI checks:
   2. Strict unidirectional crate dependency boundaries (`sonlo-core`, `sonlo-audio`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`, `sonlo-cli`).
   3. `#![forbid(unsafe_code)]` in pure-Rust crates (`sonlo-core`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`).
   4. `AudioBackend` and `RealtimeTranslator` traits defined only in `crates/sonlo-core/src/traits.rs`.
-  5. Non-goal guard: `"speechConfig"` never emitted in non-test production Rust code.
+  5. Only an explicit prebuilt voice can set `"speechConfig"` in Live setup.
   6. Test pyramid hygiene:
      - No flat `*_tdd.rs` / `*_functional.rs` files under `crates/*/tests/`.
      - Every integration suite dir under `crates/*/tests/<suite>/` (except `common`) has `main.rs`.
@@ -933,7 +933,18 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
                 found_traits.add(match.group(1))
 
         if "/tests/" not in f"/{rel.as_posix()}" and '"speechConfig"' in prod_text:
-            errors.append(f"{rel}: production code must omit `speechConfig` to preserve default original voiceprint.")
+            allowed = """
+                if let Some(voice) = req.voice_name {
+                    setup["generationConfig"]["speechConfig"] = json!({
+                        "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice.0 } }
+                    });
+                }
+            """
+            normalized = " ".join(prod_text.split())
+            if rel.as_posix() != "crates/sonlo-ai/src/protocol.rs" or (
+                '"speechConfig"' in normalized.replace(" ".join(allowed.split()), "", 1)
+            ):
+                errors.append(f"{rel}: only an explicit prebuilt Live voice may set `speechConfig`.")
 
         if re.search(r"\bapi_key\s*:\s*String\b", prod_text):
             errors.append(

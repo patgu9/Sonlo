@@ -246,6 +246,14 @@ impl NativeAppEngine {
     ) -> Result<(), FfiError> {
         let provider = AiProviderKind::parse(&config.provider)
             .map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
+        let voice_name = config
+            .voice_name
+            .as_deref()
+            .map(|name| {
+                sonlo_ai::GeminiVoice::new(name)
+                    .ok_or_else(|| FfiError::InvalidConfig("invalid prebuilt voice name".into()))
+            })
+            .transpose()?;
         let pipeline = config
             .pipeline
             .as_deref()
@@ -289,7 +297,7 @@ impl NativeAppEngine {
         };
 
         let session_cfg = SessionConfig {
-            voice_name: None,
+            voice_name,
             pipeline,
             system_prompt: config.system_prompt,
             terms_prompt: config.terms_prompt,

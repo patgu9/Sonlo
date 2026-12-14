@@ -159,6 +159,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let closing = notification.object as? NSWindow, closing === keyEditor {
             keyEditor = nil
         } else {
+            model.voicePreview.stop()
             model.cancelHotkeyRecording()
             keyEditor?.close()
         }

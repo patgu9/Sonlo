@@ -845,6 +845,7 @@ where
     let needs_tail_silence_flush =
         !config.mock_local && config.pipeline.requires_tail_silence_flush();
     let make_client_cfg = |lang: &str| AiClientConfig {
+        voice_name: config.voice_name.clone(),
         provider: config.provider,
         model: config.model_id.clone(),
         endpoint_url: config.endpoint_url.clone(),

@@ -2,6 +2,7 @@ import Carbon.HIToolbox
 import Foundation
 
 public struct PersistedSettings: Equatable, Sendable {
+    public var voices: [TranslationModel: GeminiVoice] = [:]
     public var enabledModels: Set<TranslationModel>
     public var defaultModel: TranslationModel?
     public var targetLanguage: String
@@ -37,6 +38,7 @@ public protocol SettingsStoring: Sendable {
 
 public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendable {
     private enum Keys {
+        static let voices = "sonlo.settings.voices"
         static let enabledModels = "sonlo.settings.enabledModels"
         static let defaultModel = "sonlo.settings.defaultModel"
         static let targetLanguage = "sonlo.settings.targetLanguage"
@@ -78,7 +80,7 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
         }
         let hideHUDWhenIdle = userDefaults.bool(forKey: Keys.hideHUDWhenIdle)
 
-        return PersistedSettings(
+        var settings = PersistedSettings(
             targetLanguage: targetLanguage,
             selectedInputDeviceName: selectedInputDeviceName,
             monitorSpeakers: monitorSpeakers,
@@ -88,9 +90,16 @@ public final class UserDefaultsSettingsStore: SettingsStoring, @unchecked Sendab
                 .compactMap(TranslationModel.init(rawValue:))),
             defaultModel: userDefaults.string(forKey: Keys.defaultModel).flatMap(TranslationModel.init(rawValue:))
         )
+        let saved = userDefaults.dictionary(forKey: Keys.voices) ?? [:]
+        for model in TranslationModel.allCases {
+            settings.voices[model] = (saved[model.rawValue] as? String).flatMap(GeminiVoice.init)
+        }
+        return settings
     }
 
     public func save(_ settings: PersistedSettings) {
+        let names = Dictionary(uniqueKeysWithValues: settings.voices.map { ($0.key.rawValue, $0.value.name) })
+        userDefaults.set(names, forKey: Keys.voices)
         let enabled = TranslationModel.allCases.filter(settings.enabledModels.contains)
         userDefaults.set(enabled.map(\.rawValue), forKey: Keys.enabledModels)
         userDefaults.set(settings.defaultModel?.rawValue, forKey: Keys.defaultModel)

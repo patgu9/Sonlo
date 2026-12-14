@@ -221,6 +221,10 @@ public final class AppModel {
         defaultModel = settings.defaultModel ?? .livePrompt
     }
 
+    var voicePage = VoicePageState()
+    public private(set) var geminiVoice: GeminiVoice?
+    public func setVoice(_ voice: GeminiVoice?) {}
+
     let voicePreview = VoicePreviewController()
     public private(set) var voices: [TranslationModel: GeminiVoice] = [:]
 

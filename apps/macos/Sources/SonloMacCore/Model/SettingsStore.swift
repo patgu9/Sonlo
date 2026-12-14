@@ -2,6 +2,7 @@ import Carbon.HIToolbox
 import Foundation
 
 public struct PersistedSettings: Equatable, Sendable {
+    public var geminiVoice: GeminiVoice?
     public var voices: [TranslationModel: GeminiVoice] = [:]
     public var enabledModels: Set<TranslationModel>
     public var defaultModel: TranslationModel?

@@ -19,7 +19,7 @@ DEFAULT_APP_BUNDLE="${DIST_DIR}/Sonlo.app"
 smoke_check_bundle() {
   local bundle_path="$1"
   local manifest_src="$2"
-  local smoke_tmp smoke_app bundled_manifest bundled_engine devices_out
+  local smoke_tmp smoke_app bundled_manifest bundled_engine
 
   if [[ ! -d "${bundle_path}" ]]; then
     echo "[sonlo-macos] ERROR: Packaged bundle not found at ${bundle_path}" >&2
@@ -54,21 +54,55 @@ smoke_check_bundle() {
       exit 1
     fi
 
-    devices_out="$(
-      cd "${smoke_tmp}" && \
-      printf '{"cmd":"devices"}\n' | env -u SONLO_DEVICE_MANIFEST_PATH "${bundled_engine}"
-    )"
-    python3 -c '
-import json, sys
+    cd "${smoke_tmp}"
+    env -u SONLO_DEVICE_MANIFEST_PATH python3 - "${bundled_engine}" <<'PYTHON'
+import json
+import signal
+import subprocess
+import sys
 
-lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
-if not lines:
-    sys.exit("empty output from packaged sonlo-engine devices query")
-payload = json.loads(lines[0])
-devices = payload.get("devices")
-if not isinstance(devices, dict) or devices.get("platform") != "mac_os":
-    sys.exit(f"unexpected devices payload: {payload!r}")
-' <<< "${devices_out}"
+
+def timeout(*_):
+    raise TimeoutError
+
+
+def query(helper, identifier, request, tag, seconds):
+    signal.alarm(seconds)
+    print(json.dumps({"id": identifier, "req": request}), file=helper.stdin, flush=True)
+    line = helper.stdout.readline(1_048_578)
+    if not line.endswith("\n") or len(line.encode("utf-8")) > 1_048_577:
+        raise ValueError
+    frame = json.loads(line)
+    if set(frame) != {"id", "reply"} or type(frame["id"]) is not int or frame["id"] != identifier:
+        raise ValueError
+    if set(frame["reply"]) != {tag}:
+        raise ValueError
+    return frame["reply"][tag]
+
+
+signal.signal(signal.SIGALRM, timeout)
+with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, encoding="utf-8") as helper:
+    try:
+        hello = query(helper, 1, {"cmd": "hello", "version": 1}, "hello", 3)
+        capabilities = hello["capabilities"]
+        if type(hello["version"]) is not int or hello["version"] != 1:
+            raise ValueError
+        if not isinstance(capabilities, list) or "devices" not in capabilities:
+            raise ValueError
+        devices = query(helper, 2, {"cmd": "devices"}, "devices", 10)
+        if not isinstance(devices, dict) or devices.get("platform") != "mac_os":
+            raise ValueError
+        helper.stdin.close()
+        if helper.wait(timeout=2):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        sys.exit("packaged sonlo-engine compatibility or devices check failed")
+    finally:
+        signal.alarm(0)
+        if helper.poll() is None:
+            helper.kill()
+PYTHON
   )
 }
 

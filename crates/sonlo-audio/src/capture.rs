@@ -453,7 +453,6 @@ fn publish_cpal_with<T: SizedSample>(
 
 #[derive(Default)]
 pub(crate) struct CaptureState {
-    // One snapshot preserves errors after the most recent success between actor ticks.
     progress: AtomicU64,
     gate: AtomicU64,
     pub(crate) input_callbacks: AtomicU64,
@@ -480,8 +479,6 @@ impl CaptureState {
         }
     }
 
-    // A close clears OPEN without revoking an in-flight writer's exclusive access.
-    // A stale ticket cannot claim the ring after a new generation opens.
     fn claim(&self, ticket: u64) -> bool {
         ticket & (OPEN | WRITING) == OPEN
             && self

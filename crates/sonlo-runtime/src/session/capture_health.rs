@@ -119,7 +119,6 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        // The worker waits on this channel and only sends nonblocking replies.
         drop(self.commands.take());
         #[cfg(test)]
         drop(self.requests.take());

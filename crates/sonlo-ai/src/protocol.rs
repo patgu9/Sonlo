@@ -604,7 +604,6 @@ pub fn parse_server_message(
 ) -> Result<Vec<TranslatorEvent>, serde_json::Error> {
     let v: Value = serde_json::from_str(raw_json)?;
     if let Some(error) = v.get("error") {
-        // Never send the remote message, credentials or diagnostic details to tracing.
         let unavailable = error.get("status").and_then(Value::as_str) == Some("UNAVAILABLE")
             && error
                 .get("code")

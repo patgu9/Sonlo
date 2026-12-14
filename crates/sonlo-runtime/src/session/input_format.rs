@@ -182,7 +182,6 @@ impl<S: MicCaptureSource> MicInput<S> {
         self.resampler.reset();
     }
 
-    /// A deferred press stays invalid even if the hardware switches back before release.
     pub(super) fn refresh(&mut self, held: bool) -> Result<bool, RuntimeError> {
         if held && self.phase == Phase::DeferredUntilRelease {
             return Ok(false);

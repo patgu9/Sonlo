@@ -46,7 +46,6 @@ impl<T: SessionTranslator> TurnSession<T> {
         if self.completion.is_none() {
             self.completion = Some(reason);
             if let (Some(voice), Some(stage)) = (&mut self.voice, stage) {
-                // Submission failures are terminal and observed by poll in this actor iteration.
                 let _ = voice.finish(stage);
             }
         }
@@ -197,7 +196,6 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                 t.elapsed() >= Duration::from_secs(if config.mock_local { 3 } else { 15 })
             });
 
-            // Mock sessions use the short deadline in place of live idle detection.
             let local_completion = config.mock_local
                 && absolute_timed_out
                 && turn.tail_end_turn_sent

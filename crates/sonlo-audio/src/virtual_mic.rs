@@ -204,8 +204,6 @@ fn push_translated(
 }
 
 // Keep the pipeline on its owning thread because `cpal::Stream` can be `!Send`.
-// The non-RT producers share the cutoff lock. A monitor batch must be fully
-// published before the speaker sees a new epoch, or discarded in its entirety.
 fn publish_monitor(
     publication: &Mutex<Option<StreamingMonoResampler>>,
     epoch: &AtomicU64,

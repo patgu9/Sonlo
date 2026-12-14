@@ -46,7 +46,6 @@ struct VoiceSettingsView: View {
                         HStack {
                             Button {
                                 selectVoice(row.id) {
-                                    // Centering the first section also restores the grouped form’s top inset.
                                     scroll.scrollTo("model", anchor: .center)
                                 }
                             } label: {

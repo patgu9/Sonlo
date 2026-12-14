@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 
-/// Access is serialized by the owning process handle's I/O queue.
 final class EnginePipeReader {
     let pipe = Pipe()
     private var source: DispatchSourceRead?

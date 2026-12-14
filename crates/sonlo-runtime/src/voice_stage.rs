@@ -122,7 +122,6 @@ impl VoiceStage {
 
 #[derive(Default)]
 pub(crate) struct VoiceTurn {
-    // Dropping the receivers invalidates queued work and in-flight results together.
     pending: VecDeque<Pending>,
     tx: Option<mpsc::Sender<Job>>,
     failed: bool,

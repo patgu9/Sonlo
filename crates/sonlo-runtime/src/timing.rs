@@ -114,7 +114,6 @@ impl TurnTimingTracker {
         window: Duration,
         emit: &mut impl FnMut(crate::SessionEvent),
     ) {
-        // Completed empty turns leave no chunk batch. FIFO generations still advance.
         self.0.retain(|&tg, timing| {
             if head.is_none_or(|first| tg < first) || cancelled == Some(tg) {
                 emit(crate::SessionEvent::PttTiming(timing.report(window)));

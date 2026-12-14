@@ -112,8 +112,6 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
         let mut completed = Vec::new();
         let translated = self.sm.safety_gate().output_mode() == OutputGateMode::Translated;
         if self.stage.is_some() && !translated {
-            // The newest turn can be waiting for language setup with no downlink yet.
-            // Clearing its empty slot would permanently reject its future audio.
             let pending = self.sm.pending_turn().map(|turn| turn.turn_gen);
             let mut keep = None;
             for turn in self.draining_turns.iter_mut().chain(&mut self.active_turn) {
@@ -160,7 +158,6 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                         Err(_) => {
                             turn.voice = None;
                             turn.dump_out_24k.clear();
-                            // The shared output can still hold valid audio from an earlier turn.
                             flush_turn_to_output(
                                 turn.turn_gen,
                                 PlaybackEnd::Cancel,

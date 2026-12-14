@@ -390,7 +390,6 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     private func readStdout(final: Bool) {
         stdout.drain(final: final, oversized: { diagnostics.count(\.oversizedStdout) }, deliver: receive)
         if !final && stdout.isClosed && !finished {
-            // An actual exit must reach recovery as termination, after the last buffered event.
             ioQueue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
                 guard let self, !exited, !finished, process.isRunning else { return }
                 if isQuery {

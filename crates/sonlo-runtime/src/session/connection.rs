@@ -19,7 +19,6 @@ pub(super) async fn startup_event<R>(
     startup_snapshot: &mut Option<crate::devices::DeviceSnapshot>,
 ) -> Result<StartupEvent<R>, super::RuntimeError> {
     loop {
-        // Check the queue again after the handshake resolves, before publishing or retrying.
         tokio::select! {
             biased;
             command = rx_cmd.recv() => return Ok(StartupEvent::Command(command)),
@@ -269,7 +268,6 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
         mut accumulate_conn_usage: impl FnMut(&T),
     ) {
         if let Some((idx, reason, backpressure)) = self.tail_fault.take() {
-            // No command or server event runs between detection and this cleanup.
             let tg = self.draining_turns[idx].turn_gen;
             if tg == self.sm.active_turn_gen() {
                 self.fault = Some((reason, backpressure));

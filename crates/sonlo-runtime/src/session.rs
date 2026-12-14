@@ -1050,7 +1050,6 @@ where
     let input_lost = false;
 
     let fault: Option<(String, bool)> = None;
-    // A failed next socket must not interrupt the current translation or its tail.
     let next_socket_loss: Option<String> = None;
     let apply_next_socket_loss = |sm: &mut CoreStateMachine,
                                   loss: &mut Option<String>,
@@ -1316,12 +1315,10 @@ where
                             accumulate_conn_usage(&client);
                         }
                     }
-                    // A recycled silent tap can still have its receiver attached to the old channel.
                     if let Some((cg, client, _)) = actor.ready_client.take() {
                         client.close_connection(cg);
                         accumulate_conn_usage(&client);
                     }
-                    // Detach every old receiver even if a later standby reuses its connection number.
                     (tx_srv, rx_srv) = mpsc::channel(512);
                     if let Some(cap) = actor.mic_capture.take().and_then(|mic| mic.source) {
                         last_capture_report = Some(cap.report(effective_aec_config));
@@ -1381,8 +1378,6 @@ where
                 }
                 actor.mic_capture = capture;
                 offline_reason = None;
-                // Observations take priority over commands. Keep queued releases and controls
-                // in order, but never start a new device with an earlier press.
                 stale_commands = rx_cmd.len() + pending.len();
                 actor.sm.handle_event(
                     CoreEvent::DeviceStatusUpdated(pf.clone()),
@@ -1753,7 +1748,6 @@ where
                                         client.close_connection(cg);
                                     }
                                 }
-                                // Retired event forwarders cannot target a reused standby generation.
                                 if let Some((cg, client, _)) = actor.ready_client.take() {
                                     accumulate_conn_usage(&client);
                                     client.close_connection(cg);
@@ -1994,7 +1988,6 @@ where
                 && actor.next_socket_loss.is_some()
                 && actor.ready_client.is_none()
             {
-                // Keep the translated tail open, but consume this hold without starting capture.
                 ptt_is_down = true;
                 actor.sm.set_physical_hotkey_pressed(true);
                 continue;

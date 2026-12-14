@@ -110,7 +110,7 @@ impl SessionTranslator for Peer {
 async fn exercise(language: &str, cancel: bool) {
     let config = SessionConfig {
         backup_pipeline: None,
-        offline_voice_policy: Default::default(),
+        offline_voice_policy: sonlo_core::OfflineVoicePolicy::Mute,
         provider: AiProviderKind::CustomLiveWs,
         voice_name: None,
         pipeline: TranslationPipeline::LiveTranslate,

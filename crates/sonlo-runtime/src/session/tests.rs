@@ -142,7 +142,7 @@ async fn buffered_playback(close_on_finish: bool) -> (Vec<i16>, bool) {
     };
     let report = tokio::time::timeout(
         Duration::from_secs(12),
-        run_actor(
+        Box::pin(run_actor(
             server::mock_session_config(url, Some(turns)),
             rx,
             on_event,
@@ -150,7 +150,7 @@ async fn buffered_playback(close_on_finish: bool) -> (Vec<i16>, bool) {
             AiLiveClient::connect_ready,
             Some(stage),
             (None, recording),
-        ),
+        )),
     )
     .await
     .expect("bounded session")

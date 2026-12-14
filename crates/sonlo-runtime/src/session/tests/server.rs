@@ -174,7 +174,7 @@ pub(super) fn mock_session_config(
 ) -> SessionConfig {
     SessionConfig {
         backup_pipeline: None,
-        offline_voice_policy: Default::default(),
+        offline_voice_policy: sonlo_core::OfflineVoicePolicy::Mute,
         provider: AiProviderKind::CustomLiveWs,
         voice_name: None,
         pipeline: TranslationPipeline::LiveTranslate,

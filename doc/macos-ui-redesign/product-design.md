@@ -20,7 +20,7 @@
 When a Sonlo macOS user opens the app to set up or join a live multilingual meeting, the interface presents four sidebar tabs (`总览`, `音频与语言`, `接口与密钥`, `权限与设备`) built from hand-styled bordered cards, fixed-size text, and repeated status controls. Daily meeting actions live behind a plain text menu bar dropdown that truncates errors and hides hotkey and monitoring controls, while the floating HUD stays locked to a fixed `380x112` box that clutters the screen when idle and clips multi-line captions. First-time setup also diverges by entry point: starting from the menu bar redirects to the missing setup page, while starting from the overview card only flashes an error banner.
 
 - **Evidence.** Direct inspection of the current macOS UI and model code at commit `bae68e9`. User reported that the current UI feels generic and sloppy and requested a full UI and user-flow review and redesign.
-- **Voice selection.** At `bad1bfc`, a user who wants the same voice after a model switch must select it twice. The supplied screenshot shows two key menus for one credential. The key status starts well to the right of the model names. The user wants one voice choice across both models. The names in the screenshot illustrate the layout only.
+- **Voice selection.** At `bad1bfc`, a user who wants the same voice after a model switch must select it twice. The supplied screenshot shows two key menus for one credential. The key status starts well to the right of the model names. The user expects the active model to determine the available voices. Both Gemini models share one choice. The names in the screenshot illustrate the layout only.
 - **Constraints.**
   - macOS 14.0 minimum compatibility with zero third-party frameworks.
   - Quiet menu-bar-only launch must never open a window, request microphone permission, or capture audio at startup.
@@ -38,7 +38,7 @@ Adopt the three-surface native macOS architecture:
 
 1. Use a minimalist native macOS `NSMenu` dropdown (`NSStatusItem.menu`) with native macOS 14 section headers, SF Symbols, and a 3-group action-first structure: live session status & start/stop toggle (plus conditional attention items), active translation configuration (`翻译至<语言>` `>`, `翻译服务：<模型>` `>`, `麦克风：<设备>` `>`), and app actions (`打开 Sonlo… ⌘,`, `检查更新…` mocked placeholder in v1, `退出 Sonlo ⌘Q`).
 2. Keep the native macOS sidebar Settings window (`通用`, `音频`, `模型`, `音色选择`) using standard grouped forms for all infrequent configuration, switches (`扬声器监听`, `待机时隐藏悬浮窗`), full language search, virtual mic setup, and Keychain API key management.
-   Choose the translation model on **模型**. Choose the voice source and voice on **音色选择**. One selection applies to both Gemini models.
+   Choose the translation model on **模型** or in the menu bar. **音色选择** lists only the voices that model supports. Both Gemini models share the Gemini catalog and the saved choice.
 3. Keep the hybrid adaptive Floating HUD that shrinks to a slim single-row pill when idle (with an optional hide-when-idle toggle in Settings) and expands cleanly to fit live bilingual captions.
 
 Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline toggles and multi-line cards from the menu bar, trading in-place switch density for native macOS appearance, zero focus/dismissal lifecycle bugs, and direct input-microphone switching via native cascading submenus.
@@ -52,7 +52,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 5. **Starting a session.** Once all three prerequisites pass, clicking **启动翻译会话** starts the `sonlo-engine` session without opening Settings (`F1`). The menu bar icon reflects active status, and the Floating HUD enters its idle compact pill state (unless the user enabled hide-when-idle) (`F3`).
 6. **Speaking and live captions.** While in a meeting app, the user holds the PTT hotkey. The Floating HUD expands without stealing focus to show live speaking status, original speech, and translated text sized to fit the text (`F3`, `SC4`). When the user releases the hotkey and the turn finishes, the caption remains readable for the hold window and then collapses back to the compact pill (or hides if hide-when-idle is enabled).
 7. **Mid-session changes and recovery.** Switching target language from the menu bar language submenu while idle restarts the active session cleanly; switching while holding PTT is rejected with a notice (`F1`). Switching input microphone from the menu bar microphone submenu (or toggling speaker monitoring in Settings) during an active session surfaces an actionable **重启会话以生效** menu item (`F1`, `F2`). If the network degrades, the Floating HUD displays a warning and the menu surfaces a concise alert item routing to Settings (`F1`, `F3`). Screen lock, system sleep, user switch, or quitting (`⌘Q`) stops and mutes the session immediately and hides the HUD (`F1`, `F3`, `SC1`).
-8. **Voice selection.** Open **音色选择** to see the saved choice. Browse **Gemini 原生**, play a sample, then select a name. If the list fails, retry or choose **跟随模型默认**. The next session uses the saved choice (`F5`, `SC7`).
+8. **Voice selection.** Open **音色选择**. Check the current model and saved choice. Preview a voice from the list, then select its name. If the list fails, retry or choose **跟随模型默认**. The next session uses the saved choice (`F5`, `SC7`).
 
 ### Scope
 
@@ -99,7 +99,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | SC4 | Pre-ship | Floating HUD never steals focus, renders distinct `Hidden`, `CompactPill`, `LiveCaption`, and degraded-warning states, and resizes dynamically without clipping 2-line input and 3-line output transcripts. | Automated HUD state and visibility tests plus live visual layout check across short and long bilingual captions. |
 | SC5 | Pre-ship | All macOS surfaces pass native HIG, Light and Dark appearance, Dynamic Type, Reduce Motion, VoiceOver accessibility, and modern SwiftUI engineering review checks. | Independent review against project SwiftUI guidelines and live visual verification. |
 | SC6 | Pre-ship | A valid shortcut takes one click and one key sequence. Canceling or trying an unauthorized Fn leaves the saved shortcut and active session intact. | Test with and without access, then check focus changes and the return from System Settings on macOS. |
-| SC7 | Pre-ship | Both Gemini models honor the same saved voice policy. Preview changes no setting. Each new session uses the selected name or leaves the sound to the model. | Check migration, relaunch, captured session starts, request counts, and interrupted playback. |
+| SC7 | Pre-ship | The current model determines the list. Both Gemini models share one choice. Preview changes no setting. Each new session uses the selected name or leaves the sound to the model. | Check migration, relaunch, captured session starts, request counts, and interrupted playback. |
 
 ## Requirements
 
@@ -288,15 +288,15 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 
 #### User story
 
-> To keep my chosen voice when I change translation models, as a Sonlo user, I want to choose a voice source and hear samples before I select a voice.
+> To hear what my translation model can produce, as a Sonlo user, I want to preview and choose a compatible voice without selecting the model again.
 
 **Related success criteria.** `SC3`, `SC5`, `SC7`.
 
 #### Rules
 
-- **F5-AC1.** Show the saved choice and when it takes effect on **音色选择**. **跟随模型默认** lets each model use its own default. **Gemini 原生** opens the Google catalog. Browsing keeps the saved choice. Leave the translation model and its enable switch unchanged.
+- **F5-AC1.** On **音色选择**, show the current translation model as read-only text. Display the saved choice and when it takes effect. Put **跟随模型默认** first, followed by compatible voices. Both Gemini models offer only Gemini native voices. Omit model and source pickers. When the menu changes the model, stop any sample and update the page. Keep a compatible selection. Discard late results for a previous model.
 - **F5-AC2.** On first upgrade, adopt the old default translation model's valid explicit voice. If that model used its default, its choice is invalid, or no model was selected, follow the model default. Preserve both old records. Never import them again after migration or reset.
-- **F5-AC3.** Fetch the catalog only on a request to browse Gemini voices or retry. Use the stored Google key. If the key is missing, offer **前往模型** and send no request. Keep the saved choice visible and allow reset when the list is unavailable. Offer retry for an empty list or a failed request.
+- **F5-AC3.** Load the Google catalog when the user opens **音色选择** with a configured Gemini model or retries. Other pages and session startup make no catalog request. Use the stored Google key. Without a model or key, show **前往模型** and send no request. Keep the saved choice visible and allow reset when the list is unavailable. Offer retry for an empty list or failed request.
 - **F5-AC4.** Download a public sample only on **试听**. Play at most one sample at a time. Send no key or microphone audio with the sample request. Stop playback and cancel pending playback on stop, selection, page exit, window close or PTT. Block preview while PTT is held. Show an accessible play or stop action with the voice name. Allow retry after a failure.
 - **F5-AC5.** Selecting a voice name or **跟随模型默认** saves the choice immediately. Keep any current session running. Apply the choice at the next session start for either Gemini model. Only a named choice overrides the voice of a compatible model. Explain that samples illustrate the sound and can differ from live speech.
 
@@ -304,17 +304,19 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 
 | ID | Covers | Given | When | Then |
 | -- | ------ | ----- | ---- | ---- |
-| F5-E1 | F5-AC1, F5-AC3 | Fresh settings | Open **模型**, then **音色选择** | The choice is **跟随模型默认**. No catalog or sample request leaves the app. |
+| F5-E1 | F5-AC1, F5-AC3 | Gemini Live selected, key stored, no voice selected | Open **模型**, then **音色选择** | Only the second page requests the list. It shows Gemini Live, **跟随模型默认** and Gemini voices. No source picker or sample download appears. |
 | F5-E2 | F5-AC2, F5-AC5 | Both models previously used default | Upgrade, then start each model | Both use their own default. Neither receives a named voice. |
 | F5-E3 | F5-AC2 | Live used Sadaltager. Live Translate used default. | Upgrade with Live Translate selected, then switch to Live | Both follow the model default. Both legacy records stay intact. |
 | F5-E4 | F5-AC2, F5-AC5 | Live used Kore and Live Translate used Puck. Live was selected. | Upgrade, switch to Live Translate, reset, then relaunch twice | Both first use Kore. Both follow the model default after reset. The old choices stay intact. |
 | F5-E5 | F5-AC2 | A missing default model or invalid old choice | Upgrade | Sonlo follows the model default. |
-| F5-E6 | F5-AC1, F5-AC3 | No key | Browse Gemini voices, open **前往模型**, add a key and browse again | Only the second attempt requests the catalog. No sample downloads. |
+| F5-E6 | F5-AC1, F5-AC3 | No model or no key | Open **音色选择**, use **前往模型**, configure Gemini and return | Only the second attempt requests the catalog. No sample downloads. |
 | F5-E7 | F5-AC3, F5-AC5 | Kore saved | Browse offline or receive an empty list, then retry online | Kore remains selected. Reset works offline. Retry can load the list. |
 | F5-E8 | F5-AC4 | Kore saved | Play Puck, then another sample, then stop | Only the latest sample can play. Late responses stay silent. Kore remains selected. |
 | F5-E9 | F5-AC4 | A sample is loading or playing | Leave the page, close the window or hold PTT in separate trials | Playback stops. PTT blocks another preview until release. |
 | F5-E10 | F5-AC4 | The sample fails | Press play again | A fresh download can play. The voice choice stays unchanged. |
 | F5-E11 | F5-AC1, F5-AC4, F5-AC5 | Live running with its default voice | Preview Puck and select Kore, then start each model | The preview stops. Live continues without a restart. Both new sessions request Kore. |
+| F5-E12 | F5-AC1, F5-AC4 | Kore selected, Puck previewing on Live | Switch to Live Translate in the menu | The model label changes, Puck stops, and Kore stays selected. The page lists only Gemini voices. |
+| F5-E13 | F5-AC1, F5-AC3 | The Live list is loading | Change models in the menu and let the old request finish late | A late error or result cannot overwrite the current list. |
 
 #### Preview transitions
 
@@ -324,6 +326,6 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | Loading | Current download succeeds | Play that sample. |
 | Loading or playing | Failure | Show a retry hint. |
 | Loading or playing | Play another sample | Cancel the first and load the second. Ignore stale callbacks. |
-| Loading or playing | Stop, select, leave, close or press PTT | Return to idle. Discard late results. |
+| Loading or playing | Stop, select, switch models, leave, close or press PTT | Return to idle. Discard late results. |
 | Playing | Playback ends | Return to idle. |
 | Idle | Play while holding PTT | Stay idle and explain how to resume. |

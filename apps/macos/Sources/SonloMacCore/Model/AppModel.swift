@@ -90,8 +90,7 @@ public final class AppModel {
     }
 
     private var globalTargetLanguage: String
-    private var activeMeetingLanguage: String?
-    public var targetLanguage: String { activeMeetingLanguage ?? globalTargetLanguage }
+    public var targetLanguage: String { activeMeeting?.targetLanguage ?? globalTargetLanguage }
     public private(set) var inputDeviceSelection: InputDeviceSelection
     public var selectedInputDeviceName: String? { inputDeviceSelection.name }
     private var explicitInputName: String?
@@ -534,13 +533,13 @@ public final class AppModel {
 
     public func setTargetLanguage(_ code: String) {
         guard let normalized = LanguageCatalog.normalize(code) else { return }
-        guard normalized != globalTargetLanguage || activeMeetingLanguage != nil else { return }
+        guard normalized != globalTargetLanguage || activeMeeting != nil else { return }
         if hotkeyHeld {
             lastNoticeMessage = nil
             lastErrorMessage = Self.holdLanguageChangeBlockedMessage
             return
         }
-        if supportsLiveLanguage, activeMeetingLanguage == nil, let session = activeSession {
+        if supportsLiveLanguage, activeMeeting == nil, let session = activeSession {
             guard pendingLanguage == nil else { return }
             guard transportState == .ready else {
                 lastErrorMessage = "会话尚未就绪，请等播报结束后再切换语言。"
@@ -1031,7 +1030,6 @@ public final class AppModel {
                     self?.handleSessionNotification(sessionID: sessionID, notification: notification)
                 }
             }
-            activeMeetingLanguage = meeting?.targetLanguage
             activeSession = handle
             activeMeeting = meeting
             phase = .connecting(launch)
@@ -1305,7 +1303,6 @@ public final class AppModel {
 
     private func resetSessionState() {
         isHotkeyHeld = false
-        activeMeetingLanguage = nil
         activeMeeting = nil
         pendingMeetingAppID = nil
         clearAttempt()
@@ -1345,10 +1342,11 @@ public final class AppModel {
                 stopUnconfirmedSwitch()
                 return
             }
-            if exitCode != 0 {
-                lastErrorMessage = "翻译引擎意外退出（状态码：\(exitCode)），正在尝试恢复。"
-            }
             recoverAfterInterruption(timedOut: false)
+            if exitCode != 0 {
+                let action = isSessionRunning ? "正在尝试恢复。" : "多次恢复失败，请重新启动会话。"
+                lastErrorMessage = "翻译引擎意外退出（状态码：\(exitCode)），\(action)"
+            }
         }
     }
 
@@ -1399,11 +1397,6 @@ public final class AppModel {
         }
     }
 
-    private func receiveMeetingLanguage(_ code: String) {
-        guard activeMeeting != nil, let normalized = LanguageCatalog.normalize(code) else { return }
-        activeMeetingLanguage = normalized
-    }
-
     private func handleAppEvent(_ event: FfiAppEvent) {
         switch event {
         case let .languageSwitchResult(id, target, status, throughTurn):
@@ -1414,7 +1407,6 @@ public final class AppModel {
                   let language = LanguageCatalog.normalize(targetLang) else { return }
             recoveryTimerScheduler.cancel()
             supportsLiveLanguage = liveLanguageEnabled && liveLanguage
-            receiveMeetingLanguage(language)
             let confirmed = ConfirmedSession(targetLanguage: language, configuration: configuration)
             phase = .running(launch, confirmed, pendingLanguage: nil)
             activeRouteSummary = route
@@ -1424,7 +1416,7 @@ public final class AppModel {
                 statusLabel = TransportState.ready.canonicalLabel
             }
 
-        case let .stateChanged(state, stateLabel, targetLang):
+        case let .stateChanged(state, stateLabel, _):
             let previousState = transportState
             transportState = state
             switch state {
@@ -1445,7 +1437,6 @@ public final class AppModel {
             default:
                 statusLabel = stateLabel.isEmpty ? state.canonicalLabel : stateLabel
             }
-            receiveMeetingLanguage(targetLang)
             if case .connecting = phase, retryCount > 0 {
                 transportState = .connecting
                 statusLabel = "正在恢复翻译会话…"
@@ -1460,7 +1451,6 @@ public final class AppModel {
 
         case let .languageChanged(targetLang, ready):
             guard !supportsLiveLanguage else { return }
-            if ready { receiveMeetingLanguage(targetLang) }
             guard case let .running(launch, confirmed, pending) = phase,
                   let language = LanguageCatalog.normalize(targetLang) else { return }
             if !ready {

@@ -12,6 +12,29 @@ struct MeetingPromptTests {
     private let keys = FakeHotkeyController()
     private let lifecycle = FakeLifecycleMonitor()
 
+    private let timer = FakeLingerTimerScheduler()
+    private let activity = Activity()
+
+    private final class Activity {
+        var time = ContinuousClock.now
+        var snapshot: MeetingSnapshot? = [11: MeetingActivity(input: true, output: true)]
+        var reads = 0
+    }
+
+    private func makeMonitor() -> MeetingCandidateMonitor {
+        MeetingCandidateMonitor(activity: { [activity] in
+            activity.reads += 1
+            return activity.snapshot
+        }, now: { [activity] in activity.time }, scheduler: timer)
+    }
+
+    private func advance(_ ticks: Int) {
+        for _ in 0..<ticks {
+            activity.time += .seconds(2)
+            timer.fire()
+        }
+    }
+
     private func makeApp(key: String? = "fixture") -> AppCoordinator {
         _ = NSApplication.shared
         fn.authorized = true
@@ -38,6 +61,94 @@ struct MeetingPromptTests {
         let action = try #require(views.compactMap { $0 as? NSButton }.first { $0.title == title })
         #expect(!action.isHiddenOrHasHiddenAncestor && !action.visibleRect.isEmpty)
         return action
+    }
+
+    @Test func cancelledSampleCannotReadAfterRestart() throws {
+        let monitor = makeMonitor()
+        var events: [MeetingCandidateState] = []
+        monitor.start { events.append($0) }
+        let stale = try #require(timer.pendingAction)
+        monitor.stop()
+        monitor.start { events.append($0) }
+        defer { monitor.stop() }
+        activity.snapshot = nil
+        stale()
+        #expect(activity.reads == 2 && events == [.inactive, .inactive])
+        advance(1)
+        #expect(events == [.inactive, .inactive, .unknown])
+    }
+
+    @Test func observationFollowsOptInAndRejectsStaleSamples() throws {
+        defer { defaults.cleanup() }
+        let app = makeApp()
+        let oldMenu = NSApp.mainMenu
+        let oldWindows = NSApp.windowsMenu
+        defer { NSApp.mainMenu = oldMenu; NSApp.windowsMenu = oldWindows }
+        app.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer { app.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
+        advance(6)
+        #expect(activity.reads == 0 && !timer.hasPendingTimer)
+        app.model.meetingPromptEnabled = true
+        advance(4)
+        #expect(app.meetingPanel == nil)
+        advance(1)
+        let original = try #require(app.meetingPanel)
+        let start = try button(original)
+        app.model.meetingPromptEnabled = true
+        advance(6)
+        #expect(app.meetingPanel === original)
+        activity.snapshot = nil
+        advance(1)
+        #expect(!original.isVisible && app.meetingPanel == nil)
+        activity.snapshot = [11: MeetingActivity(input: true, output: true)]
+        advance(5)
+        #expect(app.meetingPanel == nil)
+        advance(1)
+        let recovered = try #require(app.meetingPanel)
+        start.performClick(nil)
+        #expect(app.meetingPanel === recovered)
+        activity.snapshot = [:]
+        advance(1)
+        #expect(!recovered.isVisible && app.meetingPanel == nil)
+        activity.snapshot = [11: MeetingActivity(input: true, output: true)]
+        advance(6)
+        let stale = try #require(timer.pendingAction)
+        let oldStart = try button(app.meetingPanel)
+        app.model.meetingPromptEnabled = false
+        let reads = activity.reads
+        stale()
+        #expect(activity.reads == reads && !timer.hasPendingTimer && app.meetingPanel == nil)
+        app.model.meetingPromptEnabled = true
+        stale()
+        #expect(activity.reads == reads + 1)
+        advance(4)
+        #expect(app.meetingPanel == nil)
+        advance(1)
+        let replacement = try #require(app.meetingPanel)
+        oldStart.performClick(nil)
+        #expect(app.meetingPanel === replacement)
+        lifecycle.emit(.appWillTerminate)
+        #expect(app.meetingPanel == nil && !timer.hasPendingTimer)
+        #expect(engine.sessions.isEmpty && microphone.requestCallCount == 0)
+    }
+
+    @Test func savedOptInStartsAtLaunchAndStopsAtTermination() throws {
+        defer { defaults.cleanup() }
+        makeApp().model.meetingPromptEnabled = true
+        let app = makeApp()
+        let oldMenu = NSApp.mainMenu
+        let oldWindows = NSApp.windowsMenu
+        defer { NSApp.mainMenu = oldMenu; NSApp.windowsMenu = oldWindows }
+        app.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        advance(5)
+        #expect(app.meetingPanel != nil && timer.hasPendingTimer)
+        app.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        let reads = activity.reads
+        app.model.meetingPromptEnabled = false
+        app.model.meetingPromptEnabled = true
+        advance(6)
+        #expect(activity.reads == reads && !timer.hasPendingTimer && app.meetingPanel == nil)
+        #expect(engine.sessions.isEmpty && microphone.requestCallCount == 0)
     }
 
     @Test func optInPersistsAndIgnoredEntriesStayDismissed() throws {

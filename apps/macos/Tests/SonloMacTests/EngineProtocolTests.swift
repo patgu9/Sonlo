@@ -577,7 +577,7 @@ struct EngineProtocolTests {
         defer { helper.cleanup() }
         let client = helper.client("os.close(1)\ntime.sleep(5)")
         let start = ContinuousClock.now
-        await #expect(throws: EngineTransportError.deviceQueryFailed("engine_protocol_error")) { try await client.queryDevices() }
+        await #expect(throws: EngineTransportError.unexpectedEOF) { try await client.queryDevices() }
         #expect(start.duration(to: .now) < .seconds(2))
         try helper.expectReaped()
     }
@@ -999,7 +999,7 @@ struct EngineDiagnosticsTests {
             arguments: ["-u", "-c", script],
             now: { ticks.withLock { ($0.isEmpty ? 0 : $0.removeFirst()) * 1_000_000 } })
         for _ in 0..<3 {
-            await #expect(throws: EngineTransportError.deviceQueryFailed("engine_protocol_error")) { try await client.queryDevices() }
+            await #expect(throws: EngineTransportError.unexpectedEOF) { try await client.queryDevices() }
         }
         let collector = NotificationCollector()
         let session = try client.startSession(configuration: config) { _, item in collector.collectAfterReady(item) }

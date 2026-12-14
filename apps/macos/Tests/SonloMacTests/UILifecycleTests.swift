@@ -1858,7 +1858,7 @@ extension UILifecycleTests {
                 GeometryReader { geometry in
                     let frames = anchors.mapValues { geometry[$0] }
                     Color.clear.allowsHitTesting(false)
-                        .onChange(of: frames, initial: true) { [weak self] _, value in self?.bounds = value }
+                        .onChange(of: frames, initial: true) { _, value in self.bounds = value }
                 }
             }
             let host = NSHostingView(rootView: content)
@@ -2179,5 +2179,69 @@ extension UILifecycleTests {
         ephemeral.defaults.set("unknown", forKey: "sonlo.settings.defaultModel")
         #expect(reload().enabledModels == [.livePrompt, .liveTranslate])
         #expect(reload().defaultModel == .livePrompt)
+    }
+
+    @MainActor
+    @Test func sharedVoiceScrollChangesOnlyOnSelection() async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let names = (97...116).map { "Voice" + String(UnicodeScalar($0)!) } + ["Zephyr"]
+        let data = try JSONSerialization.data(withJSONObject: ["voices": names.map {
+            ["type": "prebuilt", "id": $0.lowercased(), "display_name": $0]
+        }])
+        let preview = VoicePreviewController(request: { _ in Data() }, play: { _, _ in {} })
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in data }, preview: preview)
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close() }
+        let measured = try ControlFrames(window)
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await waitForCondition { model.voicePage.entries.count == names.count }
+        await layout(window)
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = scrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+        let root = try #require(window.contentView)
+        let scroll = try #require(scrollView(in: root))
+        let document = try #require(scroll.documentView)
+        let top = scroll.documentVisibleRect.minY
+        document.scroll(NSPoint(x: 0, y: document.bounds.height - scroll.documentVisibleRect.height))
+        await layout(window)
+        let bottom = scroll.documentVisibleRect.minY
+        try #require(bottom > top)
+        func click(_ name: String) throws {
+            let frame = try #require(measured.bounds[name])
+            let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
+            try #require(root.bounds.contains(point))
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+                window.sendEvent(event)
+            }
+        }
+        try click("试听 Zephyr")
+        await layout(window)
+        #expect(preview.active?.name == "Zephyr")
+        #expect(model.geminiVoice == nil && scroll.documentVisibleRect.minY == bottom)
+        try click("Zephyr")
+        await layout(window)
+        #expect(preview.active == nil && model.geminiVoice?.name == "Zephyr")
+        #expect(abs(scroll.documentVisibleRect.minY - top) <= 1, "top \(top), current \(scroll.documentVisibleRect.minY), bottom \(bottom)")
+        let first = try #require(measured.bounds["默认音色"])
+        let second = try #require(measured.bounds["Zephyr"])
+        let third = try #require(measured.bounds["Voicea"])
+        #expect(first.midY < second.midY && second.midY < third.midY)
+        try click("默认音色")
+        await layout(window)
+        #expect(model.geminiVoice == nil)
+        #expect(try #require(measured.bounds["Voicea"]).midY == second.midY)
     }
 }

@@ -46,8 +46,10 @@ struct MeetingPromptTests {
             hotkeyConflictChecker: FakeHotkeyConflictChecker(), modifierPermissionProvider: fn,
             engineClient: engine
         )
-        return AppCoordinator(model: model, lifecycleMonitor: lifecycle,
-                              activateApplication: {}, installStatusItemOnLaunch: false)
+        let app = AppCoordinator(model: model, lifecycleMonitor: lifecycle,
+                                 activateApplication: {}, installStatusItemOnLaunch: false)
+        app.meetingMonitor = makeMonitor()
+        return app
     }
 
     private func button(_ panel: NSPanel?, _ title: String = "开启翻译") throws -> NSButton {

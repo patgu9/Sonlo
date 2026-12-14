@@ -38,10 +38,12 @@ public final class AppModel {
     var meetingPromptEnabled: Bool {
         didSet {
             if !meetingPromptEnabled { pendingMeeting = nil }
+            if oldValue != meetingPromptEnabled { onMeetingPromptEnabledChange?(meetingPromptEnabled) }
             persistSettings()
         }
     }
 
+    @ObservationIgnored var onMeetingPromptEnabledChange: ((Bool) -> Void)?
     @ObservationIgnored var onMeetingPromptChange: ((UInt64?) -> Void)?
     @ObservationIgnored private var lastMeetingEntry: UInt64?
     @ObservationIgnored private var meetingBlocks: Set<SystemSafetyEvent> = []

@@ -1623,9 +1623,13 @@ where
                     SessionCommand::Stop => {
                         break;
                     }
-                    SessionCommand::ToggleInputMode if held => continue,
                     SessionCommand::ToggleInputMode => {
-                        if blocked { continue; }
+                        if blocked && key_zero_deadline.is_none()
+                            && !(sm.requires_key_zero_before_rearm() && last_space_key_at.is_none()
+                                && (!ptt_is_down || sm.state() == TransportState::OfflineMuted))
+                        {
+                            continue;
+                        }
                         input_mode = match input_mode {
                             PttInputMode::Hold => PttInputMode::Toggle,
                             PttInputMode::Toggle => PttInputMode::Hold,
@@ -1827,6 +1831,7 @@ where
                         preconnect_failures = 0;
                         next_preconnect_at = None;
                         if sm.standby_conn_gen() == Some(ready.conn_gen) {
+                            let recovering = matches!(sm.state(), TransportState::OfflineMuted | TransportState::PassthroughIdle);
                             let promo_actions = sm.handle_event(
                                 CoreEvent::StandbySetupComplete {
                                     conn_gen: ready.conn_gen,
@@ -1841,6 +1846,9 @@ where
                             }
                             if promo_actions.iter().any(|a| matches!(a, CoreAction::StateChanged(_))) {
                                 state_transitions.push(sm.state().canonical_label().to_string());
+                                if recovering && sm.state() == TransportState::Ready {
+                                    on_event(SessionEvent::ConnectionRecovered { state: sm.state() });
+                                }
                                 on_event(SessionEvent::LanguageReady {
                                     target_lang: current_lang.clone(),
                                     state: sm.state(),

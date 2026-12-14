@@ -1042,7 +1042,14 @@ where
                 let selected = select_qualified_physical_mic(
                     &qualified,
                     Some(selector.as_ref().unwrap_or(&MicSelector::SystemDefault)),
-                )?;
+                )
+                .map_err(|error| {
+                    if follow_default {
+                        RuntimeError::Audio(error.to_string())
+                    } else {
+                        RuntimeError::Core(error)
+                    }
+                })?;
                 binding = if follow_default {
                     InputBinding::Default
                 } else {

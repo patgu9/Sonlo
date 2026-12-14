@@ -46,7 +46,7 @@ struct GeneralSettingsView: View {
             Section {
                 Toggle("会议开始时提示开启翻译", isOn: $model.meetingPromptEnabled)
             } footer: {
-                Text("尚未接入会议检测器。开启后暂时不会收到真实会议提示。")
+                Text("检测到 Zoom 或 Teams 持续使用麦克风和扬声器时提醒你。Sonlo 不读取会议内容，也不会自动开启翻译。")
             }
 
             Section {

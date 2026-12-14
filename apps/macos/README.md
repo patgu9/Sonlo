@@ -4,12 +4,15 @@ GPL-3.0-only native macOS menu bar app built with **SwiftPM + SwiftUI + AppKit**
 
 ## Meeting prompt integration
 
-**通用 → 会议开始时提示开启翻译** defaults to off. No meeting detector is connected.
-A future detector must call the internal `AppModel.handleMeetingEvent(_:)` on the main actor after coordinator setup.
-Use `.entered(generation)` with a strictly increasing `UInt64` per process for each entry, including re-entry.
-Reuse that generation for duplicates and the matching `.left(generation)`. Blocked entries are consumed.
-Leaving dismisses the matching prompt and keeps any running session. Only **开启翻译** checks setup and
-starts translation. Release a held shortcut and press it again to speak.
+**通用 → 会议开始时提示开启翻译** defaults to off. When enabled, Sonlo checks local audio activity flags for Zoom and Teams every two seconds. Ten seconds of simultaneous input and output in the same process can trigger a prompt. This check does not read audio or prove that you joined a meeting. An extended microphone test can trigger a prompt, and clients that use separate audio processes may go undetected.
+
+Only **开启翻译** checks setup and starts translation. Leaving dismisses the prompt and keeps any running session. Turning the setting off stops observation. Meeting language and voice preferences apply when you select the app for the next session.
+
+## When the connection fails
+
+Sonlo mutes the virtual microphone by default. To allow untranslated speech during an outage, stop the session and turn on **音频 → 断线后允许原声直通**. You must release the shortcut and press it again before anyone can hear your voice.
+
+**模型 → 备用模型** is off by default. If enabled, Sonlo can try another enabled model once after a temporary failure during initial setup. Both models use the same key and voice. The second attempt can incur charges. Sonlo does not repeat a spoken turn on the backup model.
 
 ## Highlights
 
@@ -52,7 +55,7 @@ One `Process` per session (plus a short-lived process for device discovery), com
 4. Give each command a new increasing positive ID. For example, `{"id":3,"req":{"cmd":"down"}}`
    receives `{"id":3,"reply":{"ok":{}}}`. Send `up`, `lock` or `stop` without waiting for prior acknowledgements.
    During launch only a still-held shortcut triggers capture. Lock or stop cancels negotiation.
-   After start, close stdin after the shutdown command and allow 2 seconds for exit.
+   Close stdin after shutdown. Allow 2 seconds for a lock and 3 seconds for a stop, or 1 second for a stop while the start reply is pending.
 
 Each local request after hello has a 10-second deadline. Ignore unknown and completed IDs.
 A matching `reply.failure` contains a safe code. Malformed frames or premature EOF end the attempt.

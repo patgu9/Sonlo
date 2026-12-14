@@ -48,7 +48,11 @@ struct APIKeySettingsView: View {
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(option.title).fontWeight(.medium)
-                Text("Google").font(.footnote).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text("Google").foregroundStyle(.secondary)
+                    VoiceChooser(model: model, option: option)
+                }
+                .font(.footnote)
             }
             Spacer()
             if isDefault {

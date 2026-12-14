@@ -16,7 +16,7 @@ struct EngineExchange {
     private var held: EngineCommand?
     private var early: [Action] = []
     private var earlyBytes = 0
-    private var started = false
+    private(set) var started = false
     private var stopped = false
 
     var deadline: TimeInterval? { pending.values.map(\.deadline).min() }

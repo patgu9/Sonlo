@@ -287,7 +287,8 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
                 try write(EngineFrame.request(command, id: id))
                 if command == .stop || command == .lock {
                     closeStdin()
-                    retainForShutdown(timeout: command == .lock ? 2 : 3)
+                    let stopTimeout = exchange.started ? 3 : 1
+                    retainForShutdown(timeout: command == .lock ? 2 : stopTimeout)
                 } else if isQuery {
                     closeStdin()
                 }

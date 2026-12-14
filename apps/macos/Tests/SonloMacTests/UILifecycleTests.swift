@@ -1839,6 +1839,38 @@ extension UILifecycleTests {
     }
 
     @MainActor
+    @Test func voiceControlsAtMinimumWidth() async throws {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel(apiKey: nil)
+        defer { ephemeral.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .apiKey)
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 700, height: 460))
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform { continuation.resume() }
+        }
+        #expect(window.contentMinSize.width == 700)
+        var visited = Set<ObjectIdentifier>()
+        var labels = Set<String>()
+        func collect(_ element: any NSAccessibilityProtocol) {
+            guard visited.insert(ObjectIdentifier(element)).inserted else { return }
+            if element.accessibilityRole() == .button, element.accessibilityFrame().width > 0 {
+                if let label = element.accessibilityLabel() { labels.insert(label) }
+                if let title = element.accessibilityTitle() { labels.insert(title) }
+            }
+            for child in (element as? NSView)?.subviews ?? [] { collect(child) }
+            for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                collect(child)
+            }
+        }
+        collect(try #require(window.contentView))
+        #expect(labels.contains("Gemini Live 音色"))
+        #expect(labels.contains("Gemini Live Translate 音色"))
+    }
+
+    @MainActor
     @Test func voicePersistenceAndNextSession() async throws {
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup(); model.stopSession() }

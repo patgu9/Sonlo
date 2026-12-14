@@ -1,6 +1,6 @@
 # Product design: Sonlo macOS UI and user flow redesign
 
-- Status: Draft
+- Status: Agreed
 - Mode: Builder
 - Date: 2026-12-15
 

@@ -2356,11 +2356,16 @@ where
                         t.elapsed() >= Duration::from_secs(if config.mock_local { 3 } else { 15 })
                     });
 
-                    if absolute_timed_out {
+                    // Mock sessions use the short deadline in place of live idle detection.
+                    let local_completion = config.mock_local
+                        && absolute_timed_out
+                        && turn.tail_end_turn_sent
+                        && turn.non_silent_downlink_frames > 0;
+                    if absolute_timed_out && !local_completion {
                         tail_fault = Some((idx, "tail timeout".into(), false));
                         continue 'session;
                     }
-                    if silence_converged || idle_timed_out {
+                    if silence_converged || idle_timed_out || local_completion {
                         turn.complete("已完整排空", stage.as_ref());
                     }
                 }

@@ -374,7 +374,7 @@ async fn main() -> Result<()> {
                 advanced_ducking: !no_advanced_ducking,
             };
             let translation = translation.resolve(env_file.as_deref())?;
-            ptt::run_ptt_simulation(ptt::PttCliOptions {
+            Box::pin(ptt::run_ptt_simulation(ptt::PttCliOptions {
                 pipeline: translation.pipeline,
                 system_prompt: translation.system_prompt,
                 terms_prompt: translation.terms_prompt,
@@ -394,7 +394,7 @@ async fn main() -> Result<()> {
                 hold_timeout_ms,
                 input_wav,
                 auto_exit_after_turns,
-            })
+            }))
             .await?
         }
     };

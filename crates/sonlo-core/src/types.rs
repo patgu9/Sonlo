@@ -2,6 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineVoicePolicy {
+    #[default]
+    Mute,
+    AllowOnFreshPress,
+}
+
 /// Transport states for translation and microphone passthrough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransportState {
@@ -15,9 +22,10 @@ pub enum TransportState {
     Translating,
     /// 尾音播报中
     Tail,
-    /// 原声直通（待机静音）
+    /// 已静音（重新按键可发原声）
     PassthroughIdle,
-    /// 原声直通（原声输出中）
+    OfflineMuted,
+    /// 原声直通（未翻译）
     PassthroughLive,
 }
 
@@ -30,8 +38,9 @@ impl TransportState {
             Self::Ready => "已就绪（静音）",
             Self::Translating => "拾音与翻译中",
             Self::Tail => "尾音播报中",
-            Self::PassthroughIdle => "原声直通（待机静音）",
-            Self::PassthroughLive => "原声直通（原声输出中）",
+            Self::OfflineMuted => "连接中断（已静音）",
+            Self::PassthroughIdle => "已静音（重新按键可发原声）",
+            Self::PassthroughLive => "原声直通（未翻译）",
         }
     }
 
@@ -356,14 +365,20 @@ mod tests {
             (TransportState::Translating, "拾音与翻译中", true, true),
             (TransportState::Tail, "尾音播报中", true, true),
             (
+                TransportState::OfflineMuted,
+                "连接中断（已静音）",
+                false,
+                false,
+            ),
+            (
                 TransportState::PassthroughIdle,
-                "原声直通（待机静音）",
+                "已静音（重新按键可发原声）",
                 false,
                 false,
             ),
             (
                 TransportState::PassthroughLive,
-                "原声直通（原声输出中）",
+                "原声直通（未翻译）",
                 false,
                 true,
             ),

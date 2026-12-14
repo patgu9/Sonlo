@@ -1,8 +1,8 @@
-//! Single-actor 7-state domain state machine for `sonlo-core`.
+//! Single-actor domain state machine for `sonlo-core`.
 //!
 //! The actor checks readiness before capture and binds each press to one language.
 //! Generation checks prevent stale opens after release. A standby can replace an idle
-//! connection, but an active turn falls back to passthrough on disconnect.
+//! connection, but an active turn is cancelled on disconnect.
 //! Transcript watermarks keep late fragments from restoring cleared text.
 
 use std::collections::VecDeque;
@@ -266,6 +266,7 @@ pub enum CoreAction {
 }
 
 pub struct CoreStateMachine {
+    offline_voice_policy: crate::OfflineVoicePolicy,
     state: TransportState,
     state_seq: u64,
     safety_gate: Arc<SafetyGate>,
@@ -312,8 +313,16 @@ impl CoreStateMachine {
         Self::with_safety_gate(Arc::new(SafetyGate::new()))
     }
 
+    pub fn with_offline_voice_policy(policy: crate::OfflineVoicePolicy) -> Self {
+        Self {
+            offline_voice_policy: policy,
+            ..Self::new()
+        }
+    }
+
     pub fn with_safety_gate(safety_gate: Arc<SafetyGate>) -> Self {
         Self {
+            offline_voice_policy: crate::OfflineVoicePolicy::Mute,
             state: TransportState::Disconnected,
             state_seq: 0,
             safety_gate,
@@ -343,6 +352,13 @@ impl CoreStateMachine {
             require_key_zero_before_rearm: false,
             physical_hotkey_pressed: false,
             api_key_edit_active: false,
+        }
+    }
+
+    fn offline_idle(&self) -> TransportState {
+        match self.offline_voice_policy {
+            crate::OfflineVoicePolicy::Mute => TransportState::OfflineMuted,
+            crate::OfflineVoicePolicy::AllowOnFreshPress => TransportState::PassthroughIdle,
         }
     }
 
@@ -588,7 +604,9 @@ impl CoreStateMachine {
     pub fn reconnect(&mut self, _now: Duration) -> Result<Vec<CoreAction>, SonloError> {
         if !matches!(
             self.state,
-            TransportState::PassthroughIdle | TransportState::PassthroughLive
+            TransportState::OfflineMuted
+                | TransportState::PassthroughIdle
+                | TransportState::PassthroughLive
         ) {
             return Err(SonloError::SessionNotReady);
         }
@@ -722,6 +740,8 @@ impl CoreStateMachine {
         if self.require_key_zero_before_rearm {
             return Err(SonloError::KeyZeroRequiredBeforeRearm);
         }
+        self.physical_hotkey_pressed = true;
+        self.require_key_zero_before_rearm = true;
         if let Some(pf) = &self.last_preflight {
             if !pf.is_valid_for_capture() {
                 return Err(SonloError::NoValidPhysicalMic);
@@ -731,11 +751,13 @@ impl CoreStateMachine {
         let mut actions = Vec::new();
 
         match self.state {
-            TransportState::Disconnected | TransportState::Connecting => {
+            TransportState::Disconnected
+            | TransportState::Connecting
+            | TransportState::OfflineMuted => {
                 return Err(SonloError::SessionNotReady);
             }
             TransportState::Translating | TransportState::PassthroughLive => {
-                self.physical_hotkey_pressed = true;
+                self.require_key_zero_before_rearm = false;
                 return Ok(actions);
             }
             TransportState::Ready | TransportState::Tail => {
@@ -755,7 +777,6 @@ impl CoreStateMachine {
                     OutputGateMode::Translated
                 };
 
-                // A rejected press must leave the actor state unchanged.
                 self.safety_gate
                     .try_open_gate(
                         expected_safety_gen,
@@ -765,7 +786,7 @@ impl CoreStateMachine {
                     )
                     .map_err(|_| SonloError::SafetyGateRejected)?;
 
-                self.physical_hotkey_pressed = true;
+                self.require_key_zero_before_rearm = false;
                 let old_turn_gen = self.active_turn_gen;
                 self.next_press_id += 1;
                 let press_id = self.next_press_id;
@@ -913,7 +934,7 @@ impl CoreStateMachine {
                     )
                     .map_err(|_| SonloError::SafetyGateRejected)?;
 
-                self.physical_hotkey_pressed = true;
+                self.require_key_zero_before_rearm = false;
                 self.next_press_id += 1;
                 let press_id = self.next_press_id;
                 self.active_turn_gen += 1;
@@ -937,6 +958,31 @@ impl CoreStateMachine {
         }
 
         Ok(actions)
+    }
+
+    /// Drop unsent input without releasing a held hotkey or ending another turn's playback.
+    pub fn discard_input_turn(&mut self, turn_gen: u64, now: Duration) {
+        if self.active_turn_gen == turn_gen {
+            if self
+                .pending_turn
+                .take_if(|turn| turn.turn_gen == turn_gen)
+                .is_some()
+            {
+                self.pending_turn_safety_gen = None;
+            }
+            self.current_press_speech_confirmed = false;
+            if self.state == TransportState::Translating {
+                if self.active_press_id.take().is_some() {
+                    self.active_press_gens = None;
+                    self.safety_gate.sync_on_ptt_up(false);
+                    if self.draining_tails.is_empty() {
+                        self.safety_gate.close_output_silence();
+                    }
+                }
+                return;
+            }
+        }
+        self.handle_event(CoreEvent::TailRenderConfirmed { turn_gen }, now);
     }
 
     pub fn on_ptt_up(&mut self, now: Duration) -> Vec<CoreAction> {
@@ -1135,7 +1181,7 @@ impl CoreStateMachine {
                         actions.push(CoreAction::CloseConnection { conn_gen });
                         if self.active_conn_gen == Some(conn_gen) {
                             self.active_conn_gen = None;
-                            self.transition_to(TransportState::PassthroughIdle);
+                            self.transition_to(self.offline_idle());
                             actions.push(CoreAction::StateChanged(self.state_snapshot()));
                         }
                         return actions;
@@ -1230,6 +1276,7 @@ impl CoreStateMachine {
                     self.active_tail_draining = false;
                     self.go_away_pending = false;
                     self.latest_swap_deadline = None;
+                    self.close_standby(&mut actions);
                     if self.pending_turn.take().is_some() {
                         self.pending_turn_safety_gen = None;
                         actions.push(CoreAction::DiscardPendingAudio);
@@ -1255,9 +1302,9 @@ impl CoreStateMachine {
                     actions.push(CoreAction::EmitAlert(AlertEvent {
                         code: "TAIL_ABSOLUTE_TIMEOUT".into(),
                         severity: AlertSeverity::Error,
-                        message: "翻译尾音超时，已切换至原声直通模式".into(),
+                        message: "翻译尾音超时，已静音".into(),
                     }));
-                    self.transition_to(TransportState::PassthroughIdle);
+                    self.transition_to(self.offline_idle());
                     actions.push(CoreAction::StateChanged(self.state_snapshot()));
                 }
             }
@@ -1320,7 +1367,10 @@ impl CoreStateMachine {
             }
 
             CoreEvent::PassthroughFirstNonZeroSample { turn_gen } => {
-                if self.state == TransportState::PassthroughLive && self.active_turn_gen == turn_gen
+                if self.state == TransportState::PassthroughLive
+                    && self.active_turn_gen == turn_gen
+                    && self.safety_gate.is_capture_open()
+                    && self.safety_gate.output_mode() == OutputGateMode::Passthrough
                 {
                     if let Some(delta) = self
                         .transcript
@@ -1332,7 +1382,9 @@ impl CoreStateMachine {
             }
 
             CoreEvent::DeviceStatusUpdated(preflight) => {
-                let mic_lost = !preflight.physical_mic_valid || preflight.physical_mic_count == 0;
+                let mic_lost = preflight.default_mic_loopback
+                    || !preflight.physical_mic_valid
+                    || preflight.physical_mic_count == 0;
                 let virt_lost = !preflight.virtual_mic_ready;
                 self.last_preflight = Some(preflight);
                 if virt_lost {
@@ -1345,39 +1397,7 @@ impl CoreStateMachine {
             }
 
             CoreEvent::Tick => {
-                if let Some(pending) = self.pending_turn.take_if(|p| now >= p.wait_deadline) {
-                    self.active_press_id = None;
-                    self.active_press_gens = None;
-                    self.pending_turn_safety_gen = None;
-                    self.active_tail_draining = false;
-                    self.current_press_speech_confirmed = false;
-                    // Retrying on the stalled connection would reuse the same incomplete handshake.
-                    if let Some(stalled) = self
-                        .standby
-                        .take_if(|s| s.lang_ver == pending.locked_lang_ver && !s.ready)
-                    {
-                        actions.push(CoreAction::CloseConnection {
-                            conn_gen: stalled.conn_gen,
-                        });
-                    }
-                    actions.push(CoreAction::DiscardPendingAudio);
-                    actions.push(CoreAction::EmitAlert(AlertEvent {
-                        code: "LANGUAGE_WAIT_TIMEOUT".into(),
-                        severity: AlertSeverity::Warning,
-                        message: "目标语言连接未就绪，请重试发言".into(),
-                    }));
-                    if !self.draining_tails.is_empty() {
-                        let _ = self.safety_gate.sync_on_ptt_up(false);
-                        self.transition_to(TransportState::Tail);
-                    } else if self.active_conn_gen.is_some() {
-                        let _ = self.safety_gate.sync_force_close_all();
-                        self.transition_to(TransportState::Ready);
-                    } else {
-                        let _ = self.safety_gate.sync_force_close_all();
-                        self.transition_to(TransportState::PassthroughIdle);
-                    }
-                    actions.push(CoreAction::StateChanged(self.state_snapshot()));
-                }
+                self.expire_pending_turn(now, &mut actions);
 
                 if let Some(deadline) = self.latest_swap_deadline {
                     if self.go_away_pending
@@ -1411,6 +1431,43 @@ impl CoreStateMachine {
             }
         }
         actions
+    }
+
+    fn expire_pending_turn(&mut self, now: Duration, actions: &mut Vec<CoreAction>) {
+        if let Some(pending) = self.pending_turn.take_if(|p| now >= p.wait_deadline) {
+            self.require_key_zero_before_rearm |= self.physical_hotkey_pressed;
+            self.active_press_id = None;
+            self.active_press_gens = None;
+            self.pending_turn_safety_gen = None;
+            self.active_tail_draining = false;
+            self.current_press_speech_confirmed = false;
+            // Retrying on the stalled connection would reuse the same incomplete handshake.
+            if let Some(stalled) = self
+                .standby
+                .take_if(|s| s.lang_ver == pending.locked_lang_ver && !s.ready)
+            {
+                actions.push(CoreAction::CloseConnection {
+                    conn_gen: stalled.conn_gen,
+                });
+            }
+            actions.push(CoreAction::DiscardPendingAudio);
+            actions.push(CoreAction::EmitAlert(AlertEvent {
+                code: "LANGUAGE_WAIT_TIMEOUT".into(),
+                severity: AlertSeverity::Warning,
+                message: "目标语言连接未就绪，请重试发言".into(),
+            }));
+            if !self.draining_tails.is_empty() {
+                let _ = self.safety_gate.sync_on_ptt_up(false);
+                self.transition_to(TransportState::Tail);
+            } else if self.active_conn_gen.is_some() {
+                let _ = self.safety_gate.sync_force_close_all();
+                self.transition_to(TransportState::Ready);
+            } else {
+                let _ = self.safety_gate.sync_force_close_all();
+                self.transition_to(self.offline_idle());
+            }
+            actions.push(CoreAction::StateChanged(self.state_snapshot()));
+        }
     }
 
     fn commit_translating_turn(
@@ -1449,6 +1506,14 @@ impl CoreStateMachine {
         };
         if standby.conn_gen != conn_gen || standby.lang_ver != lang_ver {
             actions.push(CoreAction::CloseConnection { conn_gen });
+            return;
+        }
+        if self
+            .pending_turn
+            .as_ref()
+            .is_some_and(|p| now >= p.wait_deadline)
+        {
+            self.expire_pending_turn(now, actions);
             return;
         }
         standby.ready = true;
@@ -1491,6 +1556,7 @@ impl CoreStateMachine {
                     };
 
                     if !gate_opened {
+                        self.require_key_zero_before_rearm |= self.physical_hotkey_pressed;
                         self.active_press_id = None;
                         self.active_press_gens = None;
                         self.active_tail_draining = false;
@@ -1522,7 +1588,7 @@ impl CoreStateMachine {
             return;
         }
 
-        if self.state == TransportState::PassthroughIdle {
+        if self.state == self.offline_idle() {
             let preflight_ok = self
                 .last_preflight
                 .as_ref()
@@ -1585,7 +1651,7 @@ impl CoreStateMachine {
             self.transition_to(TransportState::Ready);
             actions.push(CoreAction::StateChanged(self.state_snapshot()));
         } else {
-            self.transition_to(TransportState::PassthroughIdle);
+            self.transition_to(self.offline_idle());
             actions.push(CoreAction::StateChanged(self.state_snapshot()));
         }
     }
@@ -1673,6 +1739,8 @@ impl CoreStateMachine {
                 .as_ref()
                 .is_some_and(|p| p.locked_lang_ver == dropped.lang_ver)
             {
+                self.require_key_zero_before_rearm |= self.physical_hotkey_pressed;
+                self.pending_turn_safety_gen = None;
                 self.pending_turn = None;
                 self.active_press_id = None;
                 self.active_press_gens = None;
@@ -1691,7 +1759,7 @@ impl CoreStateMachine {
                     self.transition_to(TransportState::Ready);
                 } else {
                     let _ = self.safety_gate.sync_force_close_all();
-                    self.transition_to(TransportState::PassthroughIdle);
+                    self.transition_to(self.offline_idle());
                 }
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
                 return;
@@ -1709,9 +1777,18 @@ impl CoreStateMachine {
                         message: format!("后台续连预热失败（主连接仍正常）：{reason}"),
                     }));
                 }
+            } else if self.state == TransportState::Ready
+                && self.active_conn_gen.is_some()
+                && self.pending_turn.is_none()
+                && dropped.lang_ver == self.requested_lang_ver
+                && self.requested_lang_ver != self.active_lang_ver
+            {
+                self.ensure_standby_prewarm(actions);
             } else if matches!(
                 self.state,
-                TransportState::PassthroughIdle | TransportState::PassthroughLive
+                TransportState::OfflineMuted
+                    | TransportState::PassthroughIdle
+                    | TransportState::PassthroughLive
             ) {
                 actions.push(CoreAction::EmitAlert(AlertEvent {
                     code: "RECONNECT_FAILED".into(),
@@ -1749,82 +1826,54 @@ impl CoreStateMachine {
                         self.pending_target_language = None;
                     }
                 } else {
-                    self.transition_to(TransportState::PassthroughIdle);
+                    self.transition_to(self.offline_idle());
                     actions.push(CoreAction::EmitAlert(AlertEvent {
                         code: "PRIMARY_DISCONNECTED".into(),
                         severity: AlertSeverity::Error,
-                        message: format!("翻译连接已断开，已切入原声直通模式：{reason}"),
+                        message: format!("翻译连接已断开，已静音：{reason}"),
                     }));
                 }
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
             }
             TransportState::Translating => {
-                // A new connection lacks the current turn's audio history. Defer promotion until release.
-                if let Some(s) = self.standby.take() {
-                    if s.ready
-                        && s.lang_ver == self.requested_lang_ver
-                        && s.expires_at.is_none_or(|exp| now < exp)
-                    {
-                        if let Some(old_rd) = self.ready_deferred.replace(ReadyDeferred {
-                            conn_gen: s.conn_gen,
-                            lang_ver: s.lang_ver,
-                            target_language: s.target_language,
-                            expires_at: s.expires_at,
-                        }) {
-                            actions.push(CoreAction::CloseConnection {
-                                conn_gen: old_rd.conn_gen,
-                            });
-                        }
-                    } else {
-                        actions.push(CoreAction::CloseConnection {
-                            conn_gen: s.conn_gen,
-                        });
-                    }
-                }
-                if self.pending_turn.take().is_some() {
-                    self.pending_turn_safety_gen = None;
-                    actions.push(CoreAction::DiscardPendingAudio);
-                }
-                if let Some(delta) = self.transcript.finalize_turn(self.active_turn_gen) {
+                self.safety_gate.sync_force_close_all();
+                self.require_key_zero_before_rearm |= self.physical_hotkey_pressed;
+                self.active_press_id = None;
+                self.active_press_gens = None;
+                self.current_press_speech_confirmed = false;
+                self.pending_turn = None;
+                self.pending_turn_safety_gen = None;
+                actions.push(CoreAction::DiscardPendingAudio);
+                let old_turn_gen = self.active_turn_gen;
+                self.active_turn_gen += 1;
+                actions.push(CoreAction::AbortDownlinkTurn {
+                    old_turn_gen,
+                    new_turn_gen: self.active_turn_gen,
+                });
+                if let Some(delta) = self.transcript.finalize_turn(old_turn_gen) {
                     actions.push(CoreAction::TranscriptDelta(delta));
                 }
-
-                let passthrough_gens = match self.active_press_gens {
-                    Some((s_gen, c_gen))
-                        if self.active_press_id.is_some()
-                            && self
-                                .safety_gate
-                                .try_open_gate(s_gen, c_gen, true, OutputGateMode::Passthrough)
-                                .is_ok() =>
-                    {
-                        Some((s_gen, c_gen))
+                self.close_standby(actions);
+                while let Some(tail) = self.draining_tails.pop_front() {
+                    if let Some(delta) = self.transcript.finalize_turn(tail.turn_gen) {
+                        actions.push(CoreAction::TranscriptDelta(delta));
                     }
-                    _ => None,
-                };
-
+                    actions.push(CoreAction::CloseConnection {
+                        conn_gen: tail.conn_gen,
+                    });
+                }
+                self.transition_to(self.offline_idle());
                 actions.push(CoreAction::EmitAlert(AlertEvent {
                     code: "PRIMARY_DISCONNECTED_MID_TURN".into(),
                     severity: AlertSeverity::Error,
-                    message: format!("发言中途连接断开，已切换原声直通模式：{reason}"),
+                    message: format!("连接中断，本次发言已停止，请松开发言键：{reason}"),
                 }));
-
-                if let Some((s_gen, c_gen)) = passthrough_gens {
-                    self.transition_to(TransportState::PassthroughLive);
-                    actions.push(CoreAction::SwitchToPassthrough {
-                        safety_gen: s_gen,
-                        capture_gen: c_gen,
-                    });
-                } else {
-                    self.safety_gate.close_output_silence();
-                    self.active_press_id = None;
-                    self.active_press_gens = None;
-                    self.transition_to(TransportState::PassthroughIdle);
-                }
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
             }
             TransportState::Tail => {
                 self.safety_gate.close_output_silence();
                 self.active_tail_draining = false;
+                self.close_standby(actions);
                 if self.pending_turn.take().is_some() {
                     self.pending_turn_safety_gen = None;
                     actions.push(CoreAction::DiscardPendingAudio);
@@ -1846,11 +1895,11 @@ impl CoreStateMachine {
                 if let Some(delta) = self.transcript.finalize_turn(old_tg) {
                     actions.push(CoreAction::TranscriptDelta(delta));
                 }
-                self.transition_to(TransportState::PassthroughIdle);
+                self.transition_to(self.offline_idle());
                 actions.push(CoreAction::EmitAlert(AlertEvent {
                     code: "PRIMARY_DISCONNECTED_IN_TAIL".into(),
                     severity: AlertSeverity::Error,
-                    message: format!("尾音播报期间连接断开，已切入原声直通待机：{reason}"),
+                    message: format!("尾音播报期间连接断开，已静音：{reason}"),
                 }));
                 actions.push(CoreAction::StateChanged(self.state_snapshot()));
             }
@@ -1889,8 +1938,16 @@ impl CoreStateMachine {
                 conn_gen: rd.conn_gen,
             });
         }
-        self.transition_to(TransportState::PassthroughIdle);
+        self.transition_to(self.offline_idle());
         actions.push(CoreAction::StateChanged(self.state_snapshot()));
+    }
+
+    fn close_standby(&mut self, actions: &mut Vec<CoreAction>) {
+        if let Some(standby) = self.standby.take() {
+            actions.push(CoreAction::CloseConnection {
+                conn_gen: standby.conn_gen,
+            });
+        }
     }
 
     fn ensure_standby_prewarm(&mut self, actions: &mut Vec<CoreAction>) {

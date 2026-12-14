@@ -593,6 +593,8 @@ pub fn redact_server_message_for_debug(v: &Value) -> Value {
     redacted
 }
 
+pub(crate) const SERVICE_UNAVAILABLE: &str = "service unavailable";
+
 /// Parses one JSON server message into zero or more strongly-typed `TranslatorEvent`s.
 pub fn parse_server_message(
     raw_json: &str,
@@ -601,6 +603,28 @@ pub fn parse_server_message(
     current_turn_gen: u64,
 ) -> Result<Vec<TranslatorEvent>, serde_json::Error> {
     let v: Value = serde_json::from_str(raw_json)?;
+    if let Some(error) = v.get("error") {
+        // Never send the remote message, credentials or diagnostic details to tracing.
+        let unavailable = error.get("status").and_then(Value::as_str) == Some("UNAVAILABLE")
+            && error
+                .get("code")
+                .is_none_or(|code| code.as_u64() == Some(503))
+            && error
+                .get("details")
+                .is_none_or(|details| details.as_array().is_some_and(Vec::is_empty))
+            && error.get("errors").is_none()
+            && error.get("reason").is_none()
+            && v.get("setupComplete").is_none();
+        let reason = if unavailable {
+            SERVICE_UNAVAILABLE
+        } else {
+            "service rejected request"
+        };
+        return Ok(vec![TranslatorEvent::Disconnected {
+            conn_gen,
+            reason: reason.into(),
+        }]);
+    }
     if tracing::enabled!(tracing::Level::DEBUG) {
         let redacted = redact_server_message_for_debug(&v);
         tracing::debug!(conn_gen, server_msg = %redacted, "sonlo-ai server message");

@@ -1,7 +1,7 @@
 //! Sonlo core domain library (`sonlo-core`).
 //!
 //! Pure Rust domain crate with zero platform audio or network dependencies.
-//! Owns the 7-state single-actor state machine, lock-free `SafetyGate`,
+//! Owns the single-actor state machine, lock-free `SafetyGate`,
 //! `AudioBackend` / `RealtimeTranslator` traits, in-memory `TranscriptStore`,
 //! BCP-47 language registry, and usage metric types.
 
@@ -25,6 +25,7 @@ pub use transcript::{
 };
 pub use types::{
     AlertEvent, AlertSeverity, CommandAck, DeviceManifest, ForceReleaseReason, ModalityTokenCount,
-    ModelConfigIssue, OutputGateMode, PendingTurn, ReadinessReport, SessionUsageMetrics,
-    SonloError, StateSnapshot, SystemPreflightIssue, TransportState, WaitReason,
+    ModelConfigIssue, OfflineVoicePolicy, OutputGateMode, PendingTurn, ReadinessReport,
+    SessionUsageMetrics, SonloError, StateSnapshot, SystemPreflightIssue, TransportState,
+    WaitReason,
 };

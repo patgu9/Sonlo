@@ -1871,6 +1871,55 @@ extension UILifecycleTests {
     }
 
     @MainActor
+    @Test func configuredProviderLabelsAtMinimumWidth() async throws {
+        let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        model.setModelEnabled(.liveTranslate, enabled: true)
+        try #require(model.enabledModels == [.livePrompt, .liveTranslate])
+        try #require(model.defaultModel == .livePrompt)
+        let voice = try #require(GeminiVoice("A" + String(repeating: "b", count: 63)))
+        for option in TranslationModel.allCases { model.setVoice(voice, for: option) }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .apiKey)
+        defer { window.close() }
+        let content = try #require(window.contentView)
+        func voiceOffsets(width: CGFloat) async throws -> [CGFloat] {
+            window.setContentSize(NSSize(width: width, height: 460))
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            await withCheckedContinuation { continuation in
+                RunLoop.main.perform { continuation.resume() }
+            }
+            try #require(content.bounds.width == width)
+            var visited = Set<ObjectIdentifier>()
+            var frames = [String: NSRect]()
+            func collect(_ element: any NSAccessibilityProtocol) {
+                guard visited.insert(ObjectIdentifier(element)).inserted else { return }
+                if element.accessibilityRole() == .button, let label = element.accessibilityLabel() {
+                    frames[label] = element.accessibilityFrame()
+                }
+                for child in (element as? NSView)?.subviews ?? [] { collect(child) }
+                for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                    collect(child)
+                }
+            }
+            collect(content)
+            return try TranslationModel.allCases.map { option in
+                let frame = try #require(frames["\(option.title) 音色"])
+                try #require(frame.width > 0 && frame.height > 0)
+                return frame.minX - window.frame.minX
+            }
+        }
+
+        // Each voice button immediately follows Google. Wrapping shortens the provider's column.
+        let singleLine = try await voiceOffsets(width: 820)
+        let minimum = try await voiceOffsets(width: 700)
+        for (actual, expected) in zip(minimum, singleLine) {
+            #expect(abs(actual - expected) <= 1)
+        }
+    }
+
+    @MainActor
     @Test func voicePersistenceAndNextSession() async throws {
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup(); model.stopSession() }

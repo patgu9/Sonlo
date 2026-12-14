@@ -4,11 +4,14 @@
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use sonlo_core::languages::normalize_language_code;
 use zeroize::{Zeroize, Zeroizing};
 
 use sonlo_ffi::{
@@ -16,8 +19,22 @@ use sonlo_ffi::{
 };
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestLine {
+    id: NonZeroU64,
+    req: HelperCommand,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 enum HelperCommand {
+    Hello {
+        version: u64,
+    },
+    SetTargetLanguage {
+        request_id: u64,
+        target_lang: String,
+    },
     Devices {},
     Start {
         #[serde(deserialize_with = "deserialize_zeroizing_string")]
@@ -27,12 +44,18 @@ enum HelperCommand {
         voice_name: Option<String>,
         #[serde(default)]
         pipeline: Option<String>,
+        backup_pipeline: Option<String>,
         #[serde(default)]
+        input_device_uid: Option<String>,
         input_device: Option<String>,
         #[serde(default)]
         monitor_speakers: bool,
+        #[serde(default)]
+        allow_offline_passthrough: bool,
     },
-    Down {},
+    Down {
+        t0_uptime_raw_ns: Option<u64>,
+    },
     Up {},
     Lock {},
     Stop {},
@@ -41,22 +64,11 @@ enum HelperCommand {
 impl fmt::Debug for HelperCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Hello { .. } => f.write_str("Hello"),
             Self::Devices {} => f.write_str("Devices"),
-            Self::Start {
-                api_key: _,
-                voice_name: _,
-                pipeline: _,
-                target_lang,
-                input_device,
-                monitor_speakers,
-            } => f
-                .debug_struct("Start")
-                .field("api_key", &"<redacted>")
-                .field("target_lang", target_lang)
-                .field("input_device", input_device)
-                .field("monitor_speakers", monitor_speakers)
-                .finish(),
-            Self::Down {} => f.write_str("Down"),
+            Self::Start { .. } => f.write_str("Start(api_key: <redacted>)"),
+            Self::SetTargetLanguage { .. } => f.write_str("SetTargetLanguage"),
+            Self::Down { .. } => f.write_str("Down"),
             Self::Up {} => f.write_str("Up"),
             Self::Lock {} => f.write_str("Lock"),
             Self::Stop {} => f.write_str("Stop"),
@@ -72,8 +84,22 @@ where
 }
 
 #[derive(Serialize)]
-struct DevicesResponse {
-    devices: FfiDeviceSnapshot,
+struct ResponseLine {
+    id: NonZeroU64,
+    reply: Reply,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reply {
+    Hello {
+        version: u64,
+        capabilities: &'static [&'static str],
+    },
+    Devices(FfiDeviceSnapshot),
+    Started {},
+    Ok {},
+    Failure(&'static str),
 }
 
 #[derive(Serialize)]
@@ -108,18 +134,118 @@ impl<W: Write> JsonLineWriter<W> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LanguageRequest {
+    id: u64,
+    target: &'static str,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SwitchStatus {
+    Ready,
+    Busy,
+    Rejected,
+}
+
 struct StdoutEventSink<W: Write> {
     writer: Arc<JsonLineWriter<W>>,
+    pending: Mutex<Option<LanguageRequest>>,
+    through_turn: AtomicU64,
+}
+
+impl<W: Write> StdoutEventSink<W> {
+    fn respond(&self, request: LanguageRequest, status: SwitchStatus) {
+        self.writer
+            .write_json(&serde_json::json!({"LanguageSwitchResult": {
+                "request_id": request.id,
+                "target_lang": request.target,
+                "status": status,
+                "through_turn_gen": self.through_turn.load(Ordering::Relaxed),
+            }}));
+    }
+
+    fn finish(&self, status: SwitchStatus, matches: impl FnOnce(&LanguageRequest) -> bool) {
+        let request = self
+            .pending
+            .lock()
+            .expect("language request")
+            .take_if(|r| matches(r));
+        if let Some(request) = request {
+            self.respond(request, status);
+        }
+    }
+
+    fn switch(&self, engine: &impl EngineFacade, id: u64, lang: &str) -> Reply {
+        let Some(target) = normalize_language_code(lang) else {
+            return Reply::Failure("invalid_config");
+        };
+        let request = LanguageRequest { id, target };
+        {
+            let mut pending = self.pending.lock().expect("language request");
+            if pending.is_some() {
+                drop(pending);
+                self.respond(request, SwitchStatus::Busy);
+                return Reply::Ok {};
+            }
+            *pending = Some(request);
+        }
+        if engine.set_target_language(target).is_err() {
+            self.finish(SwitchStatus::Rejected, |r| r.id == id);
+        }
+        Reply::Ok {}
+    }
 }
 
 impl<W: Write + Send + 'static> NativeEventSink for StdoutEventSink<W> {
+    fn on_turn_started(&self, turn_gen: u64) {
+        self.through_turn.fetch_max(turn_gen, Ordering::Relaxed);
+    }
+
+    fn on_language_rejected(&self, busy: bool, _: String) {
+        self.finish(
+            if busy {
+                SwitchStatus::Busy
+            } else {
+                SwitchStatus::Rejected
+            },
+            |_| true,
+        );
+    }
+
+    fn on_diagnostic(&self, diagnostic: sonlo_ffi::FfiDiagnostic) {
+        self.writer.write_json(&diagnostic);
+    }
+
     fn on_event(&self, event: FfiAppEvent) {
+        match &event {
+            FfiAppEvent::SessionReady {
+                target_lang,
+                route,
+                aec_status,
+                confirmed,
+            } => {
+                self.writer.write_json(&serde_json::json!({"SessionReady": {
+                    "target_lang": target_lang, "route": route, "aec_status": aec_status,
+                    "live_language": true, "confirmed": confirmed,
+                }}));
+                return;
+            }
+            FfiAppEvent::LanguageChanged {
+                target_lang,
+                ready: true,
+            } => {
+                self.finish(SwitchStatus::Ready, |r| r.target == target_lang.as_str());
+            }
+            _ => {}
+        }
         let sanitized = sanitize_event(event);
         self.writer.write_json(&sanitized);
     }
 }
 
 trait EngineFacade {
+    fn set_target_language(&self, lang: &str) -> Result<(), FfiError>;
     fn inspect_devices(&self) -> Result<FfiDeviceSnapshot, FfiError>;
     fn start_session(
         &self,
@@ -127,13 +253,17 @@ trait EngineFacade {
         api_key: Zeroizing<String>,
         sink: Arc<dyn NativeEventSink>,
     ) -> Result<(), FfiError>;
-    fn ptt_down(&self) -> Result<(), FfiError>;
+    fn ptt_down(&self, raw: Option<u64>) -> Result<(), FfiError>;
     fn ptt_up(&self) -> Result<(), FfiError>;
     fn on_screen_lock(&self) -> Result<(), FfiError>;
     fn stop_session(&self) -> Result<(), FfiError>;
 }
 
 impl EngineFacade for NativeAppEngine {
+    fn set_target_language(&self, lang: &str) -> Result<(), FfiError> {
+        Self::set_target_language(self, lang)
+    }
+
     fn inspect_devices(&self) -> Result<FfiDeviceSnapshot, FfiError> {
         Self::inspect_devices(self)
     }
@@ -147,8 +277,11 @@ impl EngineFacade for NativeAppEngine {
         Self::start_session(self, config, api_key, sink)
     }
 
-    fn ptt_down(&self) -> Result<(), FfiError> {
-        Self::ptt_down(self)
+    fn ptt_down(&self, raw: Option<u64>) -> Result<(), FfiError> {
+        match raw {
+            Some(ns) => self.ptt_down_at(ns),
+            None => Self::ptt_down(self),
+        }
     }
 
     fn ptt_up(&self) -> Result<(), FfiError> {
@@ -280,8 +413,15 @@ where
     W: Write + Send + 'static,
 {
     let line_writer = Arc::new(JsonLineWriter::new(writer));
+    let sink = Arc::new(StdoutEventSink {
+        writer: Arc::clone(&line_writer),
+        pending: Mutex::new(None),
+        through_turn: AtomicU64::new(0),
+    });
     let mut raw_line = Zeroizing::new(Vec::with_capacity(MAX_COMMAND_LINE_BYTES));
     let mut session_started = false;
+    let mut last_id = 0;
+    let mut compatible = false;
 
     loop {
         match read_bounded_line(&mut reader, &mut raw_line) {
@@ -306,33 +446,68 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(cmd) = serde_json::from_str::<HelperCommand>(trimmed) else {
+        let Ok(RequestLine { id, req }) = serde_json::from_str(trimmed) else {
             line_writer.write_failure("invalid_command");
             continue;
         };
+        raw_line.zeroize();
+        let respond = |reply| line_writer.write_json(&ResponseLine { id, reply });
+        if id.get() <= last_id {
+            respond(Reply::Failure("invalid_command"));
+            continue;
+        }
+        last_id = id.get();
+        if !compatible && !matches!(req, HelperCommand::Hello { .. }) {
+            respond(Reply::Failure("engine_incompatible"));
+            continue;
+        }
 
-        match cmd {
+        match req {
+            HelperCommand::Hello { version } => {
+                if version == 1 && last_id == 1 {
+                    compatible = true;
+                    respond(Reply::Hello {
+                        version: 1,
+                        capabilities: &[
+                            "devices",
+                            "session",
+                            "pipeline:live-prompt",
+                            "pipeline:live-translate",
+                            "voice_name",
+                        ],
+                    });
+                } else {
+                    respond(Reply::Failure("engine_incompatible"));
+                }
+            }
+            HelperCommand::SetTargetLanguage {
+                request_id,
+                target_lang,
+            } => respond(sink.switch(engine, request_id, &target_lang)),
             HelperCommand::Devices {} => match engine.inspect_devices() {
-                Ok(devices) => line_writer.write_json(&DevicesResponse { devices }),
-                Err(err) => line_writer.write_failure(ffi_error_code(&err)),
+                Ok(devices) => respond(Reply::Devices(devices)),
+                Err(err) => respond(Reply::Failure(ffi_error_code(&err))),
             },
             HelperCommand::Start {
                 api_key,
+                allow_offline_passthrough,
                 voice_name,
                 pipeline,
+                backup_pipeline,
                 target_lang,
+                input_device_uid,
                 input_device,
                 monitor_speakers,
             } => {
                 if session_started {
-                    line_writer.write_failure("already_running");
+                    respond(Reply::Failure("already_running"));
                     continue;
                 }
-                let normalized_input =
-                    input_device.and_then(|name| (!name.trim().is_empty()).then_some(name));
-                let config = FfiSessionConfig {
+                let mut config = FfiSessionConfig {
+                    allow_offline_passthrough,
                     voice_name,
                     pipeline,
+                    backup_pipeline,
                     system_prompt: None,
                     terms_prompt: None,
                     provider: "gemini".to_string(),
@@ -340,51 +515,54 @@ where
                     endpoint_url: None,
                     target_lang,
                     source_lang: None,
-                    input_device: normalized_input,
+                    input_device_uid,
+                    input_device,
                     aec_mode: "auto".to_string(),
                     monitor_speakers,
                     mock_local: false,
                 };
-                let sink: Arc<dyn NativeEventSink> = Arc::new(StdoutEventSink {
-                    writer: Arc::clone(&line_writer),
-                });
-                match engine.start_session(config, api_key, sink) {
-                    Ok(()) => session_started = true,
-                    Err(err) => line_writer.write_failure(ffi_error_code(&err)),
+                if let Err(error) = config.mic_selector() {
+                    respond(Reply::Failure(ffi_error_code(&error)));
+                    continue;
                 }
-            }
-            HelperCommand::Down {} => {
-                if let Err(err) = engine.ptt_down() {
-                    line_writer.write_failure(ffi_error_code(&err));
-                }
-            }
-            HelperCommand::Up {} => {
-                if let Err(err) = engine.ptt_up() {
-                    line_writer.write_failure(ffi_error_code(&err));
-                }
-            }
-            HelperCommand::Lock {} => {
-                if let Err(err) = engine.on_screen_lock() {
-                    if !matches!(err, FfiError::NotRunning) {
-                        line_writer.write_failure(ffi_error_code(&err));
+                config.input_device = config.input_device.filter(|name| !name.trim().is_empty());
+                match engine.start_session(config, api_key, sink.clone()) {
+                    Ok(()) => {
+                        session_started = true;
+                        respond(Reply::Started {});
                     }
+                    Err(err) => respond(Reply::Failure(ffi_error_code(&err))),
                 }
-                if let Err(err) = engine.stop_session() {
-                    if !matches!(err, FfiError::NotRunning) {
-                        line_writer.write_failure(ffi_error_code(&err));
-                    }
-                }
-                break;
             }
-            HelperCommand::Stop {} => {
-                if let Err(err) = engine.stop_session() {
-                    if !matches!(err, FfiError::NotRunning) {
-                        line_writer.write_failure(ffi_error_code(&err));
-                    }
-                }
+            HelperCommand::Down { t0_uptime_raw_ns } => {
+                respond(control_reply(engine.ptt_down(t0_uptime_raw_ns)));
+            }
+            HelperCommand::Up {} => respond(control_reply(engine.ptt_up())),
+            HelperCommand::Lock {} | HelperCommand::Stop {} => {
+                let release = if matches!(req, HelperCommand::Lock {}) {
+                    idle_is_success(engine.on_screen_lock())
+                } else {
+                    Ok(())
+                };
+                let stop = idle_is_success(engine.stop_session());
+                respond(control_reply(release.and(stop)));
                 break;
             }
         }
+    }
+}
+
+fn idle_is_success(result: Result<(), FfiError>) -> Result<(), FfiError> {
+    match result {
+        Err(FfiError::NotRunning) => Ok(()),
+        other => other,
+    }
+}
+
+fn control_reply(result: Result<(), FfiError>) -> Reply {
+    match result {
+        Ok(()) => Reply::Ok {},
+        Err(err) => Reply::Failure(ffi_error_code(&err)),
     }
 }
 

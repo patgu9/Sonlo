@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "FFI-ready native application boundary for macOS (SwiftUI/AppKit) and Windows (WinUI 3) shells"
+description = "Native application boundary and JSON Lines engine for the macOS shell"
 
 [features]
 default = []

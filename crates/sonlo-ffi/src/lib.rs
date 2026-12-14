@@ -1,7 +1,7 @@
 //! Native application FFI boundary (`sonlo-ffi`).
 //!
-//! Exposes a `Send + Sync` [`NativeAppEngine`] facade with flat DTOs suitable for
-//! `SwiftUI`/`AppKit` (macOS) via `UniFFI` and `WinUI` 3 (Windows) via `UniFFI-cs` / C-ABI.
+//! Exposes a `Send + Sync` native engine and flat DTOs to the macOS shell
+//! through the bundled sonlo-engine JSON Lines helper.
 
 #![forbid(unsafe_code)]
 
@@ -30,8 +30,9 @@ use sonlo_runtime::{
 };
 
 pub use dto::{
-    FfiAppEvent, FfiAudioDevice, FfiDeviceSnapshot, FfiError, FfiPlatform, FfiPreflightInput,
-    FfiPreflightReport, FfiSessionConfig, FfiStateSnapshot,
+    FfiAppEvent, FfiAudioDevice, FfiConfirmedSession, FfiDeviceSnapshot, FfiDiagnostic, FfiError,
+    FfiPlatform,
+    FfiPreflightInput, FfiPreflightReport, FfiSessionConfig, FfiStateSnapshot, RuntimeCategory,
 };
 
 /// Callback sink implemented by native UI hosts to receive session lifecycle events.
@@ -49,6 +50,17 @@ pub use dto::{
 pub trait NativeEventSink: Send + Sync {
     /// Invoked whenever the active session emits a state, transcript, or lifecycle event.
     fn on_event(&self, event: FfiAppEvent);
+
+    /// Receives aggregate diagnostics on the session thread.
+    fn on_diagnostic(&self, _diagnostic: FfiDiagnostic) {}
+
+    /// Reports a started turn even if it never produces a transcript.
+    fn on_turn_started(&self, _turn_gen: u64) {}
+
+    /// Preserves the error event for sinks without a request protocol.
+    fn on_language_rejected(&self, _busy: bool, reason: String) {
+        self.on_event(FfiAppEvent::Error { message: reason });
+    }
 }
 
 enum SessionSlot {
@@ -135,6 +147,8 @@ impl NativeAppEngine {
                     target_lang: String::new(),
                     is_running: false,
                     turns_completed: 0,
+                    confirmed: None,
+                    degraded: false,
                 },
             })),
         })
@@ -146,11 +160,7 @@ impl NativeAppEngine {
         {
             FfiPlatform::MacOs
         }
-        #[cfg(target_os = "windows")]
-        {
-            FfiPlatform::Windows
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "macos"))]
         {
             FfiPlatform::Other
         }
@@ -168,10 +178,11 @@ impl NativeAppEngine {
             platform: self.current_platform(),
             physical_mics: qualified
                 .physical_mics
-                .into_iter()
+                .iter()
                 .map(|d| FfiAudioDevice {
-                    uid: d.uid,
-                    name: d.name,
+                    uid_reliable: qualified.uid_reliable(&d.uid),
+                    uid: d.uid.clone(),
+                    name: d.name.clone(),
                     is_default: d.is_default_input,
                 })
                 .collect(),
@@ -244,6 +255,7 @@ impl NativeAppEngine {
         api_key: Zeroizing<String>,
         sink: Arc<dyn NativeEventSink>,
     ) -> Result<(), FfiError> {
+        let selector = config.mic_selector()?;
         let provider = AiProviderKind::parse(&config.provider)
             .map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
         let voice_name = config
@@ -263,6 +275,23 @@ impl NativeAppEngine {
             .transpose()
             .map_err(|e| FfiError::InvalidConfig(e.to_string()))?
             .unwrap_or_default();
+        let backup_pipeline = config
+            .backup_pipeline
+            .as_deref()
+            .map(|name| {
+                let backup = TranslationPipeline::parse(name)
+                    .map_err(|_| FfiError::InvalidConfig("invalid backup pipeline".into()))?;
+                if provider != AiProviderKind::GeminiLive
+                    || backup == pipeline
+                    || name != backup.as_str()
+                {
+                    return Err(FfiError::InvalidConfig(
+                        "expected a different Gemini backup pipeline".into(),
+                    ));
+                }
+                Ok(backup)
+            })
+            .transpose()?;
         let aec_mode =
             AecMode::parse(&config.aec_mode).map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
         let normalized_lang = normalize_language_code(&config.target_lang)
@@ -291,14 +320,20 @@ impl NativeAppEngine {
             SessionInputSource::SyntheticMockVoice
         } else {
             SessionInputSource::PhysicalMic {
-                selector: config.input_device.map(MicSelector::ExactName),
+                selector: Some(selector),
                 aec_config,
             }
         };
 
         let session_cfg = SessionConfig {
+            offline_voice_policy: if config.allow_offline_passthrough {
+                sonlo_core::OfflineVoicePolicy::AllowOnFreshPress
+            } else {
+                sonlo_core::OfflineVoicePolicy::Mute
+            },
             voice_name,
             pipeline,
+            backup_pipeline,
             system_prompt: config.system_prompt,
             terms_prompt: config.terms_prompt,
             provider,
@@ -363,6 +398,9 @@ impl NativeAppEngine {
                                         session_id,
                                         None,
                                     );
+                                    sink.on_diagnostic(FfiDiagnostic::RuntimeError(
+                                        RuntimeCategory::Io,
+                                    ));
                                     sink.on_event(FfiAppEvent::Error {
                                         message: format!(
                                             "failed to initialize session runtime: {err}"
@@ -382,6 +420,7 @@ impl NativeAppEngine {
                                         &snapshot_ref,
                                         session_id,
                                         sink.as_ref(),
+                                        config.voice_name.as_deref(),
                                     );
                                 })));
                             drop(rt);
@@ -394,6 +433,10 @@ impl NativeAppEngine {
                                         session_id,
                                         Some(report.turns_completed),
                                     );
+                                    sink.on_diagnostic(FfiDiagnostic::audio_health(
+                                        &report.aec,
+                                        report.audio_pipeline.output_underruns,
+                                    ));
                                     sink.on_event(FfiAppEvent::SessionStopped {
                                         turns_completed: turns,
                                     });
@@ -405,6 +448,7 @@ impl NativeAppEngine {
                                         session_id,
                                         None,
                                     );
+                                    sink.on_diagnostic(FfiDiagnostic::RuntimeError((&err).into()));
                                     sink.on_event(FfiAppEvent::Error {
                                         message: err.to_string(),
                                     });
@@ -426,6 +470,8 @@ impl NativeAppEngine {
                             target_lang: normalized_lang,
                             is_running: true,
                             turns_completed: 0,
+                            confirmed: None,
+                            degraded: false,
                         };
                     }
 
@@ -495,6 +541,10 @@ impl NativeAppEngine {
     /// Signals push-to-talk key down to the active session.
     pub fn ptt_down(&self) -> Result<(), FfiError> {
         self.send_command(SessionCommand::PttDown)
+    }
+
+    pub fn ptt_down_at(&self, raw_ns: u64) -> Result<(), FfiError> {
+        self.send_command(SessionCommand::mac_down(raw_ns))
     }
 
     /// Signals push-to-talk key up to the active session.
@@ -573,6 +623,8 @@ impl NativeAppEngine {
                 target_lang: String::new(),
                 is_running: false,
                 turns_completed: 0,
+                confirmed: None,
+                degraded: false,
             },
             |guard| guard.snapshot.clone(),
         )
@@ -660,6 +712,8 @@ fn update_stopped_snapshot(
             tracked.snapshot.state_label =
                 TransportState::Disconnected.canonical_label().to_string();
             tracked.snapshot.is_running = false;
+            tracked.snapshot.confirmed = None;
+            tracked.snapshot.degraded = false;
             if let Some(turns) = turns_completed {
                 tracked.snapshot.turns_completed = turns;
             }
@@ -669,81 +723,61 @@ fn update_stopped_snapshot(
     turns_completed.unwrap_or(0)
 }
 
-fn emit_state_changed(
-    snapshot: &Mutex<TrackedSnapshot>,
-    session_id: u64,
-    sink: &dyn NativeEventSink,
-    state: TransportState,
-    target_lang_override: Option<&str>,
-    turns_override: Option<usize>,
-) {
-    let (target_lang, state_label) = if let Ok(mut tracked) = snapshot.lock() {
-        if tracked.session_id == session_id {
-            tracked.snapshot.state = state;
-            tracked.snapshot.state_label = state.canonical_label().to_string();
-            if let Some(lang) = target_lang_override {
-                tracked.snapshot.target_lang = lang.to_string();
-            }
-            if let Some(turns) = turns_override {
-                tracked.snapshot.turns_completed = turns;
-            }
-            (
-                tracked.snapshot.target_lang.clone(),
-                tracked.snapshot.state_label.clone(),
-            )
-        } else {
-            (
-                target_lang_override.unwrap_or_default().to_string(),
-                state.canonical_label().to_string(),
-            )
-        }
-    } else {
-        (
-            target_lang_override.unwrap_or_default().to_string(),
-            state.canonical_label().to_string(),
-        )
-    };
-    sink.on_event(FfiAppEvent::StateChanged {
-        state,
-        state_label,
-        target_lang,
-    });
-}
-
 fn forward_runtime_event(
     event: SessionEvent,
     snapshot: &Mutex<TrackedSnapshot>,
     session_id: u64,
     sink: &dyn NativeEventSink,
+    voice_name: Option<&str>,
 ) {
-    match event {
-        SessionEvent::StartupReady(info) => {
-            if let Ok(mut tracked) = snapshot.lock() {
-                if tracked.session_id == session_id {
-                    tracked.snapshot.state = info.initial_state;
-                    tracked.snapshot.state_label = info.initial_state.canonical_label().to_string();
-                    tracked.snapshot.target_lang.clone_from(&info.target_lang);
-                    tracked.snapshot.is_running = true;
-                }
+    let update_state = |state: TransportState, apply: &dyn Fn(&mut FfiStateSnapshot)| {
+        let state_label = state.canonical_label().to_string();
+        let mut target_lang = String::new();
+        if let Ok(mut tracked) = snapshot.lock() {
+            if tracked.session_id == session_id {
+                let current = &mut tracked.snapshot;
+                current.state = state;
+                current.state_label.clone_from(&state_label);
+                apply(current);
+                target_lang.clone_from(&current.target_lang);
             }
+        }
+        FfiAppEvent::StateChanged {
+            state,
+            state_label,
+            target_lang,
+        }
+    };
+    match event {
+        SessionEvent::PttTiming(row) => eprintln!("SONLO_PTT_TIMING {row}"),
+        SessionEvent::StartupReady(info) => {
+            let confirmed = FfiConfirmedSession {
+                pipeline: info.pipeline.as_str().into(),
+                model_id: info.model_id,
+                input_device: info.input_device,
+                monitor_speakers: info.monitor_speakers,
+                voice_name: voice_name.map(str::to_owned),
+            };
+            let changed = update_state(info.initial_state, &|current| {
+                current.target_lang.clone_from(&info.target_lang);
+                current.confirmed = Some(confirmed.clone());
+            });
             sink.on_event(FfiAppEvent::SessionReady {
-                target_lang: info.target_lang.clone(),
+                target_lang: info.target_lang,
                 route: info.route,
                 aec_status: info.aec_status,
+                confirmed: Some(confirmed),
             });
-            emit_state_changed(
-                snapshot,
-                session_id,
-                sink,
-                info.initial_state,
-                Some(&info.target_lang),
-                None,
-            );
+            sink.on_event(changed);
         }
         SessionEvent::StateChanged {
-            state, target_lang, ..
+            state, turn_gen, ..
         } => {
-            emit_state_changed(snapshot, session_id, sink, state, Some(&target_lang), None);
+            let changed = update_state(state, &|_| {});
+            if let Some(turn) = turn_gen {
+                sink.on_turn_started(turn);
+            }
+            sink.on_event(changed);
         }
         SessionEvent::LanguageSwitching { target_lang, .. } => {
             sink.on_event(FfiAppEvent::LanguageChanged {
@@ -752,14 +786,19 @@ fn forward_runtime_event(
             });
         }
         SessionEvent::LanguageReady { target_lang, state } => {
+            let changed = update_state(state, &|current| {
+                current.target_lang.clone_from(&target_lang);
+            });
             sink.on_event(FfiAppEvent::LanguageChanged {
-                target_lang: target_lang.clone(),
+                target_lang,
                 ready: true,
             });
-            emit_state_changed(snapshot, session_id, sink, state, Some(&target_lang), None);
+            sink.on_event(changed);
         }
-        SessionEvent::LanguageSwitchRejected { reason, .. }
-        | SessionEvent::PttStartRejected { reason } => {
+        SessionEvent::LanguageSwitchRejected { busy, reason } => {
+            sink.on_language_rejected(busy, reason);
+        }
+        SessionEvent::PttStartRejected { reason } => {
             sink.on_event(FfiAppEvent::Error { message: reason });
         }
         SessionEvent::TranscriptUpdate {
@@ -780,45 +819,45 @@ fn forward_runtime_event(
         SessionEvent::TurnDraining { state, .. }
         | SessionEvent::SilentDiscard { state }
         | SessionEvent::PassthroughReleased { state } => {
-            emit_state_changed(snapshot, session_id, sink, state, None, None);
+            sink.on_event(update_state(state, &|_| {}));
         }
         SessionEvent::TurnCompleted {
             turn_gen,
             turns_completed,
             state,
         } => {
-            emit_state_changed(
-                snapshot,
-                session_id,
-                sink,
-                state,
-                None,
-                Some(turns_completed),
-            );
+            sink.on_event(update_state(state, &|current| {
+                current.turns_completed = turns_completed;
+            }));
             sink.on_event(FfiAppEvent::TurnCompleted {
                 turn_gen,
                 turns_completed,
             });
         }
         SessionEvent::ConnectionDegraded { state, reason, .. } => {
-            emit_state_changed(snapshot, session_id, sink, state, None, None);
+            sink.on_event(update_state(state, &|current| current.degraded = true));
             sink.on_event(FfiAppEvent::ConnectionStatus {
                 degraded: true,
                 message: reason,
             });
         }
         SessionEvent::ConnectionRecovered { state } => {
-            emit_state_changed(snapshot, session_id, sink, state, None, None);
+            sink.on_event(update_state(state, &|current| current.degraded = false));
             sink.on_event(FfiAppEvent::ConnectionStatus {
                 degraded: false,
                 message: "reconnected".to_string(),
             });
         }
+        SessionEvent::DeviceStatusChanged { reason, state } => {
+            sink.on_event(update_state(state, &|_| {}));
+            sink.on_event(FfiAppEvent::DeviceStatusChanged { reason, state });
+        }
         SessionEvent::ScreenLockForcedRelease { state } => {
-            emit_state_changed(snapshot, session_id, sink, state, None, None);
+            sink.on_event(update_state(state, &|_| {}));
             sink.on_event(FfiAppEvent::ScreenLockReleased { state });
         }
         SessionEvent::SessionStopped { .. }
+        | SessionEvent::PttReleaseRequired
         | SessionEvent::InputModeChanged { .. }
         | SessionEvent::FirstAudioLatency { .. }
         | SessionEvent::QueuedTurnUnblocked { .. }
@@ -827,6 +866,19 @@ fn forward_runtime_event(
         | SessionEvent::IdleRefreshStarted
         | SessionEvent::Stopping
         | SessionEvent::Notice { .. } => {}
+    }
+}
+
+impl FfiSessionConfig {
+    pub fn mic_selector(&self) -> Result<MicSelector, FfiError> {
+        match (&self.input_device_uid, &self.input_device) {
+            (Some(uid), None) if !uid.trim().is_empty() => Ok(MicSelector::ExactUid(uid.clone())),
+            (None, Some(name)) => Ok(MicSelector::ExactName(name.clone())),
+            (None, None) => Ok(MicSelector::SystemDefault),
+            _ => Err(FfiError::InvalidConfig(
+                "invalid microphone selection".into(),
+            )),
+        }
     }
 }
 

@@ -479,6 +479,7 @@ mod tests {
                 devices_result: Mutex::new(Ok(FfiDeviceSnapshot {
                     platform: FfiPlatform::MacOs,
                     physical_mics: vec![FfiAudioDevice {
+                        uid_reliable: false,
                         uid: "mic-1".into(),
                         name: "Built-in Mic".into(),
                         is_default: true,
@@ -520,6 +521,37 @@ mod tests {
     }
 
     impl EngineFacade for FakeEngine {
+        fn set_target_language(&self, lang: &str) -> Result<(), FfiError> {
+            let guard = self.sink.lock().expect("sink");
+            let sink = guard.as_ref().ok_or(FfiError::NotRunning)?;
+            match lang {
+                "ja" => {
+                    sink.on_turn_started(7);
+                    sink.on_event(FfiAppEvent::LanguageChanged {
+                        target_lang: lang.into(),
+                        ready: false,
+                    });
+                    sink.on_event(FfiAppEvent::LanguageChanged {
+                        target_lang: "fr".into(),
+                        ready: true,
+                    });
+                    sink.on_event(FfiAppEvent::Error {
+                        message: "private".into(),
+                    });
+                    sink.on_event(FfiAppEvent::LanguageChanged {
+                        target_lang: lang.into(),
+                        ready: true,
+                    });
+                }
+                "fr" => sink.on_language_rejected(true, "private".into()),
+                "de" => sink.on_language_rejected(false, "private".into()),
+                "es" => return Err(FfiError::Runtime("private".into())),
+                "it" => {}
+                _ => panic!("unexpected language"),
+            }
+            Ok(())
+        }
+
         fn inspect_devices(&self) -> Result<FfiDeviceSnapshot, FfiError> {
             self.calls
                 .lock()
@@ -564,7 +596,7 @@ mod tests {
             Ok(())
         }
 
-        fn ptt_down(&self) -> Result<(), FfiError> {
+        fn ptt_down(&self, _raw: Option<u64>) -> Result<(), FfiError> {
             self.calls
                 .lock()
                 .expect("calls lock")
@@ -624,6 +656,65 @@ mod tests {
         }
     }
 
+    /// [TC-FFI-021] Only matching readiness resolves a pending switch.
+    #[test]
+    fn helper_language_switch_correlates_results_and_redacts_errors() {
+        let engine = FakeEngine::new().with_start_events(vec![FfiAppEvent::SessionReady {
+            target_lang: "en".into(),
+            route: "mic".into(),
+            aec_status: "active".into(),
+            confirmed: None,
+        }]);
+        let mut input =
+            String::from("{\"cmd\":\"start\",\"api_key\":\"mock\",\"target_lang\":\"en\"}\n");
+        for (id, lang) in ["ja", "fr", "de", "es", "it", "ja", "private"]
+            .iter()
+            .enumerate()
+        {
+            input.push_str(
+                &json!({"cmd":"set_target_language","request_id":id,"target_lang":lang})
+                    .to_string(),
+            );
+            input.push('\n');
+        }
+        let output = SharedBuffer::new();
+        run_session_loop(&engine, requests(input), output.clone());
+        let lines = output.json_lines();
+        assert_eq!(lines[0], example("compatible"));
+        assert_eq!(lines[1]["SessionReady"]["live_language"], true);
+        for id in 3..=8 {
+            assert!(lines.contains(&json!({"id":id,"reply":{"ok":{}}})));
+        }
+        assert!(!output.contents().contains("private"));
+        let results: Vec<_> = lines
+            .iter()
+            .filter_map(|v| v.get("LanguageSwitchResult").cloned())
+            .collect();
+        let result = |id: u64, lang: &str, status: &str| json!({"request_id":id,"target_lang":lang,"status":status,"through_turn_gen":7});
+        assert_eq!(
+            results,
+            vec![
+                result(0, "ja", "ready"),
+                result(1, "fr", "busy"),
+                result(2, "de", "rejected"),
+                result(3, "es", "rejected"),
+                result(5, "ja", "busy"),
+            ]
+        );
+        let error = lines
+            .iter()
+            .position(|v| v["Error"]["message"] == "session_error")
+            .expect("unrelated error");
+        assert!(
+            error
+                < lines
+                    .iter()
+                    .position(|v| v.get("LanguageSwitchResult").is_some())
+                    .expect("ready")
+        );
+        assert!(lines.contains(&json!({"id":9,"reply":{"failure":"invalid_config"}})));
+    }
+
     struct TempDirGuard(PathBuf);
 
     impl TempDirGuard {
@@ -645,6 +736,115 @@ mod tests {
         }
     }
 
+    fn example(name: &str) -> Value {
+        let examples: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/engine-ipc/v1.json"
+        ))
+        .expect("shared examples");
+        examples[name].clone()
+    }
+
+    fn requests(input: impl AsRef<[u8]>) -> Cursor<Vec<u8>> {
+        let mut wire = format!("{}\n", example("hello")).into_bytes();
+        for (index, line) in input.as_ref().split(|b| *b == b'\n').enumerate() {
+            if !line.is_empty() {
+                write!(wire, "{{\"id\":{},\"req\":", index + 2).expect("envelope");
+                wire.extend_from_slice(line);
+                wire.extend_from_slice(b"}\n");
+            }
+        }
+        Cursor::new(wire)
+    }
+
+    /// [TC-FFI-021]
+    #[test]
+    fn sonlo_engine_v1_examples_match_devices_session_and_control_replies() {
+        for (commands, replies) in [
+            (vec!["devices", "down"], vec!["snapshot", "failure"]),
+            (vec!["start", "down"], vec!["started", "ok"]),
+        ] {
+            let engine = FakeEngine::new();
+            let out = SharedBuffer::new();
+            let input = ["hello", commands[0], commands[1]].map(|key| example(key).to_string());
+            run_session_loop(&engine, Cursor::new(input.join("\n")), out.clone());
+            let lines = out.json_lines();
+            assert_eq!(lines[0], example("compatible"));
+            assert_eq!(lines[1], example(replies[0]));
+            assert_eq!(lines[2], example(replies[1]));
+        }
+    }
+
+    /// [TC-FFI-022]
+    #[test]
+    fn sonlo_engine_unnegotiated_or_invalid_requests_never_reach_engine() {
+        for input in [
+            r#"{"cmd":"start","api_key":"private","target_lang":"en"}"#,
+            r#"{"id":1,"req":{"cmd":"devices"}}"#,
+            r#"{"id":1,"req":{"cmd":"hello","version":2}}"#,
+            r#"{"id":0,"req":{"cmd":"hello","version":1}}"#,
+            r#"{"id":1,"req":{"cmd":"hello","version":1},"pcm":[]}"#,
+            r#"{"id":1,"req":{"cmd":"hello","version":1,"pcm":[]}}"#,
+        ] {
+            let engine = FakeEngine::new();
+            let out = SharedBuffer::new();
+            let wire = format!("{input}\n{}", example("start"));
+            run_session_loop(&engine, Cursor::new(wire), out.clone());
+            assert!(engine.calls().is_empty());
+            assert!(!out.contents().contains("private"));
+            assert!(out.contents().contains("failure"));
+        }
+        let engine = FakeEngine::new();
+        let out = SharedBuffer::new();
+        let wire = format!(
+            "{}\n{}\n{}\n{}",
+            example("hello"),
+            example("devices"),
+            example("start"),
+            r#"{"id":1,"req":{"cmd":"down"}}"#
+        );
+        run_session_loop(&engine, Cursor::new(wire), out.clone());
+        assert_eq!(engine.calls(), vec![EngineCall::Devices]);
+        assert_eq!(out.json_lines()[1], example("snapshot"));
+    }
+
+    /// [TC-FFI-023]
+    #[test]
+    fn sonlo_engine_repeated_hello_preserves_screen_lock_before_stop() {
+        let engine = FakeEngine::new();
+        let out = SharedBuffer::new();
+        let wire = [
+            example("hello"),
+            example("start"),
+            example("down"),
+            json!({"id":4,"req":{"cmd":"hello","version":1}}),
+            json!({"id":5,"req":{"cmd":"lock"}}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+        run_session_loop(&engine, Cursor::new(wire), out.clone());
+        assert_eq!(
+            engine.calls(),
+            vec![
+                EngineCall::Start,
+                EngineCall::Down,
+                EngineCall::Lock,
+                EngineCall::Stop
+            ]
+        );
+        assert_eq!(
+            out.json_lines(),
+            vec![
+                example("compatible"),
+                example("started"),
+                example("ok"),
+                json!({"id":4,"reply":{"failure":"engine_incompatible"}}),
+                json!({"ScreenLockReleased": {"state": "Ready"}}),
+                json!({"SessionStopped": {"turns_completed": 1}}),
+                json!({"id":5,"reply":{"ok":{}}}),
+            ]
+        );
+    }
+
     /// [TC-FFI-012]
     #[test]
     fn sonlo_engine_devices_command_returns_device_snapshot_json() {
@@ -654,20 +854,54 @@ mod tests {
 
         run_session_loop(
             &engine,
-            Cursor::new(b"{\"cmd\":\"devices\"}\n".as_slice()),
+            requests(b"{\"cmd\":\"devices\"}\n".as_slice()),
             out.clone(),
         );
 
         let lines = out.json_lines();
+        assert_eq!(lines[0], example("compatible"));
+        let lines = &lines[1..];
         assert_eq!(lines.len(), 1, "expected exactly one JSON response line");
-        let devices_value = lines[0]
+        assert_eq!(lines[0]["id"], 2);
+        let devices_value = lines[0]["reply"]
             .get("devices")
-            .expect("response must have top-level `devices` key");
+            .expect("response must have `devices` key");
         let parsed: FfiDeviceSnapshot =
             serde_json::from_value(devices_value.clone()).expect("valid FfiDeviceSnapshot JSON");
         assert_eq!(parsed.platform, expected.platform);
         assert_eq!(parsed.aec_capability, expected.aec_capability);
         assert_eq!(parsed.virtual_mic_ready, expected.virtual_mic_ready);
+    }
+
+    /// [TC-FFI-024]
+    #[test]
+    fn helper_uid_invalid_requests_recover_without_substitution() {
+        let engine = FakeEngine::new();
+        let out = SharedBuffer::new();
+        let mut commands = String::new();
+        for (uid, name) in [
+            (" ", None),
+            ("B", Some("USB")),
+            ("B", Some("")),
+            (" B ", None),
+        ] {
+            commands.push_str(&json!({"cmd":"start","api_key":"test","target_lang":"en","input_device":name,"input_device_uid":uid}).to_string());
+            commands.push(char::from(10));
+        }
+        run_session_loop(&engine, requests(commands.as_bytes()), out.clone());
+        assert_eq!(engine.started_configs().len(), 1);
+        assert_eq!(
+            engine.started_configs()[0].input_device_uid.as_deref(),
+            Some(" B ")
+        );
+        assert_eq!(
+            out.json_lines()[1..4],
+            [
+                json!({"id":2,"reply":{"failure":"invalid_config"}}),
+                json!({"id":3,"reply":{"failure":"invalid_config"}}),
+                json!({"id":4,"reply":{"failure":"invalid_config"}})
+            ]
+        );
     }
 
     /// [TC-FFI-019]
@@ -683,16 +917,17 @@ mod tests {
             "{\"cmd\":\"down\"}\n",
         );
 
-        run_session_loop(&engine, Cursor::new(input), out.clone());
+        run_session_loop(&engine, requests(input), out.clone());
 
         assert_eq!(
             out.json_lines(),
             vec![
+                example("compatible"),
                 json!({"failure": "invalid_command"}),
                 json!({"failure": "invalid_command"}),
                 json!({"failure": "invalid_command"}),
                 json!({"failure": "invalid_command"}),
-                json!({"failure": "not_running"}),
+                json!({"id":6,"reply":{"failure":"not_running"}}),
             ]
         );
         assert_eq!(engine.calls(), vec![EngineCall::Down]);
@@ -711,16 +946,85 @@ mod tests {
         });
         let input = format!("{start}\n{{\"cmd\":\"up\"}}\n");
 
-        run_session_loop(&engine, io::BufReader::new(input.as_bytes()), out.clone());
+        run_session_loop(&engine, requests(input.as_bytes()), out.clone());
 
         assert_eq!(
             out.json_lines(),
             vec![
+                example("compatible"),
                 json!({"failure": "invalid_command"}),
-                json!({"failure": "not_running"}),
+                json!({"id":3,"reply":{"failure":"not_running"}}),
             ]
         );
         assert_eq!(engine.calls(), vec![EngineCall::Up]);
+    }
+
+    /// [TC-FFI-019]
+    #[test]
+    fn offline_start_requires_explicit_boolean_consent() {
+        for pipeline in ["live-prompt", "live-translate"] {
+            for voice in [None, Some("Kore")] {
+                for value in [
+                    None,
+                    Some(json!(false)),
+                    Some(json!(true)),
+                    Some(json!(1)),
+                    Some(json!("true")),
+                    Some(json!(null)),
+                ] {
+                    let engine = FakeEngine::new();
+                    let mut input = json!({"cmd":"start","api_key":"fixture","target_lang":"en","pipeline":pipeline,"voice_name":voice});
+                    if let Some(v) = &value {
+                        input["allow_offline_passthrough"] = v.clone();
+                    }
+                    run_session_loop(&engine, requests(input.to_string()), SharedBuffer::new());
+                    let configs = engine.started_configs();
+                    if value.as_ref().is_some_and(|v| !v.is_boolean()) {
+                        assert!(configs.is_empty());
+                    } else {
+                        assert_eq!(configs.len(), 1);
+                        assert_eq!(
+                            serde_json::to_value(&configs[0]).unwrap()["allow_offline_passthrough"],
+                            json!(value == Some(json!(true)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// [TC-FFI-030]
+    #[test]
+    fn ptt_timing_helper_accepts_raw_down_and_rejects_other_clock_fields() {
+        let engine = FakeEngine::new();
+        let out = SharedBuffer::new();
+        let input = concat!(
+            "{\"cmd\":\"down\",\"t0_uptime_raw_ns\":12345}\n",
+            "{\"cmd\":\"down\",\"t0_ns\":12345}\n",
+            "{\"cmd\":\"down\"}\n",
+        );
+        run_session_loop(&engine, requests(input), out.clone());
+        assert_eq!(engine.calls(), vec![EngineCall::Down, EngineCall::Down]);
+        assert_eq!(
+            out.json_lines(),
+            vec![
+                example("compatible"),
+                json!({"id":2,"reply":{"failure":"not_running"}}),
+                json!({"failure":"invalid_command"}),
+                json!({"id":4,"reply":{"failure":"not_running"}}),
+            ]
+        );
+    }
+
+    /// [TC-FFI-021] The helper preserves explicit backup consent.
+    #[test]
+    fn sonlo_engine_backup_reaches_session_config() {
+        let engine = FakeEngine::new();
+        let input = r#"{"cmd":"start","api_key":"fixture","target_lang":"en","pipeline":"live-translate","backup_pipeline":"live-prompt"}"#;
+        run_session_loop(&engine, requests(input), SharedBuffer::new());
+        let configs = engine.started_configs();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].backup_pipeline.as_deref(), Some("live-prompt"));
     }
 
     /// [TC-FFI-018]
@@ -731,7 +1035,7 @@ mod tests {
             let input = format!(
                 r#"{{"cmd":"start","api_key":"test-key","target_lang":"en","pipeline":"{pipeline}","voice_name":"Novel"}}"#
             );
-            run_session_loop(&engine, Cursor::new(input), SharedBuffer::new());
+            run_session_loop(&engine, requests(input), SharedBuffer::new());
             let configs = engine.started_configs();
             assert_eq!(configs.len(), 1);
             assert_eq!(configs[0].pipeline.as_deref(), Some(pipeline));
@@ -747,6 +1051,7 @@ mod tests {
                 target_lang: "en".into(),
                 route: "virtual_mic".into(),
                 aec_status: "VoiceProcessingIO".into(),
+                confirmed: None,
             },
             FfiAppEvent::StateChanged {
                 state: TransportState::Ready,
@@ -773,7 +1078,7 @@ mod tests {
         );
         let out = SharedBuffer::new();
 
-        run_session_loop(&engine, Cursor::new(input.as_bytes()), out.clone());
+        run_session_loop(&engine, requests(input.as_bytes()), out.clone());
 
         assert_eq!(
             engine.calls(),
@@ -790,8 +1095,10 @@ mod tests {
         assert_eq!(
             configs[0],
             FfiSessionConfig {
+                allow_offline_passthrough: false,
                 voice_name: None,
                 pipeline: None,
+                backup_pipeline: None,
                 system_prompt: None,
                 terms_prompt: None,
                 provider: "gemini".into(),
@@ -799,6 +1106,7 @@ mod tests {
                 endpoint_url: None,
                 target_lang: "en".into(),
                 source_lang: None,
+                input_device_uid: None,
                 input_device: None,
                 aec_mode: "auto".into(),
                 monitor_speakers: false,
@@ -812,6 +1120,14 @@ mod tests {
             "stdout must never leak API key: {raw_stdout}"
         );
         let lines = out.json_lines();
+        assert_eq!(lines[5], json!({"id":2,"reply":{"started":{}}}));
+        for (index, id) in [(6, 3), (7, 4), (9, 5)] {
+            assert_eq!(lines[index], json!({"id":id,"reply":{"ok":{}}}));
+        }
+        let lines: Vec<_> = lines
+            .into_iter()
+            .filter(|v| v.get("id").is_none())
+            .collect();
         assert_eq!(lines.len(), 5, "expected 4 start events + SessionStopped");
         assert!(lines[0].get("SessionReady").is_some());
         assert!(lines[1].get("StateChanged").is_some());
@@ -830,7 +1146,7 @@ mod tests {
         );
         run_session_loop(
             &engine_with_mic,
-            Cursor::new(input_with_mic.as_bytes()),
+            requests(input_with_mic.as_bytes()),
             SharedBuffer::new(),
         );
         let mic_cfg = &engine_with_mic.started_configs()[0];
@@ -848,16 +1164,19 @@ mod tests {
         );
         run_session_loop(
             &engine_blank_mic,
-            Cursor::new(input_blank_mic.as_bytes()),
+            requests(input_blank_mic.as_bytes()),
             SharedBuffer::new(),
         );
         assert_eq!(engine_blank_mic.started_configs()[0].input_device, None);
 
         let cmd = HelperCommand::Start {
             api_key: Zeroizing::new("debug-secret-key".into()),
+            allow_offline_passthrough: false,
             voice_name: None,
             pipeline: Some("live-translate".into()),
+            backup_pipeline: None,
             target_lang: "en".into(),
+            input_device_uid: None,
             input_device: None,
             monitor_speakers: false,
         };
@@ -887,7 +1206,7 @@ mod tests {
         );
 
         let out = SharedBuffer::new();
-        run_session_loop(&engine, Cursor::new(raw_input.as_slice()), out.clone());
+        run_session_loop(&engine, requests(raw_input.as_slice()), out.clone());
 
         let raw_stdout = out.contents();
         for forbidden in ["LEAK_ME_", "ws://evil", "xx-invalid"] {
@@ -900,14 +1219,15 @@ mod tests {
         assert_eq!(
             lines,
             vec![
+                example("compatible"),
                 json!({"failure": "invalid_command"}),
                 json!({"failure": "invalid_command"}),
                 json!({"failure": "invalid_command"}),
                 json!({"failure": "invalid_command"}),
-                json!({"failure": "not_running"}),
-                json!({"failure": "not_running"}),
-                json!({"failure": "invalid_config"}),
-                json!({"failure": "invalid_config"}),
+                json!({"id":6,"reply":{"failure":"not_running"}}),
+                json!({"id":7,"reply":{"failure":"not_running"}}),
+                json!({"id":8,"reply":{"failure":"invalid_config"}}),
+                json!({"id":9,"reply":{"failure":"invalid_config"}}),
             ]
         );
 
@@ -919,7 +1239,7 @@ mod tests {
         let fake_out = SharedBuffer::new();
         run_session_loop(
             &fake,
-            Cursor::new(b"{\"cmd\":\"devices\"}\n{\"cmd\":\"down\"}\n".as_slice()),
+            requests(b"{\"cmd\":\"devices\"}\n{\"cmd\":\"down\"}\n".as_slice()),
             fake_out.clone(),
         );
         let fake_raw = fake_out.contents();
@@ -927,8 +1247,9 @@ mod tests {
         assert_eq!(
             fake_out.json_lines(),
             vec![
-                json!({"failure": "audio_error"}),
-                json!({"failure": "runtime_error"}),
+                example("compatible"),
+                json!({"id":2,"reply":{"failure":"audio_error"}}),
+                json!({"id":3,"reply":{"failure":"runtime_error"}}),
             ]
         );
     }
@@ -962,7 +1283,7 @@ mod tests {
         );
         let out = SharedBuffer::new();
 
-        run_session_loop(&engine, Cursor::new(input.as_bytes()), out.clone());
+        run_session_loop(&engine, requests(input.as_bytes()), out.clone());
 
         let raw = out.contents();
         for forbidden in [
@@ -977,6 +1298,7 @@ mod tests {
             );
         }
         let lines = out.json_lines();
+        let lines = &lines[1..];
         assert_eq!(lines[0], json!({"Error": {"message": "session_error"}}));
         assert_eq!(
             lines[1],
@@ -1020,7 +1342,7 @@ mod tests {
         let double_out = SharedBuffer::new();
         run_session_loop(
             &natural_engine,
-            Cursor::new(double_start.as_bytes()),
+            requests(double_start.as_bytes()),
             double_out.clone(),
         );
         assert_eq!(
@@ -1031,8 +1353,10 @@ mod tests {
         assert_eq!(
             double_out.json_lines(),
             vec![
+                example("compatible"),
                 json!({"SessionStopped": {"turns_completed": 0}}),
-                json!({"failure": "already_running"}),
+                example("started"),
+                json!({"id":3,"reply":{"failure":"already_running"}}),
             ]
         );
 
@@ -1046,7 +1370,7 @@ mod tests {
         let lock_out = SharedBuffer::new();
         run_session_loop(
             &lock_engine,
-            Cursor::new(lock_input.as_bytes()),
+            requests(lock_input.as_bytes()),
             lock_out.clone(),
         );
         assert_eq!(
@@ -1062,8 +1386,12 @@ mod tests {
         assert_eq!(
             lock_events,
             vec![
+                example("compatible"),
+                example("started"),
+                example("ok"),
                 json!({"ScreenLockReleased": {"state": "Ready"}}),
                 json!({"SessionStopped": {"turns_completed": 1}}),
+                json!({"id":4,"reply":{"ok":{}}}),
             ]
         );
 
@@ -1076,7 +1404,7 @@ mod tests {
         let stop_out = SharedBuffer::new();
         run_session_loop(
             &stop_engine,
-            Cursor::new(stop_input.as_bytes()),
+            requests(stop_input.as_bytes()),
             stop_out.clone(),
         );
         assert_eq!(
@@ -1085,24 +1413,29 @@ mod tests {
         );
         assert_eq!(
             stop_out.json_lines(),
-            vec![json!({"SessionStopped": {"turns_completed": 1}})]
+            vec![
+                example("compatible"),
+                example("started"),
+                json!({"SessionStopped": {"turns_completed": 1}}),
+                example("ok"),
+            ]
         );
 
         let eof_engine = FakeEngine::new();
         let eof_input = "{\"cmd\":\"start\",\"api_key\":\"k1\",\"target_lang\":\"en\",\"input_device\":null,\"monitor_speakers\":false}\n";
         let eof_out = SharedBuffer::new();
-        run_session_loop(
-            &eof_engine,
-            Cursor::new(eof_input.as_bytes()),
-            eof_out.clone(),
-        );
+        run_session_loop(&eof_engine, requests(eof_input.as_bytes()), eof_out.clone());
         assert_eq!(
             eof_engine.calls(),
             vec![EngineCall::Start, EngineCall::Stop]
         );
         assert_eq!(
             eof_out.json_lines(),
-            vec![json!({"SessionStopped": {"turns_completed": 1}})]
+            vec![
+                example("compatible"),
+                example("started"),
+                json!({"SessionStopped": {"turns_completed": 1}}),
+            ]
         );
 
         for idle_cmd in ["{\"cmd\":\"stop\"}\n", "{\"cmd\":\"lock\"}\n"] {
@@ -1110,11 +1443,12 @@ mod tests {
             let idle_out = SharedBuffer::new();
             run_session_loop(
                 &idle_engine,
-                Cursor::new(idle_cmd.as_bytes()),
+                requests(idle_cmd.as_bytes()),
                 idle_out.clone(),
             );
-            assert!(
-                idle_out.contents().is_empty(),
+            assert_eq!(
+                idle_out.json_lines(),
+                vec![example("compatible"), json!({"id":2,"reply":{"ok":{}}})],
                 "idle shutdown command `{idle_cmd}` should not emit failure"
             );
         }
@@ -1164,5 +1498,36 @@ mod tests {
         let empty_dir = TempDirGuard::new("empty");
         let empty_exe = empty_dir.0.join("sonlo-engine");
         assert_eq!(resolve_manifest_path_near_exe(&empty_exe), None);
+    }
+
+    /// [TC-FFI-021]
+    #[test]
+    fn diagnostics_helper_writes_private_frames_and_redacts_commands() {
+        use sonlo_ffi::{FfiDiagnostic, RuntimeCategory};
+        let out = SharedBuffer::new();
+        let sink = StdoutEventSink {
+            writer: Arc::new(JsonLineWriter::new(out.clone())),
+            pending: Mutex::new(None),
+            through_turn: AtomicU64::new(0),
+        };
+        sink.on_diagnostic(FfiDiagnostic::AudioHealth {
+            dropped_frames: Some(3),
+            render_errors: Some(0),
+            output_underruns: 2,
+        });
+        sink.on_diagnostic(FfiDiagnostic::RuntimeError(RuntimeCategory::Audio));
+        sink.on_event(FfiAppEvent::Error {
+            message: "CANARY".into(),
+        });
+        assert_eq!(
+            out.json_lines(),
+            vec![
+                json!({"audio_health":{"dropped_frames":3,"render_errors":0,"output_underruns":2}}),
+                json!({"runtime_error":"audio"}),
+                json!({"Error":{"message":"session_error"}})
+            ]
+        );
+        let cmd: HelperCommand = serde_json::from_value(json!({"cmd":"start","api_key":"CANARY","target_lang":"CANARY","input_device":"CANARY","voice_name":"CANARY"})).unwrap();
+        assert!(!format!("{cmd:?}").contains("CANARY"));
     }
 }

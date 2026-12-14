@@ -829,3 +829,159 @@ fn forward_runtime_event(
         | SessionEvent::Notice { .. } => {}
     }
 }
+
+#[cfg(test)]
+mod device_events {
+    use super::*;
+    use sonlo_runtime::devices::DeviceReason;
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<FfiAppEvent>>);
+
+    impl NativeEventSink for Events {
+        fn on_event(&self, event: FfiAppEvent) {
+            self.0.lock().expect("event lock").push(event);
+        }
+    }
+
+    /// [TC-FFI-021]
+    #[test]
+    fn device_events_runtime_status_reaches_engine_json() {
+        let engine = NativeAppEngine::new().expect("engine");
+        let sink = Events::default();
+        for (reason, code) in [
+            (DeviceReason::WriterLost, "writer_lost"),
+            (DeviceReason::Restored, "restored"),
+        ] {
+            forward_runtime_event(
+                SessionEvent::DeviceStatusChanged {
+                    reason,
+                    state: TransportState::Ready,
+                },
+                &engine.snapshot,
+                0,
+                &sink,
+                None,
+            );
+            let events = sink.0.lock().expect("event lock");
+            assert_eq!(
+                serde_json::to_value(events.last()).expect("event JSON"),
+                serde_json::json!({"DeviceStatusChanged":{"reason":code,"state":"Ready"}})
+            );
+            assert_eq!(engine.state_snapshot().state, TransportState::Ready);
+        }
+    }
+
+    /// [TC-FFI-022]
+    #[test]
+    fn device_events_stale_press_preserves_recovery_and_reports_real_rejections() {
+        let engine = NativeAppEngine::new().expect("engine");
+        let sink = Events::default();
+        let forward = |event| forward_runtime_event(event, &engine.snapshot, 0, &sink, None);
+        for reason in [DeviceReason::InputLost, DeviceReason::Restored] {
+            forward(SessionEvent::DeviceStatusChanged {
+                reason,
+                state: TransportState::Ready,
+            });
+        }
+        let events = || sink.0.lock().expect("event lock");
+        assert!(matches!(
+            events().as_slice(),
+            [
+                FfiAppEvent::StateChanged { .. },
+                FfiAppEvent::DeviceStatusChanged {
+                    reason: DeviceReason::InputLost,
+                    ..
+                },
+                FfiAppEvent::StateChanged { .. },
+                FfiAppEvent::DeviceStatusChanged {
+                    reason: DeviceReason::Restored,
+                    ..
+                }
+            ]
+        ));
+        forward(SessionEvent::PttReleaseRequired);
+        assert_eq!(events().len(), 4);
+
+        forward(SessionEvent::PttStartRejected {
+            reason: "capture failed".into(),
+        });
+        assert!(matches!(&events()[4..], [FfiAppEvent::Error { .. }]));
+        forward(SessionEvent::LanguageSwitchRejected {
+            busy: false,
+            reason: "unsupported language".into(),
+        });
+        assert!(matches!(&events()[5..], [FfiAppEvent::Error { .. }]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PollingSink<'a>(&'a NativeAppEngine, bool, &'static str);
+
+    impl NativeEventSink for PollingSink<'_> {
+        fn on_event(&self, _: FfiAppEvent) {
+            let snap = self.0.state_snapshot();
+            assert_eq!(snap.target_lang, self.2);
+            assert_eq!(
+                serde_json::to_value(snap).expect("snapshot")["degraded"],
+                self.1
+            );
+        }
+    }
+
+    /// [TC-FFI-022] Callbacks can poll the current connection and confirmed language.
+    #[test]
+    fn ffi_callbacks_during_recovery_observe_committed_snapshot() {
+        let engine = NativeAppEngine::new().expect("engine");
+        let state = TransportState::Ready;
+        for (event, degraded, lang) in [
+            (
+                SessionEvent::LanguageReady {
+                    target_lang: "en".into(),
+                    state,
+                },
+                false,
+                "en",
+            ),
+            (
+                SessionEvent::ConnectionDegraded {
+                    state,
+                    reason: "offline".into(),
+                    backpressure_timeout: false,
+                },
+                true,
+                "en",
+            ),
+            (
+                SessionEvent::StateChanged {
+                    state,
+                    target_lang: "ja".into(),
+                    turn_gen: None,
+                    has_background_draining: false,
+                },
+                true,
+                "en",
+            ),
+            (SessionEvent::ConnectionRecovered { state }, false, "en"),
+            (
+                SessionEvent::LanguageReady {
+                    target_lang: "ja".into(),
+                    state,
+                },
+                false,
+                "ja",
+            ),
+        ] {
+            forward_runtime_event(
+                event,
+                &engine.snapshot,
+                0,
+                &PollingSink(&engine, degraded, lang),
+                None,
+            );
+        }
+    }
+}

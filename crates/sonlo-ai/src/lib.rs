@@ -22,6 +22,7 @@ pub use protocol::{
     build_live_prompt_system_instruction, build_live_prompt_system_instruction_with_terms,
     build_setup_message, build_setup_message_for_model, build_setup_message_from_request,
     build_setup_message_with_options, normalize_source_language_hint, render_live_prompt_template,
-    LivePromptParams, SetupMessageRequest, SourceLanguageSetupOptions, TranslationPipeline,
-    DEFAULT_LIVE_PROMPT_MODEL, DEFAULT_LIVE_PROMPT_TEMPLATE, DEFAULT_LIVE_TRANSLATE_MODEL,
+    GeminiVoice, LivePromptParams, SetupMessageRequest, SourceLanguageSetupOptions,
+    TranslationPipeline, DEFAULT_LIVE_PROMPT_MODEL, DEFAULT_LIVE_PROMPT_TEMPLATE,
+    DEFAULT_LIVE_TRANSLATE_MODEL,
 };

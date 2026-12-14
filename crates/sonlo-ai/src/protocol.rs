@@ -228,9 +228,19 @@ pub fn build_live_prompt_system_instruction(
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiVoice(String);
+
+impl GeminiVoice {
+    pub fn new(_name: &str) -> Option<Self> {
+        None
+    }
+}
+
 /// Parameters for one Live setup attempt, including any negotiated source-language hints.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SetupMessageRequest<'a> {
+    pub voice_name: Option<&'a GeminiVoice>,
     pub pipeline: TranslationPipeline,
     pub model_id: &'a str,
     pub target_language_code: &'a str,
@@ -381,6 +391,7 @@ pub fn build_setup_message_with_options(
     source_opts: SourceLanguageSetupOptions<'_>,
 ) -> Value {
     build_setup_message_from_request(&SetupMessageRequest {
+        voice_name: None,
         pipeline: TranslationPipeline::LiveTranslate,
         model_id,
         target_language_code,
@@ -810,6 +821,7 @@ mod tests {
 
     fn prompt_request() -> SetupMessageRequest<'static> {
         SetupMessageRequest {
+            voice_name: None,
             pipeline: TranslationPipeline::LivePrompt,
             model_id: "models/gemini-4-live",
             target_language_code: " EN-gb ",

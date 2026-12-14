@@ -207,6 +207,7 @@ impl SourceLangDeliveryMode {
 
 #[derive(Clone)]
 pub struct AiClientConfig {
+    pub voice_name: Option<crate::GeminiVoice>,
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
     pub terms_prompt: Option<String>,
@@ -308,6 +309,7 @@ impl AiClientConfig {
     ) -> Self {
         Self {
             provider: AiProviderKind::default(),
+            voice_name: None,
             pipeline,
             system_prompt: None,
             terms_prompt: None,
@@ -640,6 +642,7 @@ impl AiLiveClient {
             cfg.model.as_str()
         };
         let setup_json = build_setup_message_from_request(&SetupMessageRequest {
+            voice_name: None,
             pipeline: cfg.pipeline,
             model_id,
             target_language_code: &cfg.target_language,

@@ -136,6 +136,7 @@ fn mock_session_config(
 ) -> SessionConfig {
     SessionConfig {
         provider: AiProviderKind::CustomLiveWs,
+        voice_name: None,
         pipeline: TranslationPipeline::LiveTranslate,
         system_prompt: None,
         terms_prompt: None,

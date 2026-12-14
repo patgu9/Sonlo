@@ -289,6 +289,7 @@ impl NativeAppEngine {
         };
 
         let session_cfg = SessionConfig {
+            voice_name: None,
             pipeline,
             system_prompt: config.system_prompt,
             terms_prompt: config.terms_prompt,

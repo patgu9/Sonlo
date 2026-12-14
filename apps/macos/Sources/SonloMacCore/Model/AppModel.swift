@@ -217,6 +217,13 @@ public final class AppModel {
         defaultModel = settings.defaultModel ?? .livePrompt
     }
 
+    let voicePreview = VoicePreviewController()
+    public private(set) var voices: [TranslationModel: GeminiVoice] = [:]
+
+    public func setVoice(_ voice: GeminiVoice?, for model: TranslationModel) {}
+
+    func loadVoices(using catalog: GeminiVoiceCatalog) async throws -> [VoiceEntry] { [] }
+
     public func setDefaultModel(_ model: TranslationModel) {
         guard enabledModels.contains(model), model != defaultModel else { return }
         guard !isPTTPressed else {

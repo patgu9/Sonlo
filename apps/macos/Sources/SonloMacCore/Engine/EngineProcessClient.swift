@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugStringConvertible {
+    public var voice: GeminiVoice? = nil
     public let pipeline: TranslationModel?
     public let apiKey: String
     public let targetLang: String

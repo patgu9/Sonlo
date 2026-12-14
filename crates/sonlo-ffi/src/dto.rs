@@ -76,6 +76,7 @@ pub struct FfiPreflightReport {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiSessionConfig {
     #[serde(default)]
+    pub voice_name: Option<String>,
     pub pipeline: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,

@@ -359,6 +359,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     };
 
     let session_cfg = SessionConfig {
+        voice_name: None,
         pipeline: opts.pipeline,
         system_prompt: opts.system_prompt,
         terms_prompt: opts.terms_prompt,

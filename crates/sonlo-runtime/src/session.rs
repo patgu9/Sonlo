@@ -93,6 +93,7 @@ pub enum SessionInputSource {
 /// Runtime configuration for [`run_session`].
 #[derive(Clone)]
 pub struct SessionConfig {
+    pub voice_name: Option<sonlo_ai::GeminiVoice>,
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
     pub terms_prompt: Option<String>,

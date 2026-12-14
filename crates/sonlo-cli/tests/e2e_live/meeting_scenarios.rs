@@ -1868,5 +1868,5 @@ fn mtg_ops_04_p0_2_ten_minute_live_reconnect_probe() {
         report["passed"], true,
         "P0-2 10-min live reconnect failed: {report}"
     );
-    assert_eq!(report["mid_turn_hard_drop_passthrough"], true);
+    assert_eq!(report["mid_turn_hard_drop_muted"], true);
 }

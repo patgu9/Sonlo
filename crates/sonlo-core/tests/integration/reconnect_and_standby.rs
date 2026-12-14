@@ -9,8 +9,10 @@ use crate::common::boot_to_ready;
 
 /// [TC-CORE-016]
 #[test]
-fn idle_go_away_promotes_seamlessly_while_active_turn_disconnect_degrades_to_passthrough() {
-    let mut sm = CoreStateMachine::new();
+fn idle_go_away_promotes_seamlessly_while_active_turn_disconnect_requires_fresh_press() {
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
     let lang_ver = sm.active_lang_ver();
 
@@ -66,8 +68,10 @@ fn idle_go_away_promotes_seamlessly_while_active_turn_disconnect_degrades_to_pas
         },
         Duration::from_secs(603),
     );
-    assert_eq!(sm.state(), TransportState::PassthroughLive);
+    assert_eq!(sm.state(), TransportState::PassthroughIdle);
     assert!(!sm.is_billing_notice_active());
+    assert!(sm.requires_key_zero_before_rearm());
+    assert!(!sm.safety_gate().is_capture_open());
 
     let _ = sm.handle_event(
         CoreEvent::ConnectionLost {
@@ -76,7 +80,7 @@ fn idle_go_away_promotes_seamlessly_while_active_turn_disconnect_degrades_to_pas
         },
         Duration::from_secs(604),
     );
-    assert_eq!(sm.state(), TransportState::PassthroughLive);
+    assert_eq!(sm.state(), TransportState::PassthroughIdle);
     let _ = sm.on_ptt_up(Duration::from_secs(605));
     assert_eq!(sm.state(), TransportState::PassthroughIdle);
 }
@@ -163,7 +167,9 @@ fn go_away_delayed_prewarm_retry_limits_and_standby_ttl_expiry() {
 /// [TC-CORE-018]
 #[test]
 fn manual_reconnect_recovers_immediately_when_idle_or_defers_until_ptt_up_when_live() {
-    let mut sm = CoreStateMachine::new();
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
 
     let _ = sm.handle_event(
@@ -229,4 +235,67 @@ fn manual_reconnect_recovers_immediately_when_idle_or_defers_until_ptt_up_when_l
     assert!(up_actions
         .iter()
         .any(|a| matches!(a, CoreAction::ClearAlerts)));
+}
+
+/// [TC-CORE-090]
+#[test]
+fn offline_denied_or_interrupted_press_requires_up_after_reconnect() {
+    for held in [false, true] {
+        let mut sm = CoreStateMachine::new();
+        let now = Duration::ZERO;
+        let conn_gen = boot_to_ready(&mut sm, now);
+        if held {
+            sm.on_ptt_down(now).unwrap();
+        }
+        sm.handle_event(
+            CoreEvent::ConnectionLost {
+                conn_gen,
+                reason: "offline".into(),
+            },
+            now,
+        );
+        assert_eq!(sm.state(), TransportState::OfflineMuted);
+        assert!(sm.on_ptt_down(now).is_err());
+        assert!(!sm.safety_gate().is_capture_open());
+        assert!(sm.requires_key_zero_before_rearm());
+        sm.reconnect(now).unwrap();
+        sm.handle_event(
+            CoreEvent::StandbySetupComplete {
+                conn_gen: sm.standby_conn_gen().unwrap(),
+                lang_ver: sm.requested_lang_ver(),
+            },
+            now,
+        );
+        assert_eq!(sm.state(), TransportState::Ready);
+        assert!(sm.on_ptt_down(now).is_err());
+        assert!(!sm.safety_gate().is_capture_open());
+        sm.on_ptt_up(now);
+        sm.on_ptt_down(now).unwrap();
+        assert_eq!(sm.state(), TransportState::Translating);
+    }
+}
+
+/// [TC-CORE-092]
+#[test]
+fn offline_marker_after_synchronous_cutoff_does_not_claim_output() {
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
+    let conn_gen = boot_to_ready(&mut sm, Duration::ZERO);
+    sm.handle_event(
+        CoreEvent::ConnectionLost {
+            conn_gen,
+            reason: "drop".into(),
+        },
+        Duration::ZERO,
+    );
+    sm.on_ptt_down(Duration::ZERO).unwrap();
+    sm.safety_gate().sync_force_close_all();
+    sm.handle_event(
+        CoreEvent::PassthroughFirstNonZeroSample {
+            turn_gen: sm.active_turn_gen(),
+        },
+        Duration::ZERO,
+    );
+    assert!(sm.transcript_snapshot().entries.is_empty());
 }

@@ -1173,24 +1173,30 @@ extension AppModelStateTests {
         defer { ephemeral.cleanup() }
         let engine = FakeEngineClient()
         let hotkey = FakeHotkeyController()
+        let permission = FakeModifierMonitoringPermissionProvider()
+        permission.authorized = true
+        hotkey.fnPermission = permission
         let model = AppModel(
             settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
             keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
             hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            modifierPermissionProvider: permission,
             engineClient: engine
         )
         await model.refreshDevices()
         model.startSession()
         let session = try #require(engine.snapshotState().sessions.first)
         hotkey.simulatePress()
+        #expect(model.isHotkeyHeld && model.isPTTPressed)
         let initialQueries = engine.snapshotState().queryCount
         for code in ["input_lost", "restored"] {
             let json = #"{"DeviceStatusChanged":{"reason":"\#(code)","state":"Ready"}}"#
             let message = try EngineProtocolCodec.decodeLine(Data(json.utf8))
             session.emit(.message(message))
             for _ in 0..<20 { await Task.yield() }
+            #expect(model.isHotkeyHeld)
             #expect(!model.isPTTPressed)
             #expect(model.lastNoticeMessage != nil)
             model.setDefaultModel(.liveTranslate)
@@ -1246,12 +1252,16 @@ extension AppModelStateTests {
         defer { ephemeral.cleanup() }
         let engine = FakeEngineClient()
         let hotkey = FakeHotkeyController()
+        let permission = FakeModifierMonitoringPermissionProvider()
+        permission.authorized = true
+        hotkey.fnPermission = permission
         let model = AppModel(
             settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
             keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
             microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
             hotkeyController: hotkey,
             hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            modifierPermissionProvider: permission,
             engineClient: engine
         )
         model.setHideHUDWhenIdle(true)

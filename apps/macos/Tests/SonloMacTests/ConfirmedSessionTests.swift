@@ -246,6 +246,7 @@ struct ConfirmedSessionTests {
             let previous = try #require(engine.snapshotState().sessions.last)
             previous.emit(.terminated(exitCode: 37))
             await drain()
+            #expect(model.lastErrorMessage?.contains("37") == true)
             try #require(recovery.hasPendingTimer && recovery.scheduledDurations.last == delay)
             recovery.fire()
         }

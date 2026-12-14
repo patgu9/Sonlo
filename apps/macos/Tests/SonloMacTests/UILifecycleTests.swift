@@ -1458,6 +1458,7 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func menuBarQuitTriggersSafetyTeardownWithLockDuringPTTHold() async throws {
+        _ = NSApplication.shared
         let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
@@ -2023,6 +2024,60 @@ extension UILifecycleTests {
         #expect(window.title == "音色选择" && window.minSize == NSSize(width: 700, height: 460))
         #expect(controls(window, measured)["试听 Puck"] != nil)
         #expect(page.state == loaded && model.geminiVoice == puck && requests == 3)
+    }
+
+    @MainActor
+    @Test(arguments: [SystemSafetyEvent.screenLocked, .systemSleep, .userSessionResigned, .appWillTerminate])
+    func voiceSafetyEventStopsPreviewWithoutSession(_ event: SystemSafetyEvent) async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        var pending: CheckedContinuation<Data, Never>?
+        var requests = 0
+        var starts = 0
+        var playing = false
+        let preview = VoicePreviewController(request: { _ in
+            requests += 1
+            if requests == 2 {
+                return await withCheckedContinuation { pending = $0 }
+            }
+            return Data()
+        }, play: { _, _ in
+            starts += 1
+            playing = true
+            return { playing = false }
+        })
+        let page = VoicePageState(catalog: GeminiVoiceCatalog { _ in
+            Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8)
+        }, preview: preview)
+        model.voicePage = page
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close(); pending?.resume(returning: Data()) }
+        await waitForCondition { !page.entries.isEmpty }
+        let voice = try #require(page.entries.first?.voice)
+        try #require(!model.isSessionRunning)
+        page.toggle(voice, model: model)
+        await waitForCondition { playing }
+        try #require(playing)
+        model.handleSystemSafetyEvent(event)
+        #expect(!playing && preview.active == nil)
+
+        page.stop()
+        let delayed = Task { await preview.toggle(voice) }
+        await waitForCondition { pending != nil }
+        let download = try #require(pending)
+        model.handleSystemSafetyEvent(event)
+        #expect(preview.active == nil)
+        pending = nil
+        download.resume(returning: Data())
+        await delayed.value
+        #expect(starts == 1 && !playing)
+
+        page.stop()
+        page.toggle(voice, model: model)
+        model.handleSystemSafetyEvent(event)
+        await layout(window)
+        #expect(requests == 2 && starts == 1 && preview.active == nil)
     }
 
     @MainActor

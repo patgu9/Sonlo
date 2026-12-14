@@ -96,22 +96,28 @@ struct VoiceTests {
 @MainActor
 struct SharedVoiceTests {
     @Test func importUsesRawModelOnlyOnce() throws {
-        for (raw, name, expected) in [
-            ("live-prompt", "Kore", "Kore"), ("live-translate", "Kore", "Puck"),
-            ("live-prompt", "bad/id", ""), ("unknown", "Kore", ""), ("", "Kore", ""),
-            ("live-translate", "Sadaltager", "")
-        ] {
+        let both = ["live-prompt", "live-translate"]
+        let cases: [(String, [String]?, String, String)] = [
+            ("live-prompt", both, "Kore", "Kore"), ("live-translate", both, "Kore", "Puck"),
+            ("live-prompt", ["live-prompt"], "Kore", "Kore"),
+            ("live-prompt", nil, "Kore", ""), ("live-prompt", [], "Kore", ""),
+            ("live-prompt", ["live-translate"], "Kore", ""),
+            ("live-prompt", both, "bad/id", ""), ("unknown", both, "Kore", ""), ("", both, "Kore", ""),
+            ("live-translate", both, "Sadaltager", "")
+        ]
+        for (raw, enabled, name, expected) in cases {
             let suite = EphemeralUserDefaults()
             defer { suite.cleanup() }
             let defaults = suite.defaults
             let legacy = ["live-prompt": name, "live-translate": name == "Sadaltager" ? "" : "Puck"]
             defaults.set(legacy, forKey: "sonlo.settings.voices")
-            defaults.set(Array(legacy.keys), forKey: "sonlo.settings.enabledModels")
+            if let enabled { defaults.set(enabled, forKey: "sonlo.settings.enabledModels") }
             if !raw.isEmpty { defaults.set(raw, forKey: "sonlo.settings.defaultModel") }
             let store = UserDefaultsSettingsStore(userDefaults: defaults)
             var settings = store.load()
             #expect(settings.geminiVoice?.name == GeminiVoice(expected)?.name)
             #expect(defaults.string(forKey: "sonlo.settings.geminiVoice") == expected)
+            settings.enabledModels = [.livePrompt, .liveTranslate]
             settings.defaultModel = .liveTranslate
             store.save(settings)
             #expect(store.load().geminiVoice?.name == GeminiVoice(expected)?.name)

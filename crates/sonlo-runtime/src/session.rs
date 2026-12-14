@@ -117,6 +117,7 @@ pub struct SessionConfig {
 impl fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionConfig")
+            .field("has_voice", &self.voice_name.is_some())
             .field("pipeline", &self.pipeline)
             .field(
                 "system_prompt",

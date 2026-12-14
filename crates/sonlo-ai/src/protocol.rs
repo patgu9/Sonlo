@@ -257,6 +257,7 @@ pub struct SetupMessageRequest<'a> {
 impl fmt::Debug for SetupMessageRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SetupMessageRequest")
+            .field("has_voice", &self.voice_name.is_some())
             .field("pipeline", &self.pipeline)
             .field("model_id", &self.model_id)
             .field("target_language_code", &self.target_language_code)

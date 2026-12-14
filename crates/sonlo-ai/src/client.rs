@@ -251,6 +251,7 @@ fn redact_endpoint_url(raw: &str) -> String {
 impl std::fmt::Debug for AiClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiClientConfig")
+            .field("has_voice", &self.voice_name.is_some())
             .field("pipeline", &self.pipeline)
             .field(
                 "system_prompt",

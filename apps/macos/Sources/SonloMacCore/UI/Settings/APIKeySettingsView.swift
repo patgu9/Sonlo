@@ -54,6 +54,7 @@ struct APIKeySettingsView: View {
                 }
                 .font(.footnote)
             }
+            .fixedSize(horizontal: true, vertical: false)
             Spacer()
             if isDefault {
                 Label("默认", systemImage: "checkmark").foregroundStyle(.secondary)

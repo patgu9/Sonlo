@@ -28,16 +28,8 @@ private struct VoiceButton: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator($presented) }
 
-    final class LabeledButton: NSButton {
-        var modelTitle = ""
-        override func accessibilityRole() -> NSAccessibility.Role? { .button }
-        override func isAccessibilityElement() -> Bool { true }
-        override func accessibilityLabel() -> String? { "\(modelTitle) 音色" }
-        override func accessibilityValue() -> Any? { title }
-    }
-
-    func makeNSView(context: Context) -> LabeledButton {
-        let button = LabeledButton(title: "", target: context.coordinator, action: #selector(Coordinator.open))
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: "", target: context.coordinator, action: #selector(Coordinator.open))
         button.isBordered = false
         button.controlSize = .small
         button.contentTintColor = .controlAccentColor
@@ -49,10 +41,13 @@ private struct VoiceButton: NSViewRepresentable {
         return button
     }
 
-    func updateNSView(_ button: LabeledButton, context: Context) {
+    func updateNSView(_ button: NSButton, context: Context) {
         button.title = "音色 · \(name)"
         button.toolTip = button.title
-        button.modelTitle = modelTitle
+        button.setAccessibilityElement(true)
+        button.setAccessibilityRole(.button)
+        button.setAccessibilityLabel("\(modelTitle) 音色")
+        button.setAccessibilityValue(button.title)
     }
 }
 

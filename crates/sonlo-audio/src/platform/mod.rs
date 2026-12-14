@@ -8,24 +8,40 @@ use sonlo_core::types::{DeviceManifest, SonloError};
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 pub(crate) mod unsupported;
-#[cfg(target_os = "windows")]
-pub(crate) mod windows;
 
 #[cfg(target_os = "macos")]
 use macos as active;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 use unsupported as active;
-#[cfg(target_os = "windows")]
-use windows as active;
+
+/// Same boot-relative clock as the macOS hotkey sender, excluding sleep.
+pub fn host_monotonic_ns() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is a writable timespec and CLOCK_UPTIME_RAW is a Darwin clock.
+        if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut time) } != 0 {
+            return None;
+        }
+        u64::try_from(time.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(time.tv_nsec).ok()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
 
 /// Acoustic echo cancellation capability exposed by the active OS audio backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformAecCapability {
     MacOsVoiceProcessingIo,
-    WindowsWasapiAec,
     None,
 }
 
@@ -41,46 +57,11 @@ pub fn current_aec_capability() -> PlatformAecCapability {
     }
 }
 
-trait CpalHostExecutor {
-    fn execute<F, T>(job: F) -> Result<T, SonloError>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static;
-}
-
-struct ActiveCpalHostExecutor;
-
-impl CpalHostExecutor for ActiveCpalHostExecutor {
-    fn execute<F, T>(job: F) -> Result<T, SonloError>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        #[cfg(target_os = "windows")]
-        {
-            windows::run_on_wasapi_sta(job)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Ok(job())
-        }
-    }
-}
-
-/// Runs a `cpal::Host` query through the active platform audio seam.
-///
-/// On Windows, `cpal 0.15.3` binds its global WASAPI `IMMDeviceEnumerator` to the first
-/// caller thread's COM STA apartment; routing every `cpal::default_host()` call through
-/// this helper pins all WASAPI host queries to the process-wide persistent STA worker.
-pub(crate) fn with_cpal_host<F, T>(job: F) -> Result<T, SonloError>
-where
-    F: FnOnce(cpal::Host) -> T + Send + 'static,
-    T: Send + 'static,
-{
-    ActiveCpalHostExecutor::execute(move || job(cpal::default_host()))
-}
-
 pub(crate) trait VirtualMicWriterBackend: Sized {
+    fn device_id(&self) -> Option<u32> {
+        None
+    }
+
     fn try_start(
         manifest: &DeviceManifest,
         flush_epoch: &Arc<AtomicU64>,

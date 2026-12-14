@@ -1,4 +1,4 @@
-//! macOS `VoiceProcessingIO` `AudioUnit` capture backend with hardware AEC, AGC, and ducking.
+//! Core Audio capture with `VoiceProcessingIO` or input-only AUHAL.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -16,8 +16,8 @@ use coreaudio_sys::{
     kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitProperty_SetRenderCallback,
     kAudioUnitProperty_StreamFormat, kAudioUnitRenderAction_OutputIsSilence,
     kAudioUnitScope_Global, kAudioUnitScope_Input, kAudioUnitScope_Output,
-    kAudioUnitSubType_VoiceProcessingIO, kAudioUnitType_Output, AURenderCallbackStruct,
-    AUVoiceIOOtherAudioDuckingConfiguration, AudioBuffer, AudioBufferList,
+    kAudioUnitSubType_HALOutput, kAudioUnitSubType_VoiceProcessingIO, kAudioUnitType_Output,
+    AURenderCallbackStruct, AUVoiceIOOtherAudioDuckingConfiguration, AudioBuffer, AudioBufferList,
     AudioComponentDescription, AudioComponentFindNext, AudioComponentInstanceDispose,
     AudioComponentInstanceNew, AudioOutputUnitStart, AudioOutputUnitStop,
     AudioStreamBasicDescription, AudioTimeStamp, AudioUnit, AudioUnitGetProperty,
@@ -28,9 +28,12 @@ use ringbuf::traits::{Producer, Split};
 use ringbuf::HeapCons;
 use sonlo_core::types::SonloError;
 
-use super::hal_devices::{get_device_nominal_sample_rate, translate_uid_to_audio_device_id};
+use super::hal_devices::{
+    get_device_nominal_sample_rate, get_device_uid, translate_uid_to_audio_device_id,
+};
 use crate::capture::{
-    capture_ring, AecConfig, AecDuckingLevel, CaptureBackend, CaptureState, StartedCapture,
+    capture_ring, AecConfig, AecDuckingLevel, CaptureBackend, CaptureBackendKind, CaptureState,
+    StartedCapture,
 };
 use crate::devices::AudioDeviceInfo;
 
@@ -46,16 +49,20 @@ struct VpioCallbackCtx {
     scratch: Vec<f32>,
 }
 
-pub(crate) struct VoiceProcessingIo {
+pub(crate) struct CoreAudioInput {
     unit: AudioUnit,
     ctx_ptr: *mut VpioCallbackCtx,
 }
 
-impl VoiceProcessingIo {
-    pub(crate) fn new() -> Result<Self, SonloError> {
+impl CoreAudioInput {
+    pub(crate) fn new(kind: CaptureBackendKind) -> Result<Self, SonloError> {
         let description = AudioComponentDescription {
             componentType: kAudioUnitType_Output,
-            componentSubType: kAudioUnitSubType_VoiceProcessingIO,
+            componentSubType: if kind == CaptureBackendKind::AuHal {
+                kAudioUnitSubType_HALOutput
+            } else {
+                kAudioUnitSubType_VoiceProcessingIO
+            },
             componentManufacturer: kAudioUnitManufacturer_Apple,
             componentFlags: 0,
             componentFlagsMask: 0,
@@ -65,7 +72,7 @@ impl VoiceProcessingIo {
             unsafe { AudioComponentFindNext(ptr::null_mut(), ptr::from_ref(&description)) };
         if component.is_null() {
             return Err(SonloError::Audio(
-                "macOS VoiceProcessingIO component is unavailable".into(),
+                "macOS Core Audio component is unavailable".into(),
             ));
         }
         let mut unit = ptr::null_mut();
@@ -74,7 +81,7 @@ impl VoiceProcessingIo {
         if unit.is_null() {
             check_status("create instance", status)?;
             return Err(SonloError::Audio(
-                "VoiceProcessingIO returned a null instance".into(),
+                "Core Audio returned a null instance".into(),
             ));
         }
         let owned = Self {
@@ -88,6 +95,7 @@ impl VoiceProcessingIo {
     pub(crate) fn start(
         selected: &AudioDeviceInfo,
         aec: AecConfig,
+        kind: CaptureBackendKind,
     ) -> Result<(StartedCapture, HeapCons<f32>), SonloError> {
         let device_id = translate_uid_to_audio_device_id(&selected.uid).ok_or_else(|| {
             SonloError::Audio(format!(
@@ -95,8 +103,10 @@ impl VoiceProcessingIo {
                 selected.uid
             ))
         })?;
-        let sample_rate = get_device_nominal_sample_rate(device_id).unwrap_or(48_000);
-        let mut capture = Self::new()?;
+        let sample_rate = get_device_nominal_sample_rate(device_id)
+            .ok_or_else(|| SonloError::Audio("cannot confirm microphone sample rate".into()))?;
+        let mut capture = Self::new(kind)?;
+        let voice = kind == CaptureBackendKind::VoiceProcessingIo;
 
         // VoiceProcessingIO needs both buses for its echo reference. Only the input bus
         // is bound to the qualified microphone. The output follows the system default.
@@ -111,13 +121,18 @@ impl VoiceProcessingIo {
             kAudioOutputUnitProperty_EnableIO,
             kAudioUnitScope_Output,
             OUTPUT_BUS,
-            &1u32,
-            "enable output bus",
+            &u32::from(voice),
+            "configure output bus",
         )?;
+        let (scope, bus) = if voice {
+            (kAudioUnitScope_Input, INPUT_BUS)
+        } else {
+            (kAudioUnitScope_Global, OUTPUT_BUS)
+        };
         capture.set_property(
             kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Input,
-            INPUT_BUS,
+            scope,
+            bus,
             &device_id,
             "bind physical microphone",
         )?;
@@ -140,15 +155,16 @@ impl VoiceProcessingIo {
             &format,
             "set input capture format",
         )?;
-        capture.set_property(
-            kAudioUnitProperty_StreamFormat,
-            kAudioUnitScope_Input,
-            OUTPUT_BUS,
-            &format,
-            "set output render format",
-        )?;
-
-        let ducking_configured = capture.configure_voice_processing(aec)?;
+        if voice {
+            capture.set_property(
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input,
+                OUTPUT_BUS,
+                &format,
+                "set output render format",
+            )?;
+        }
+        let ducking_configured = voice && capture.configure_voice_processing(aec)?;
 
         let max_frames = capture.maximum_frames_per_slice()?.max(MIN_SCRATCH_FRAMES);
         let state = Arc::new(CaptureState::default());
@@ -168,29 +184,82 @@ impl VoiceProcessingIo {
             &input_callback,
             "register input callback",
         )?;
-        let output_callback = AURenderCallbackStruct {
-            inputProc: Some(vpio_silent_render_callback),
-            inputProcRefCon: ptr::null_mut(),
-        };
-        capture.set_property(
-            kAudioUnitProperty_SetRenderCallback,
-            kAudioUnitScope_Input,
-            OUTPUT_BUS,
-            &output_callback,
-            "register silent render callback",
-        )?;
-
+        if voice {
+            let output_callback = AURenderCallbackStruct {
+                inputProc: Some(vpio_silent_render_callback),
+                inputProcRefCon: ptr::null_mut(),
+            };
+            capture.set_property(
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input,
+                OUTPUT_BUS,
+                &output_callback,
+                "register silent render callback",
+            )?;
+        }
         // SAFETY: The live instance has its formats and callbacks configured, and the input
         // callback context has a stable heap address owned by capture until teardown.
         let status = unsafe { AudioUnitInitialize(capture.unit) };
         check_status("initialize", status)?;
+        let mut actual = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: CurrentDevice returns one AudioDeviceID into the supplied UInt32 storage.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                capture.unit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                scope,
+                bus,
+                ptr::from_mut(&mut actual).cast(),
+                ptr::from_mut(&mut size),
+            )
+        };
+        check_status("read bound microphone", status)?;
+        if size != std::mem::size_of::<u32>() as u32 {
+            return Err(SonloError::Audio("invalid microphone binding size".into()));
+        }
+        verify_binding(
+            device_id,
+            &selected.uid,
+            actual,
+            get_device_uid(actual).as_deref(),
+        )?;
         // SAFETY: Initialization succeeded and the callback context remains valid.
         let status = unsafe { AudioOutputUnitStart(capture.unit) };
         check_status("start", status)?;
+        let mut client = AudioStreamBasicDescription::default();
+        let mut size = std::mem::size_of_val(&client) as u32;
+        // SAFETY: The initialized input bus returns one ASBD into writable stack storage.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                capture.unit,
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Output,
+                INPUT_BUS,
+                ptr::from_mut(&mut client).cast(),
+                ptr::from_mut(&mut size),
+            )
+        };
+        check_status("query capture client format", status)?;
+        if size as usize != std::mem::size_of_val(&client)
+            || client.mSampleRate.to_bits() != format.mSampleRate.to_bits()
+            || client.mChannelsPerFrame != 1
+            || client.mBitsPerChannel != 32
+            || client.mFormatID != kAudioFormatLinearPCM
+            || client.mFormatFlags & kAudioFormatFlagIsFloat == 0
+            || client.mBytesPerFrame != BYTES_PER_FRAME
+        {
+            return Err(SonloError::Audio(
+                "unexpected VoiceProcessingIO client format".into(),
+            ));
+        }
 
         Ok((
             StartedCapture {
-                backend: CaptureBackend::VoiceProcessingIo { _unit: capture },
+                backend: CaptureBackend::CoreAudio {
+                    kind,
+                    _unit: capture,
+                },
                 state,
                 sample_rate,
                 ducking_configured,
@@ -246,7 +315,7 @@ impl VoiceProcessingIo {
         let ducking_configured = self.configure_ducking(aec);
         // Keep VPIO uplink unmuted across startup and idle states: setting MuteOutput = 1 makes
         // macOS engage process-wide kAudioHardwarePropertyProcessInputMute, silencing in-process
-        // virtual mic readback. Idle gating is enforced lock-free via CaptureState::active.
+        // virtual mic readback. CaptureState gates publication without locking the callback.
         self.set_global(
             kAUVoiceIOProperty_MuteOutput,
             &0u32,
@@ -314,7 +383,21 @@ impl VoiceProcessingIo {
     }
 }
 
-impl Drop for VoiceProcessingIo {
+fn verify_binding(
+    id: u32,
+    uid: &str,
+    actual: u32,
+    actual_uid: Option<&str>,
+) -> Result<(), SonloError> {
+    if actual != id || actual_uid != Some(uid) {
+        return Err(SonloError::Audio(
+            "bound microphone identity changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl Drop for CoreAudioInput {
     fn drop(&mut self) {
         // SAFETY: We own the live instance and preserve the supplied callback context through
         // stop, uninitialize, and disposal, including when setup failed before start.
@@ -330,7 +413,7 @@ impl Drop for VoiceProcessingIo {
                 stopped,
                 uninitialized,
                 disposed,
-                "VoiceProcessingIO disposal failed"
+                "Core Audio disposal failed"
             );
         }
         if !self.ctx_ptr.is_null() && (stopped == 0 || uninitialized == 0 || disposed == 0) {
@@ -346,7 +429,7 @@ fn check_status(operation: &str, status: OSStatus) -> Result<(), SonloError> {
         Ok(())
     } else {
         Err(SonloError::Audio(format!(
-            "VoiceProcessingIO could not {operation} (OSStatus {status})"
+            "Core Audio could not {operation} (OSStatus {status})"
         )))
     }
 }
@@ -360,12 +443,15 @@ fn capture_byte_size(frames: u32, scratch_frames: usize) -> Option<u32> {
 
 fn publish_captured_frames(
     state: &CaptureState,
+    ticket: u64,
     producer: &mut ringbuf::HeapProd<f32>,
     samples: &[f32],
 ) {
-    if state.active.load(Ordering::Acquire) {
-        let pushed = producer.push_slice(samples);
-        state.record_dropped_frames(samples.len() - pushed);
+    if !samples.is_empty() {
+        state.publish(ticket, || {
+            let pushed = producer.push_slice(samples);
+            state.record_dropped_frames(samples.len() - pushed);
+        });
     }
 }
 
@@ -380,6 +466,18 @@ unsafe extern "C" fn vpio_input_callback(
     // SAFETY: This is the only callback that uses the context. CoreAudio serializes input
     // callbacks for this unit, and the owner never accesses the context until teardown.
     let ctx = unsafe { &mut *ref_con.cast::<VpioCallbackCtx>() };
+    render_input(ctx, frames, |unit, buffers| {
+        // SAFETY: CoreAudio supplies the flags and timestamp. The list points into scratch.
+        unsafe { AudioUnitRender(unit, io_action_flags, timestamp, INPUT_BUS, frames, buffers) }
+    })
+}
+
+fn render_input(
+    ctx: &mut VpioCallbackCtx,
+    frames: u32,
+    render: impl FnOnce(AudioUnit, &mut AudioBufferList) -> OSStatus,
+) -> OSStatus {
+    let ticket = ctx.state.ticket();
     ctx.state.input_callbacks.fetch_add(1, Ordering::Relaxed);
     let Some(byte_size) = capture_byte_size(frames, ctx.scratch.len()) else {
         ctx.state.record_dropped_frames(frames as usize);
@@ -394,27 +492,18 @@ unsafe extern "C" fn vpio_input_callback(
             mData: scratch_data,
         }],
     };
-    // SAFETY: CoreAudio supplies the flags and timestamp for this render. The one-buffer
-    // list refers to aligned scratch storage that can hold all requested mono f32 frames.
-    let status = unsafe {
-        AudioUnitRender(
-            ctx.unit,
-            io_action_flags,
-            timestamp,
-            INPUT_BUS,
-            frames,
-            ptr::from_mut(&mut buffers),
-        )
-    };
+    let status = render(ctx.unit, &mut buffers);
     if status != 0
+        || buffers.mNumberBuffers != 1
+        || buffers.mBuffers[0].mNumberChannels != 1
         || buffers.mBuffers[0].mData != scratch_data
         || buffers.mBuffers[0].mDataByteSize != byte_size
     {
-        ctx.state.render_errors.fetch_add(1, Ordering::Relaxed);
+        ctx.state.record_render_error(ticket);
         return 0;
     }
     let count = frames as usize;
-    publish_captured_frames(&ctx.state, &mut ctx.producer, &ctx.scratch[..count]);
+    publish_captured_frames(&ctx.state, ticket, &mut ctx.producer, &ctx.scratch[..count]);
     0
 }
 
@@ -469,6 +558,15 @@ unsafe fn zero_output_buffers(io_data: *mut AudioBufferList) {
 
 #[cfg(test)]
 mod tests {
+    /// [TC-AUD-068] A changed ID or UID invalidates the bound input.
+    #[test]
+    fn capture_uid_readback_rejects_replacement() {
+        assert!(super::verify_binding(7, "B", 7, Some("B")).is_ok());
+        assert!(super::verify_binding(7, "B", 8, Some("B")).is_err());
+        assert!(super::verify_binding(7, "B", 7, Some("A")).is_err());
+        assert!(super::verify_binding(7, "B", 7, None).is_err());
+    }
+
     use ringbuf::traits::Consumer;
 
     use super::*;
@@ -530,15 +628,16 @@ mod tests {
     /// [TC-AUD-059] VPIO callback frame publisher enforces active gating and tracks ring drops.
     #[test]
     fn vpio_publish_captured_frames_gates_samples_and_records_overflow() {
-        let state = CaptureState::default();
+        let control = crate::capture::CaptureControl::default();
+        let state = control.fixture_state();
         let (mut producer, mut consumer) = ringbuf::HeapRb::<f32>::new(4).split();
 
-        publish_captured_frames(&state, &mut producer, &[0.25, 0.5]);
+        publish_captured_frames(state, state.ticket(), &mut producer, &[0.25, 0.5]);
         assert_eq!(consumer.try_pop(), None);
         assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 0);
 
-        state.active.store(true, Ordering::Release);
-        publish_captured_frames(&state, &mut producer, &[0.125, 0.25, 0.5]);
+        control.set_capture_active(true);
+        publish_captured_frames(state, state.ticket(), &mut producer, &[0.125, 0.25, 0.5]);
         let mut received = Vec::new();
         while let Some(sample) = consumer.try_pop() {
             received.push(sample);
@@ -546,18 +645,101 @@ mod tests {
         assert_eq!(received, vec![0.125, 0.25, 0.5]);
         assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 0);
 
-        state.active.store(false, Ordering::Release);
-        publish_captured_frames(&state, &mut producer, &[0.75, -0.75]);
+        control.set_capture_active(false);
+        publish_captured_frames(state, state.ticket(), &mut producer, &[0.75, -0.75]);
         assert_eq!(consumer.try_pop(), None);
         assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 0);
 
-        state.active.store(true, Ordering::Release);
-        publish_captured_frames(&state, &mut producer, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        control.set_capture_active(true);
+        publish_captured_frames(
+            state,
+            state.ticket(),
+            &mut producer,
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        );
         assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 2);
         let mut overflow_received = Vec::new();
         while let Some(sample) = consumer.try_pop() {
             overflow_received.push(sample);
         }
         assert_eq!(overflow_received, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// [TC-AUD-070] A render that spans two presses belongs to the first press.
+    #[test]
+    fn vpio_repress_discards_old_render() {
+        let control = crate::capture::CaptureControl::default();
+        let (producer, mut consumer) = ringbuf::HeapRb::<f32>::new(8).split();
+        let mut ctx = VpioCallbackCtx {
+            unit: ptr::null_mut(),
+            state: control.fixture_arc(),
+            producer,
+            scratch: vec![0.75],
+        };
+        assert!(control.try_begin_press(&mut consumer).is_some());
+        render_input(&mut ctx, 1, |_, _| {
+            control.set_capture_active(false);
+            assert!(control.try_begin_press(&mut consumer).is_some());
+            0
+        });
+        assert_eq!(consumer.try_pop(), None);
+        ctx.scratch[0] = -0.5;
+        render_input(&mut ctx, 1, |_, _| 0);
+        assert_eq!(consumer.try_pop(), Some(-0.5));
+    }
+
+    /// [TC-AUD-068] Empty renders leave the error streak intact.
+    #[test]
+    fn capture_health_vpio_only_valid_nonempty_publications_advance() {
+        let control = crate::capture::CaptureControl::default();
+        let state = control.fixture_state();
+        let (mut producer, _consumer) = ringbuf::HeapRb::<f32>::new(1).split();
+        publish_captured_frames(state, state.ticket(), &mut producer, &[0.0]);
+        control.set_capture_active(true);
+        state.record_error();
+        assert_eq!(state.render_errors.load(Ordering::Relaxed), 1);
+        publish_captured_frames(state, state.ticket(), &mut producer, &[]);
+        assert_eq!(control.progress().sequence, 0);
+        assert_eq!(control.progress().consecutive_errors, 1);
+        publish_captured_frames(state, state.ticket(), &mut producer, &[0.0, 0.0]);
+        assert_eq!(state.dropped_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(control.progress().sequence, 1);
+        assert_eq!(control.progress().consecutive_errors, 0);
+    }
+    /// [TC-AUD-070] A render that spans two presses belongs to the first press.
+    #[test]
+    fn capture_health_vpio_repress_discards_stale_render_and_error() {
+        for status in [0, -1] {
+            let control = crate::capture::CaptureControl::default();
+            let (producer, mut consumer) = ringbuf::HeapRb::<f32>::new(8).split();
+            let mut ctx = VpioCallbackCtx {
+                unit: ptr::null_mut(),
+                state: control.fixture_arc(),
+                producer,
+                scratch: vec![0.75],
+            };
+            control.set_capture_active(true);
+            render_input(&mut ctx, 1, |_, _| {
+                control.set_capture_active(false);
+                control
+                    .try_begin_press(&mut consumer)
+                    .expect("no writer yet");
+                status
+            });
+            assert_eq!(consumer.try_pop(), None);
+            assert_eq!(
+                control.progress(),
+                crate::capture::CaptureProgress::default()
+            );
+            assert_eq!(control.stats().render_errors, u64::from(status != 0));
+            render_input(&mut ctx, 1, |_, _| -1);
+            assert_eq!(control.progress().consecutive_errors, 1);
+            ctx.scratch[0] = -0.5;
+            render_input(&mut ctx, 1, |_, _| 0);
+            assert_eq!(consumer.try_pop(), Some(-0.5));
+            assert_eq!(control.progress().sequence, 1);
+            assert_eq!(control.progress().consecutive_errors, 0);
+            assert_eq!(control.stats().input_callbacks, 3);
+        }
     }
 }

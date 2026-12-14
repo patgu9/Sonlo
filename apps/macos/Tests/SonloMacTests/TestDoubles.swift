@@ -76,8 +76,8 @@ final class FakeHotkeyController: HotkeyControlling, @unchecked Sendable {
     @MainActor var shouldSucceed: Bool = true
     @MainActor var onBeforeUnregister: (@MainActor () -> Void)?
     @MainActor var onBeforeRegister: (@MainActor (HotkeyBinding) -> Void)?
-    @MainActor private var onPressed: (@MainActor () -> Void)?
-    @MainActor private var onReleased: (@MainActor () -> Void)?
+    @MainActor private(set) var onPressed: (@MainActor () -> Void)?
+    @MainActor private(set) var onReleased: (@MainActor () -> Void)?
 
     @MainActor
     func register(
@@ -142,6 +142,7 @@ final class FakeLifecycleMonitor: SystemLifecycleMonitoring {
 final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable {
     let sessionID: UUID
     private let lock = NSLock()
+    private var attemptedCommands: [EngineCommand] = []
     private(set) var sentCommands: [EngineCommand] = []
     private(set) var terminateCount: Int = 0
     private var sendErrorProvider: (@Sendable (EngineCommand) -> Error?)?
@@ -161,6 +162,7 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
 
     func send(_ command: EngineCommand) throws {
         let error = lock.withLock { () -> Error? in
+            attemptedCommands.append(command)
             if let error = sendErrorProvider?(command) {
                 return error
             }
@@ -174,6 +176,10 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
 
     func terminate() {
         lock.withLock { terminateCount += 1 }
+    }
+
+    func attempts() -> [EngineCommand] {
+        lock.withLock { attemptedCommands }
     }
 
     func commands() -> [EngineCommand] {
@@ -201,8 +207,8 @@ final class FakeEngineClient: EngineClientControlling, @unchecked Sendable {
         snapshot: FfiDeviceSnapshot = FfiDeviceSnapshot(
             platform: .macOs,
             physicalMics: [
-                FfiAudioDevice(uid: "mic-1", name: "MacBook Pro Microphone", isDefault: true),
-                FfiAudioDevice(uid: "mic-2", name: "USB Studio Mic", isDefault: false),
+                FfiAudioDevice(uid: "mic-1", name: "MacBook Pro Microphone", isDefault: true, uidReliable: true),
+                FfiAudioDevice(uid: "mic-2", name: "USB Studio Mic", isDefault: false, uidReliable: true),
             ],
             virtualMicReady: true,
             defaultMicLoopback: false,
@@ -262,7 +268,7 @@ struct EphemeralUserDefaults {
 final class FakeLingerTimerScheduler: LingerTimerScheduling {
     private(set) var scheduledDurations: [TimeInterval] = []
     private(set) var cancelCount: Int = 0
-    private var pendingAction: (@MainActor () -> Void)?
+    private(set) var pendingAction: (@MainActor () -> Void)?
 
     var hasPendingTimer: Bool {
         pendingAction != nil
@@ -311,4 +317,37 @@ final class FakeModifierMonitoringPermissionProvider: ModifierMonitoringPermissi
     }
 
     func openSystemSettings() { opens += 1 }
+}
+
+extension FakeEngineClient {
+    func showInputs(_ inputs: [FfiAudioDevice], platform: FfiPlatform = .macOs) {
+        devicesResult = .success(FfiDeviceSnapshot(
+            platform: platform, physicalMics: inputs, virtualMicReady: true,
+            defaultMicLoopback: false, outputRoute: .headphones, aecCapability: .macOsVoiceProcessingIo
+        ))
+    }
+}
+
+enum EngineHelperScript {
+    static let hello = #"""
+    import json, sys
+    def request(n):
+        frame = json.loads(sys.stdin.readline())
+        assert set(frame) == {"id","req"} and frame["id"] == n
+        return frame["req"]
+    def reply(n, **body):
+        print(json.dumps({"id":n,"reply":body}), flush=True)
+    assert request(1) == {"cmd":"hello","version":1}
+    reply(1, hello={"version":1,"capabilities":["devices","session","pipeline:live-prompt","pipeline:live-translate","voice_name"]})
+    """#
+
+    static let start = hello + "\n" + #"""
+    msg = request(2)
+    assert msg["cmd"] == "start"
+    reply(2, started={})
+    """#
+
+    static let ready = start + "\n" + #"""
+    print('{"SessionReady":{"target_lang":"en","route":"fixture","aec_status":"active"}}', flush=True)
+    """#
 }

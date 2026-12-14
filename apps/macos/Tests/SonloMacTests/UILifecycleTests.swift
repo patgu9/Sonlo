@@ -559,6 +559,49 @@ struct UILifecycleTests {
         #expect(quitItem.action != nil)
     }
 
+    @MainActor @Test func meetingMicrophoneStaysUnknownAcrossDriverRefreshes() async throws {
+        let (model, ephemeral, engine, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        model.selectedSection = .audio
+        let host = NSHostingView(rootView: SettingsRootView(model: model, openAPIKeyWindow: { _ in }))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+
+        var visited = Set<ObjectIdentifier>()
+        var frames = [String: NSRect]()
+        func collectText(in element: any NSAccessibilityProtocol) {
+            guard visited.insert(ObjectIdentifier(element)).inserted else { return }
+            if let text = element.accessibilityValue() as? String ?? element.accessibilityLabel()
+                ?? element.accessibilityTitle() {
+                frames[text] = element.accessibilityFrame()
+            }
+            for child in (element as? NSView)?.subviews ?? [] { collectText(in: child) }
+            for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                collectText(in: child)
+            }
+        }
+
+        let guidance = "会议麦克风未知。请在会议应用的音频设置中核对麦克风。发送译音请选择「Sonlo Virtual Mic」。"
+        for (ready, status) in [(nil, "待检测"), (false, "未就绪"), (true, "已就绪")] as [(Bool?, String)] {
+            if let ready {
+                engine.devicesResult = .success(FfiDeviceSnapshot(
+                    platform: .macOs, physicalMics: [], virtualMicReady: ready, defaultMicLoopback: false,
+                    outputRoute: .builtInSpeaker, aecCapability: .macOsVoiceProcessingIo
+                ))
+                await model.refreshDevices()
+            }
+            window.display()
+            try #require(host.bounds.width == 700)
+            visited.removeAll()
+            frames.removeAll()
+            collectText(in: host)
+            #expect(frames[status] != nil)
+            let hint = frames[guidance] ?? .zero
+            #expect(hint.height > 20 && window.frame.contains(hint), "会议麦克风提示不可见或未换行（\(status)）")
+        }
+    }
+
     @MainActor
     @Test func settingsWindowQueriesDevicesWhenOpenedAndRestoredFromMinimized() async throws {
         let (model, ephemeral, engine, mic, _) = makeIsolatedModel()
@@ -862,6 +905,38 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func openMenuSeparatesConfirmedInputFromPreferredInput() async throws {
+        let (model, defaults, engine, _, _) = makeIsolatedModel()
+        defer { defaults.cleanup() }
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        await model.refreshDevices()
+        model.selectMicrophone(uid: "mic-2")
+        let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in })
+        let menu = controller.menu
+        controller.menuWillOpen(menu)
+        defer { controller.menuDidClose(menu) }
+        let mic = try #require(findMenuItem(in: menu, identifier: MenuBarItemIdentifier.microphoneMenu))
+        let options = try #require(mic.submenu).items
+        let wire = """
+        {"SessionReady":{"target_lang":"ja","route":"virtual","aec_status":"active",
+        "confirmed":{"pipeline":"live-translate","model_id":"models/test","input_device":"Mic A",
+        "monitor_speakers":true,"voice_name":"Kore"}}}
+        """
+        session.emit(.message(try EngineProtocolCodec.decodeLine(Data(wire.utf8))))
+        await waitForCondition { menu.items.contains { $0.title.contains("Mic A") } }
+        let active = try #require(menu.items.first { $0.title.contains("Mic A") })
+        for value in ["当前", "Gemini Live Translate", "日语", "监听开", "Kore"] {
+            #expect(active.title.contains(value))
+        }
+        #expect(mic.title.contains("USB Studio Mic") && !active.title.contains("USB Studio Mic"))
+        #expect(mic.submenu?.items.elementsEqual(options, by: { $0 === $1 }) == true)
+        model.stopSession()
+        await waitForCondition { !active.title.contains("Mic A") }
+        #expect(!active.title.contains("Mic A"))
+    }
+
+    @MainActor
     @Test func openMenuTracksStatusAndLanguageWithoutReplacingUnchangedOptions() async throws {
         let (model, ephemeral, engine, mic, _) = makeIsolatedModel(micState: .notDetermined)
         defer { ephemeral.cleanup() }
@@ -1052,6 +1127,7 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func menuBarOpenPreservesMicrophoneSubmenuItemIdentityOnUnrelatedStateChanges() async throws {
+        _ = NSApplication.shared
         let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
@@ -1099,14 +1175,32 @@ struct UILifecycleTests {
             #expect(before === after)
         }
 
-        model.setSelectedInputDevice("USB Studio Mic")
+        model.selectMicrophone(uid: "mic-2")
+        #expect(model.selectedInputDeviceName == nil)
+        #expect(micSubmenu.items[0].isEnabled == false)
+        #expect(micSubmenu.items[2].isEnabled == false)
+        micSubmenu.performActionForItem(at: 2)
+        #expect(model.inputDeviceSelection == .systemDefault)
+        hotkey.simulateRelease()
+        model.selectMicrophone(uid: "mic-2")
         await waitForCondition {
             micMenuItem.title == "麦克风：USB Studio Mic"
         }
         let selectedUSBItem = try #require(
-            micSubmenu.items.first { ($0.representedObject as? String) == "USB Studio Mic" }
+            micSubmenu.items.first { ($0.representedObject as? String) == "mic-2" }
         )
         #expect(selectedUSBItem.state == .on)
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed && model.needsSessionRestart)
+        hotkey.simulateRelease()
+        #expect(micMenuItem.submenu === micSubmenu)
+        #expect(micSubmenu.items.count == itemsBeforeUnrelatedChanges.count)
+        for (before, after) in zip(itemsBeforeUnrelatedChanges, micSubmenu.items) {
+            #expect(before === after)
+            if after !== selectedUSBItem {
+                #expect(after.state == .off)
+            }
+        }
 
         controller.menuDidClose(controller.menu)
         #expect(controller.isMenuOpen == false)
@@ -1274,17 +1368,175 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func microphoneUIDMenuAndPickerFollowSameDeviceAcrossRefresh() async throws {
+        _ = NSApplication.shared
+        let (model, suite, engine, _, hotkey) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let a = FfiAudioDevice(uid: "A-same-tail", name: "USB", isDefault: true, uidReliable: true)
+        let b = FfiAudioDevice(uid: "B-same-tail", name: "USB", isDefault: false, uidReliable: true)
+        let c = FfiAudioDevice(uid: "C-same-tail", name: "USB", isDefault: false, uidReliable: true)
+        engine.showInputs([a, b, c])
+        await model.refreshDevices()
+        let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in },
+                                           onCheckForUpdates: {}, onQuit: {})
+        func submenu() throws -> NSMenu {
+            try #require(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.submenu)
+        }
+        let menu = try submenu()
+        let titles = menu.items.map(\.title)
+        #expect(titles[2] != titles[3])
+        #expect(titles[2].contains("USB") && !titles[2].contains(b.uid))
+        try #require(menu.items[2].isEnabled && menu.items[2].action != nil)
+        menu.performActionForItem(at: 2)
+        #expect(model.inputDeviceSelection == .fixed(uid: b.uid, name: "USB"))
+        let bTag = model.selectedInputDeviceSelection
+        model.selectMicrophone(uid: a.uid)
+        let aTag = model.selectedInputDeviceSelection
+        #expect(aTag != bTag)
+        model.selectedInputDeviceSelection = bTag
+        model.startSession()
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == b.uid)
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed)
+        model.selectedInputDeviceSelection = aTag
+        model.selectedInputDeviceSelection = ""
+        model.selectMicrophone(uid: nil)
+        #expect(model.selectedInputDeviceSelection == bTag)
+        hotkey.simulateRelease()
+        engine.showInputs([c, a, b])
+        await model.refreshDevices()
+        await waitForCondition { (try? submenu().items[3].title) == titles[2] }
+        let reordered = try submenu()
+        #expect(reordered.items[3].title == titles[2])
+        #expect(reordered.items[3].state == .on && reordered.items[1].state == .off)
+        let renamed = FfiAudioDevice(uid: b.uid, name: " USB Pro ", isDefault: false, uidReliable: true)
+        engine.showInputs([a, renamed])
+        await model.refreshDevices()
+        #expect(model.selectedInputDeviceName == " USB Pro ")
+        #expect(!model.needsSessionRestartForAudioChange)
+        #expect(UserDefaultsSettingsStore(userDefaults: suite.defaults).load().inputDeviceSelection
+            == .fixed(uid: b.uid, name: " USB Pro "))
+        model.selectMicrophone(uid: a.uid)
+        #expect(model.needsSessionRestartForAudioChange)
+        model.selectedInputDeviceSelection = bTag
+        #expect(!model.needsSessionRestartForAudioChange)
+        model.stopSession()
+        engine.showInputs([a])
+        await model.refreshDevices()
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风： USB Pro （离线）")
+        model.startSession()
+        #expect(engine.snapshotState().configs.count == 1)
+        engine.showInputs([a, b])
+        await model.refreshDevices()
+        model.startSession()
+        #expect(engine.snapshotState().configs.count == 2)
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == b.uid)
+        model.selectedInputDeviceSelection = ""
+        #expect(model.needsSessionRestartForAudioChange)
+        model.restartSessionIfRunning()
+        #expect(engine.snapshotState().configs.count == 3)
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == nil)
+    }
+
+    @MainActor
+    @Test func microphoneUIDUnreliableInputsCannotPinMigrateOrStart() async throws {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let b = FfiAudioDevice(uid: "B", name: "USB", isDefault: true, uidReliable: true)
+        let old = try JSONDecoder().decode(FfiAudioDevice.self, from: Data(#"{"uid":"B","name":"USB","is_default":true}"#.utf8))
+        let blank = FfiAudioDevice(uid: " ", name: "USB", isDefault: true, uidReliable: true)
+        let unreliable = FfiAudioDevice(uid: "B", name: "USB", isDefault: true, uidReliable: false)
+        let duplicate = FfiAudioDevice(uid: "B", name: "Other", isDefault: false, uidReliable: true)
+        for (inputs, platform) in [([old], FfiPlatform.macOs), ([blank], .macOs), ([unreliable], .macOs),
+                                   ([b, duplicate], .macOs), ([b], .other)] {
+            engine.showInputs(inputs, platform: platform)
+            await model.refreshDevices()
+            model.selectMicrophone(uid: inputs[0].uid)
+            #expect(model.inputDeviceSelection == .systemDefault)
+            let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in },
+                                               onCheckForUpdates: {}, onQuit: {})
+            let menu = try #require(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.submenu)
+            #expect(!menu.items[1].isEnabled)
+            let rows = MenuBarMicrophoneOption.rows(for: model)
+            #expect(Set(rows.map(\.id)).count == rows.count)
+            #expect(rows.dropFirst().allSatisfy { !$0.selectable })
+            engine.showInputs([b])
+            await model.refreshDevices()
+            model.selectMicrophone(uid: b.uid)
+            engine.showInputs(inputs, platform: platform)
+            await model.refreshDevices()
+            model.startSession()
+            #expect(engine.snapshotState().configs.isEmpty)
+            #expect(model.inputDeviceSelection == .fixed(uid: b.uid, name: b.name))
+            let presentation = MenuBarPresentation.make(from: model)
+            let options = MenuBarMicrophoneOption.rows(for: model)
+            #expect(presentation.microphoneOptions == options)
+            #expect(Set(options.map(\.id)).count == options.count)
+            let checked = options.filter(\.isSelected)
+            #expect(checked.count == 1)
+            let choice = try #require(checked.first)
+            #expect(choice.id == model.selectedInputDeviceSelection)
+            #expect(!choice.selectable)
+            if inputs[0].uid == blank.uid {
+                #expect(choice.title == "USB（离线）")
+            } else if inputs.count == 1 {
+                #expect(options.count == 2)
+                #expect(choice.title == "USB（默认）（不可固定）")
+            } else {
+                #expect(options.count == 4)
+                #expect(choice.title == "USB（不可固定）")
+                #expect(options[1].title == "USB（默认）（不可固定）")
+                #expect(options[2].title == "Other（不可固定）")
+                #expect(!options[1].isSelected && !options[2].isSelected)
+            }
+            #expect(presentation.microphoneRootTitle == "麦克风：\(choice.title)")
+            model.selectMicrophone(uid: nil)
+        }
+        let composed = FfiAudioDevice(uid: "é", name: "USB", isDefault: true, uidReliable: true)
+        let decomposed = FfiAudioDevice(uid: "e\u{301}", name: "USB", isDefault: false, uidReliable: true)
+        #expect(composed.uid == decomposed.uid)
+        #expect(!composed.uid.utf8.elementsEqual(decomposed.uid.utf8))
+        engine.showInputs([composed, decomposed])
+        await model.refreshDevices()
+        let tags = MenuBarMicrophoneOption.rows(for: model).dropFirst().map(\.id)
+        try #require(tags.count == 2)
+        #expect(tags[0] != tags[1])
+        model.selectMicrophone(uid: composed.uid)
+        #expect(model.selectedInputDeviceSelection == tags[0])
+        model.startSession()
+        let initial = try #require(engine.snapshotState().configs.last?.inputDeviceUID)
+        #expect(initial.utf8.elementsEqual(composed.uid.utf8))
+        model.selectMicrophone(uid: decomposed.uid)
+        #expect(model.selectedInputDeviceSelection == tags[1])
+        #expect(model.needsSessionRestartForAudioChange)
+        model.restartSessionIfRunning()
+        #expect(engine.snapshotState().configs.count == 2)
+        #expect(!model.needsSessionRestartForAudioChange)
+        let uid = try #require(engine.snapshotState().configs.last?.inputDeviceUID)
+        #expect(uid.utf8.elementsEqual(decomposed.uid.utf8))
+        engine.showInputs([composed])
+        await model.refreshDevices()
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风：USB（离线）")
+        engine.showInputs([decomposed])
+        await model.refreshDevices()
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风：USB")
+        #expect(model.selectedInputDeviceSelection == tags[1])
+    }
+
+    @MainActor
     @Test func menuBarMicrophoneSubmenuPreservesVerbatimNameOfflineSuffixAndRestartPrompt() async throws {
+        _ = NSApplication.shared
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
+        _ = NSApplication.shared
         let verbatimMicName = "  USB Mic  "
         engine.devicesResult = .success(
             FfiDeviceSnapshot(
                 platform: .macOs,
                 physicalMics: [
                     FfiAudioDevice(uid: "mic-1", name: "MacBook Pro Microphone", isDefault: true),
-                    FfiAudioDevice(uid: "mic-2", name: verbatimMicName, isDefault: false),
+                    FfiAudioDevice(uid: "mic-2", name: verbatimMicName, isDefault: false, uidReliable: true),
                 ],
                 virtualMicReady: true,
                 defaultMicLoopback: false,
@@ -1312,9 +1564,10 @@ struct UILifecycleTests {
         )
         let micSubmenu = try #require(micMenuItem.submenu)
         let verbatimIndex = try #require(
-            micSubmenu.items.firstIndex { ($0.representedObject as? String) == verbatimMicName }
+            micSubmenu.items.firstIndex { ($0.representedObject as? String) == "mic-2" }
         )
         #expect(micSubmenu.items[verbatimIndex].title == verbatimMicName)
+        try #require(micSubmenu.items[verbatimIndex].isEnabled)
         micSubmenu.performActionForItem(at: verbatimIndex)
 
         #expect(model.selectedInputDeviceName == verbatimMicName)
@@ -1336,7 +1589,7 @@ struct UILifecycleTests {
 
         try triggerMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.restartSession)
         #expect(engine.snapshotState().sessions.count == 2)
-        #expect(engine.snapshotState().configs.last?.inputDevice == verbatimMicName)
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == "mic-2")
         #expect(model.needsSessionRestartForAudioChange == false)
         await waitForCondition {
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.restartSession) == nil
@@ -1928,6 +2181,7 @@ extension UILifecycleTests {
                 await layout(window)
                 #expect(window.contentView?.bounds.size == size)
                 let frames = controls(window, measured)
+                #expect(frames["备用模型"] != nil)
                 #expect(frames["Gemini Live 音色"] == nil && frames["Gemini Live Translate 音色"] == nil)
                 let live = try #require(frames["启用 Gemini Live"])
                 let translate = try #require(frames["启用 Gemini Live Translate"])
@@ -2159,6 +2413,56 @@ extension UILifecycleTests {
     }
 
     @MainActor
+    @Test func backupModelRequiresExplicitConsentAndClearsStaleSelections() {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let store = UserDefaultsSettingsStore(userDefaults: suite.defaults)
+        let key = "sonlo.settings.backupModel"
+        #expect(model.backupModel == nil)
+        model.setBackupModel(.livePrompt)
+        #expect(model.backupModel == nil)
+        model.setVoice(GeminiVoice("Novel"))
+        model.setBackupModel(.liveTranslate)
+        #expect(store.load().backupModel == .liveTranslate)
+        #expect(store.load().defaultModel == .livePrompt)
+        model.startSession()
+        defer { model.stopSession() }
+        model.setBackupModel(nil)
+        model.setModelEnabled(.liveTranslate, enabled: false)
+        model.handleHotkeyPressed()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.defaultModel == .livePrompt && model.backupModel == .liveTranslate)
+        #expect(model.enabledModels.contains(.liveTranslate))
+        model.handleHotkeyReleased()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.backupModel == nil && store.load().backupModel == nil)
+        let configs = engine.snapshotState().configs
+        #expect(configs.map(\.pipeline) == [.livePrompt, .liveTranslate])
+        #expect(configs.map(\.backupPipeline) == [.liveTranslate, nil])
+        #expect(configs.map(\.voice) == [GeminiVoice("Novel"), GeminiVoice("Novel")])
+        model.stopSession()
+        model.setBackupModel(.livePrompt)
+        #expect(model.backupModel == .livePrompt)
+        model.setBackupModel(nil)
+        #expect(store.load().backupModel == nil)
+        model.setBackupModel(.livePrompt)
+        model.setModelEnabled(.livePrompt, enabled: false)
+        model.setBackupModel(.livePrompt)
+        #expect(model.backupModel == nil)
+        for raw in ["unknown", "live-translate", "live-prompt"] {
+            suite.defaults.set(raw, forKey: key)
+            #expect(store.load().backupModel == nil)
+            #expect(suite.defaults.object(forKey: key) == nil)
+        }
+        model.setModelEnabled(.livePrompt, enabled: true)
+        #expect(model.backupModel == nil)
+        model.setBackupModel(.livePrompt)
+        #expect(store.load().backupModel == .livePrompt)
+        model.deleteAPIKey()
+        #expect(model.backupModel == nil && store.load().backupModel == nil)
+    }
+
+    @MainActor
     @Test func translationModelMenuTracksSelectionAndSession() async throws {
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
@@ -2221,6 +2525,8 @@ extension UILifecycleTests {
                 engineClient: FakeEngineClient()
             )
         }
+        model.setBackupModel(.liveTranslate)
+        #expect(reload().backupModel == .liveTranslate)
         model.setDefaultModel(.liveTranslate)
         model.setModelEnabled(.livePrompt, enabled: false)
         model.setHideHUDWhenIdle(true)
@@ -2234,6 +2540,49 @@ extension UILifecycleTests {
         ephemeral.defaults.set("unknown", forKey: "sonlo.settings.defaultModel")
         #expect(reload().enabledModels == [.livePrompt, .liveTranslate])
         #expect(reload().defaultModel == .livePrompt)
+    }
+
+    @MainActor
+    @Test func MeetingPreferenceEntryAtMinimumWidth() async throws {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data(#"{"voices":[]}"#.utf8) })
+        model.saveMeetingPreference(bundleID: "org.call", language: "ja", voice: GeminiVoice("Kore"))
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close() }
+        let measured = try ControlFrames(window)
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await layout(window)
+        let root = try #require(window.contentView)
+        func click(_ name: String) throws {
+            let frame = try #require(measured.bounds[name])
+            #expect(root.bounds.contains(frame) && frame.width > 0)
+            let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
+            try #require(root.bounds.contains(point))
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+                window.sendEvent(event)
+            }
+        }
+        try click("会议偏好")
+        await layout(window)
+        #expect(window.minSize == NSSize(width: 700, height: 460))
+        try click("下次使用 org.call")
+        await layout(window)
+        #expect(model.pendingMeetingAppID == "org.call")
+        try click("取消选择 org.call")
+        await layout(window)
+        #expect(model.pendingMeetingAppID == nil)
+        try click("编辑 org.call")
+        await layout(window)
+        #expect(measured.bounds["保存会议偏好"] != nil)
+        #expect(engine.snapshotState().configs.isEmpty && model.geminiVoice == nil)
     }
 
     @MainActor

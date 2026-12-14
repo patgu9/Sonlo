@@ -3,6 +3,7 @@ import Foundation
 
 @MainActor
 public final class AppCoordinator: NSObject, NSApplicationDelegate {
+    private(set) var meetingPanel: NSPanel?
     public let model: AppModel
     public let settingsWindowController: SettingsWindowController
     public let menuBarController: MenuBarController
@@ -46,6 +47,25 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             activateApplication: activateApplication
         )
         super.init()
+        model.onMeetingPromptChange = { [weak self] id in
+            self?.showMeetingPrompt(id)
+        }
+    }
+
+    private func showMeetingPrompt(_ id: UInt64?) {
+        meetingPanel?.orderOut(nil)
+        meetingPanel = nil
+        guard let id else { return }
+        let panel = MeetingPromptPanel(
+            onIgnore: { [weak model] in model?.ignoreMeeting(id) },
+            onStart: { [weak self] in
+                guard let self, let section = model.confirmMeeting(id) else { return }
+                openSettings(section: section)
+            }
+        )
+        meetingPanel = panel
+        panel.center()
+        panel.orderFrontRegardless()
     }
 
     @discardableResult

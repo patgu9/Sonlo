@@ -29,6 +29,53 @@ public protocol HotkeyControlling: AnyObject, Sendable {
     @MainActor func unregister()
 }
 
+typealias FnFlagsHandler = @MainActor (UInt32, NSEvent.ModifierFlags) -> Void
+
+@MainActor
+protocol FnMonitorProviding: AnyObject, Sendable {
+    func addGlobal(_ handler: @escaping FnFlagsHandler) -> UUID?
+    func addLocal(_ handler: @escaping FnFlagsHandler) -> UUID?
+    func remove(_ id: UUID)
+    func isFnDown() -> Bool
+}
+
+@MainActor
+private final class AppKitFnMonitors: FnMonitorProviding {
+    private var tokens: [UUID: Any] = [:]
+
+    nonisolated init() {}
+
+    func addGlobal(_ handler: @escaping FnFlagsHandler) -> UUID? {
+        store(NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
+            MainActor.assumeIsolated { handler(UInt32(event.keyCode), event.modifierFlags) }
+        })
+    }
+
+    func addLocal(_ handler: @escaping FnFlagsHandler) -> UUID? {
+        store(NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+            MainActor.assumeIsolated { handler(UInt32(event.keyCode), event.modifierFlags) }
+            return event
+        })
+    }
+
+    private func store(_ token: Any?) -> UUID? {
+        guard let token else { return nil }
+        let id = UUID()
+        tokens[id] = token
+        return id
+    }
+
+    func remove(_ id: UUID) {
+        if let token = tokens.removeValue(forKey: id) { NSEvent.removeMonitor(token) }
+    }
+
+    func isFnDown() -> Bool { NSEvent.modifierFlags.contains(.function) }
+}
+
+private enum FnPressState {
+    case waitingForRelease, idle, pressed
+}
+
 private final class CarbonHotkeyCallbackBox {
     var hotKeyID: UInt32
     var onPressed: @MainActor () -> Void
@@ -94,35 +141,54 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
     @MainActor private var callbackBox: CarbonHotkeyCallbackBox?
     @MainActor private var nextHotKeyID: UInt32 = 1
 
-    @MainActor private var globalMonitor: Any?
-    @MainActor private var localMonitor: Any?
-    @MainActor private var isFnPressed = false
+    @MainActor private var fnRegistration: (id: UUID, global: UUID, local: UUID)?
+    @MainActor private var fnState = FnPressState.idle
     @MainActor private var fnPressed: (@MainActor () -> Void)?
     @MainActor private var fnReleased: (@MainActor () -> Void)?
     private let modifierPermissionProvider: any ModifierMonitoringPermissionProviding
+
+    private let monitors: any FnMonitorProviding
+
+    init(modifierPermissionProvider: any ModifierMonitoringPermissionProviding, monitors: any FnMonitorProviding) {
+        self.modifierPermissionProvider = modifierPermissionProvider
+        self.monitors = monitors
+    }
 
     public init(
         modifierPermissionProvider: any ModifierMonitoringPermissionProviding = SystemModifierMonitoringPermissionProvider()
     ) {
         self.modifierPermissionProvider = modifierPermissionProvider
+        self.monitors = AppKitFnMonitors()
     }
 
     @MainActor
     func handleFnFlagsChanged(keyCode: UInt32, modifierFlags: NSEvent.ModifierFlags) {
-        if isFnPressed {
+        switch fnState {
+        case .waitingForRelease:
+            if !modifierFlags.contains(.function) { fnState = .idle }
+        case .pressed:
             guard !modifierFlags.contains(.function) else { return }
-            isFnPressed = false
+            fnState = .idle
             fnReleased?()
-        } else if keyCode == UInt32(kVK_Function), modifierFlags.contains(.function),
-                  HotkeyBinding.carbonModifiers(from: modifierFlags) == 0, let fnPressed {
-            isFnPressed = true
+        case .idle:
+            guard keyCode == UInt32(kVK_Function), modifierFlags.contains(.function),
+                  HotkeyBinding.carbonModifiers(from: modifierFlags) == 0, let fnPressed else { return }
+            guard modifierPermissionProvider.isAuthorized() else {
+                fnState = .waitingForRelease
+                return
+            }
+            fnState = .pressed
             fnPressed()
         }
     }
 
     deinit {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        if let registration = fnRegistration {
+            Task { @MainActor [monitors] in
+                monitors.remove(registration.global)
+                monitors.remove(registration.local)
+            }
+        }
         let handler = eventHandlerRef
         let keyRef = hotKeyRef
         if let keyRef {
@@ -143,19 +209,23 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
 
         if binding.isFnKey {
             guard modifierPermissionProvider.isAuthorized() else { return .permissionRequired }
+            let id = UUID()
+            let handler: FnFlagsHandler = { [weak self] code, flags in
+                guard let self, self.fnRegistration?.id == id else { return }
+                self.handleFnFlagsChanged(keyCode: code, modifierFlags: flags)
+            }
+            let global = monitors.addGlobal(handler)
+            let local = monitors.addLocal(handler)
+            let authorized = modifierPermissionProvider.isAuthorized()
+            guard authorized, let global, let local else {
+                if let global { monitors.remove(global) }
+                if let local { monitors.remove(local) }
+                return authorized ? .failed(osStatus: Int32(eventNotHandledErr)) : .permissionRequired
+            }
+            fnState = monitors.isFnDown() ? .waitingForRelease : .idle
             fnPressed = onPressed
             fnReleased = onReleased
-            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-                MainActor.assumeIsolated {
-                    self?.handleFnFlagsChanged(keyCode: UInt32(event.keyCode), modifierFlags: event.modifierFlags)
-                }
-            }
-            localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-                MainActor.assumeIsolated {
-                    self?.handleFnFlagsChanged(keyCode: UInt32(event.keyCode), modifierFlags: event.modifierFlags)
-                }
-                return event
-            }
+            fnRegistration = (id, global, local)
             return .registered
         }
 
@@ -220,13 +290,15 @@ public final class CarbonHotkeyController: HotkeyControlling, @unchecked Sendabl
 
     @MainActor
     public func unregister() {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-        globalMonitor = nil
-        localMonitor = nil
-        isFnPressed = false
+        let registration = fnRegistration
+        fnRegistration = nil
+        fnState = .idle
         fnPressed = nil
         fnReleased = nil
+        if let registration {
+            monitors.remove(registration.global)
+            monitors.remove(registration.local)
+        }
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil

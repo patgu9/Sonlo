@@ -1,7 +1,10 @@
 import AppKit
 import Foundation
 
-public enum SystemSafetyEvent: Equatable, Sendable {
+public enum SystemSafetyEvent: Hashable, Sendable {
+    case screenUnlocked
+    case systemWake
+    case userSessionActive
     case screenLocked
     case systemSleep
     case userSessionResigned
@@ -35,6 +38,11 @@ public final class SystemLifecycleMonitor: SystemLifecycleMonitoring {
             }
         }
         distributedObservers.append(lockObserver)
+        distributedObservers.append(dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in handler(.screenUnlocked) }
+        })
 
         let wsnc = NSWorkspace.shared.notificationCenter
         let sleepObserver = wsnc.addObserver(
@@ -55,7 +63,17 @@ public final class SystemLifecycleMonitor: SystemLifecycleMonitoring {
                 handler(.userSessionResigned)
             }
         }
-        workspaceObservers.append(contentsOf: [sleepObserver, resignObserver])
+        let wakeObserver = wsnc.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in handler(.systemWake) }
+        }
+        let activeObserver = wsnc.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in handler(.userSessionActive) }
+        }
+        workspaceObservers.append(contentsOf: [sleepObserver, resignObserver, wakeObserver, activeObserver])
 
         let nc = NotificationCenter.default
         let terminateObserver = nc.addObserver(

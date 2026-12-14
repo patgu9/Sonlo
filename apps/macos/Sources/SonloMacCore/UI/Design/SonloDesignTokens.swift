@@ -20,7 +20,7 @@ enum SonloDesignTokens {
         switch state {
         case .disconnected:
             return .secondary
-        case .connecting:
+        case .connecting, .offlineMuted:
             return .orange
         case .ready, .passthroughIdle:
             return .accentColor

@@ -3,12 +3,17 @@ import SwiftUI
 struct InlineAlertBannerView: View {
     let model: AppModel
 
-    private var activeBanner: (text: String, icon: String, tint: Color, dismissible: Bool)? {
+    var activeBanner: (text: String, icon: String, tint: Color, dismissible: Bool)? {
         if let error = model.lastErrorMessage, !error.isEmpty {
             return (error, "exclamationmark.triangle.fill", .red, true)
         }
         if let degraded = model.connectionDegradedMessage, !degraded.isEmpty {
             return (degraded, "wifi.exclamationmark", .orange, false)
+        }
+        if let message = model.deviceMessage {
+            return model.deviceAvailable
+                ? (message, "checkmark.circle.fill", .green, true)
+                : (message, "exclamationmark.triangle.fill", .orange, false)
         }
         if let notice = model.lastNoticeMessage, !notice.isEmpty {
             return (notice, "checkmark.circle.fill", .green, true)

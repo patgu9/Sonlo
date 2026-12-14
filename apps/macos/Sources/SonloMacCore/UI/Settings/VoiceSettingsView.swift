@@ -4,6 +4,12 @@ struct VoiceSettingsView: View {
     let model: AppModel
     private var page: VoicePageState { model.voicePage }
 
+    func selectVoice(_ voice: GeminiVoice?, scrollToModel: () -> Void) {
+        guard !model.isPTTPressed else { return }
+        model.setVoice(voice)
+        scrollToModel()
+    }
+
     var body: some View {
         ScrollViewReader { scroll in
             Form {
@@ -16,7 +22,7 @@ struct VoiceSettingsView: View {
                                 Text($0.title).tag($0)
                             }
                         }
-                        .disabled(model.isPTTPressed)
+                        .disabled(model.hotkeyHeld)
                     } else {
                         LabeledContent("当前翻译模型") {
                             Button("前往模型") { model.selectedSection = .apiKey }
@@ -28,6 +34,8 @@ struct VoiceSettingsView: View {
                 }
                 .id("model")
 
+                MeetingPreferencesSection(model: model)
+
                 Section("可用音色") {
                     if model.isPTTPressed {
                         Text("松开说话快捷键后可试听或切换模型。").foregroundStyle(.secondary)
@@ -37,9 +45,10 @@ struct VoiceSettingsView: View {
                     ForEach(VoiceListOrdering.rows(catalog: page.entries, selected: model.geminiVoice)) { row in
                         HStack {
                             Button {
-                                model.setVoice(row.id)
-                                // Centering the first section also restores the grouped form’s top inset.
-                                scroll.scrollTo("model", anchor: .center)
+                                selectVoice(row.id) {
+                                    // Centering the first section also restores the grouped form’s top inset.
+                                    scroll.scrollTo("model", anchor: .center)
+                                }
                             } label: {
                                 HStack {
                                     Image(systemName: "checkmark")
@@ -55,6 +64,7 @@ struct VoiceSettingsView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(model.isPTTPressed)
                             .settingsControlLabel(row.id?.name ?? "默认音色")
                             .accessibilityValue(row.hint)
                             .accessibilityAddTraits(row.selected ? .isSelected : [])

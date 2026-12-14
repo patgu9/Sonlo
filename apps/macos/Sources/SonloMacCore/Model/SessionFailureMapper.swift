@@ -20,7 +20,7 @@ public enum SessionFailureMapper {
         case "connection_failed", "network_error", "websocket_error":
             return "无法连接到 Gemini Live 服务，请检查网络连接后重试。"
         case "connection_degraded":
-            return "网络连接不稳定，正在自动重连，必要时将切换为原声直通。"
+            return "翻译连接中断，正在尝试重连。"
         case "invalid_target_lang", "unsupported_language", "target_language_missing":
             return "当前目标语言不受支持，请重新选择目标语言。"
         case "already_running":
@@ -35,6 +35,12 @@ public enum SessionFailureMapper {
             return "音频设备初始化或采集失败，请前往「音频」检查麦克风与虚拟麦克风状态。"
         case "invalid_command":
             return "应用与翻译引擎通信异常，请重新启动会话。"
+        case "engine_incompatible":
+            return "内置翻译引擎与当前应用不兼容，请重新安装完整的 Sonlo 应用。"
+        case "engine_timeout":
+            return "本地翻译引擎响应超时，请重试。"
+        case "engine_protocol_error":
+            return "本地翻译引擎返回的数据无效或通信中断，请重试。"
         case "engine_init_failed":
             return "翻译引擎初始化失败，请前往「音频」检查音频驱动状态并重试。"
         case "engine_not_found":
@@ -51,7 +57,7 @@ public enum SessionFailureMapper {
     public static func chineseConnectionDegradedMessage(forSafeCode code: String) -> String {
         switch code {
         case "connection_degraded":
-            return "网络连接不稳定，正在自动重连，必要时将切换为原声直通。"
+            return "翻译连接中断，正在尝试重连。"
         case "connection_failed", "network_error", "websocket_error":
             return chineseMessage(forSafeCode: code)
         default:

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 public enum MenuBarItemIdentifier {
@@ -29,15 +30,69 @@ public enum MenuBarAttentionItem: Equatable, Sendable {
     case alertNotice(String)
 }
 
-public enum MenuBarMicrophoneOption: Equatable, Sendable {
-    case systemDefault(isSelected: Bool)
-    case physical(name: String, isDefault: Bool, isSelected: Bool)
-    case offline(name: String)
+public struct MenuBarMicrophoneOption: Equatable, Identifiable, Sendable {
+    public let id: String
+    let title: String
+    let uid: String?
+    let isSelected: Bool
+
+    var selectable: Bool { id.isEmpty || uid != nil }
+
+    @MainActor
+    static func rows(for model: AppModel) -> [Self] {
+        let selected = model.selectedInputDeviceSelection
+        let mics = model.physicalMics
+        let fixedMatches = model.inputDeviceSelection.uid.map { uid in
+            mics.indices.filter { mics[$0].uid.utf8.elementsEqual(uid.utf8) }
+        } ?? []
+        var rows = [Self(id: "", title: "跟随系统默认麦克风", uid: nil, isSelected: selected.isEmpty)]
+        let groups = Dictionary(grouping: mics, by: \.name)
+        for (index, mic) in mics.enumerated() {
+            let usable = model.usableMicrophone(uid: mic.uid) != nil
+            let isSelected = fixedMatches.count == 1 && fixedMatches.first == index
+            let id = usable || isSelected ? InputDeviceSelection.tag(for: mic.uid) : "invalid:\(index)"
+            var title = mic.name
+            if let peers = groups[mic.name], peers.count > 1, usable {
+                title += "（设备 \(hint(for: mic, among: peers))）"
+            }
+            if mic.isDefault { title += "（默认）" }
+            if !usable { title += "（不可固定）" }
+            rows.append(Self(id: id, title: title, uid: usable ? mic.uid : nil, isSelected: isSelected))
+        }
+        if let name = model.selectedInputDeviceName, fixedMatches.count != 1 {
+            let suffix: String
+            switch model.inputDeviceSelection {
+            case .ambiguous: suffix = "（请重新选择）"
+            case .fixed where !fixedMatches.isEmpty: suffix = "（不可固定）"
+            case .legacy where model.deviceSnapshot == nil: suffix = "（待确认）"
+            case .legacy:
+                let present = mics.contains { $0.name.utf8.elementsEqual(name.utf8) }
+                suffix = present ? "（不可固定）" : "（离线）"
+            default: suffix = model.deviceSnapshot == nil ? "" : "（离线）"
+            }
+            rows.append(Self(id: selected, title: name + suffix, uid: nil, isSelected: true))
+        }
+        return rows
+    }
+
+    private static func hint(for mic: FfiAudioDevice, among peers: [FfiAudioDevice]) -> String {
+        func digest(_ uid: String) -> String {
+            SHA256.hash(data: Data(uid.utf8)).map { String(format: "%02X", $0) }.joined()
+        }
+        let hash = digest(mic.uid)
+        let others = peers.filter { !$0.uid.utf8.elementsEqual(mic.uid.utf8) }.map { digest($0.uid) }
+        var length = 6
+        while length < hash.count && others.contains(where: { $0.hasPrefix(hash.prefix(length)) }) {
+            length += 1
+        }
+        return String(hash.prefix(length))
+    }
 }
 
 public struct MenuBarPresentation: Equatable, Sendable {
     private static let maxAlertNoticeLength = 42
 
+    public let configurationHeaderTitle: String
     public let statusHeaderTitle: String
     public let statusToolTip: String
     public let primarySessionSymbolName: String
@@ -50,6 +105,7 @@ public struct MenuBarPresentation: Equatable, Sendable {
     public let languageRootTitle: String
 
     public init(
+        configurationHeaderTitle: String = "翻译配置",
         statusHeaderTitle: String,
         statusToolTip: String,
         primarySessionSymbolName: String,
@@ -61,6 +117,7 @@ public struct MenuBarPresentation: Equatable, Sendable {
         microphoneOptions: [MenuBarMicrophoneOption],
         languageRootTitle: String
     ) {
+        self.configurationHeaderTitle = configurationHeaderTitle
         self.statusHeaderTitle = statusHeaderTitle
         self.statusToolTip = statusToolTip
         self.primarySessionSymbolName = primarySessionSymbolName
@@ -82,7 +139,7 @@ public struct MenuBarPresentation: Equatable, Sendable {
     public static func make(from model: AppModel) -> MenuBarPresentation {
         let statusHeaderTitle: String
         if model.isSessionRunning {
-            statusHeaderTitle = "Sonlo · \(model.statusLabel)"
+            statusHeaderTitle = "Sonlo · \(model.deviceMessage ?? model.mutePrompt ?? model.statusLabel)"
         } else if !model.missingPrerequisites.isEmpty {
             statusHeaderTitle = "Sonlo · 待完成配置"
         } else {
@@ -92,7 +149,9 @@ public struct MenuBarPresentation: Equatable, Sendable {
         let primarySessionTitle = model.isSessionRunning ? "停止翻译会话" : "启动翻译会话"
 
         let statusSymbolName: String
-        if model.transportState.isLiveSpeaking || model.isPTTPressed {
+        if !model.deviceAvailable {
+            statusSymbolName = "mic.slash.fill"
+        } else if model.transportState.isLiveSpeaking || (model.isPTTPressed && model.mutePrompt == nil) {
             statusSymbolName = "waveform.badge.mic"
         } else if model.isSessionRunning {
             statusSymbolName = "waveform.circle.fill"
@@ -101,7 +160,7 @@ public struct MenuBarPresentation: Equatable, Sendable {
         }
 
         var attentionItems: [MenuBarAttentionItem] = []
-        if model.needsSessionRestartForAudioChange {
+        if model.needsSessionRestart {
             attentionItems.append(.restartSessionForAudioChange)
         }
         for prerequisite in model.missingPrerequisites {
@@ -113,41 +172,20 @@ public struct MenuBarPresentation: Equatable, Sendable {
             attentionItems.append(.alertNotice(summary))
         }
 
-        let physicalMics = model.physicalMics
-        let selectedMic = model.selectedInputDeviceName
-        let isSelectedMicOffline: Bool
-        if let selectedMic, model.deviceSnapshot != nil {
-            isSelectedMicOffline = !physicalMics.contains(where: { $0.name == selectedMic })
-        } else {
-            isSelectedMicOffline = false
-        }
-
+        let microphoneOptions = MenuBarMicrophoneOption.rows(for: model)
         let microphoneRootTitle: String
-        if let selectedMic {
-            microphoneRootTitle = isSelectedMicOffline ? "麦克风：\(selectedMic)（离线）" : "麦克风：\(selectedMic)"
+        if let unresolved = microphoneOptions.first(where: { $0.isSelected && !$0.selectable }) {
+            microphoneRootTitle = "麦克风：\(unresolved.title)"
+        } else if let selectedMic = model.selectedInputDeviceName {
+            microphoneRootTitle = "麦克风：\(selectedMic)"
         } else if let defaultMic = model.deviceSnapshot?.physicalMics.first(where: \.isDefault) {
             microphoneRootTitle = "麦克风：\(defaultMic.name)（默认）"
         } else {
             microphoneRootTitle = "麦克风：跟随系统默认"
         }
 
-        var microphoneOptions: [MenuBarMicrophoneOption] = [
-            .systemDefault(isSelected: selectedMic == nil),
-        ]
-        for mic in physicalMics {
-            microphoneOptions.append(
-                .physical(
-                    name: mic.name,
-                    isDefault: mic.isDefault,
-                    isSelected: selectedMic == mic.name
-                )
-            )
-        }
-        if let selectedMic, isSelectedMicOffline {
-            microphoneOptions.append(.offline(name: selectedMic))
-        }
-
         return MenuBarPresentation(
+            configurationHeaderTitle: configurationTitle(model.confirmedSession),
             statusHeaderTitle: statusHeaderTitle,
             statusToolTip: "\(statusHeaderTitle) · \(languageRootTitle)",
             primarySessionSymbolName: model.isSessionRunning ? "stop.fill" : "play.fill",
@@ -159,6 +197,16 @@ public struct MenuBarPresentation: Equatable, Sendable {
             microphoneOptions: microphoneOptions,
             languageRootTitle: languageRootTitle
         )
+    }
+
+    private static func configurationTitle(_ session: ConfirmedSession?) -> String {
+        guard let session else { return "翻译配置" }
+        let language = LanguageCatalog.shortDisplayName(for: session.targetLanguage)
+        guard let config = session.configuration else { return "当前：\(language) · 其他配置未知" }
+        let input = config.inputDevice ?? "输入未知"
+        let monitor = config.monitorSpeakers ? "监听开" : "监听关"
+        let voice = config.voice?.name ?? "默认音色"
+        return "当前：\(config.pipeline.title) · \(language) · \(input) · \(monitor) · \(voice)"
     }
 
     static func formatAlertSummary(_ raw: String?) -> String? {

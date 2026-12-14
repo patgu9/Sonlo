@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct GeneralSettingsView: View {
     @Bindable var model: AppModel
@@ -42,11 +44,35 @@ struct GeneralSettingsView: View {
             }
 
             Section {
+                Toggle("会议开始时提示开启翻译", isOn: $model.meetingPromptEnabled)
+            } footer: {
+                Text("尚未接入会议检测器。开启后暂时不会收到真实会议提示。")
+            }
+
+            Section {
                 Toggle("待机时隐藏悬浮窗", isOn: $model.hideHUDWhenIdleBinding)
             } header: {
                 Text("悬浮字幕窗")
             } footer: {
                 Text("开启后，会话待机时不显示胶囊提示条；开始说话、收到字幕或网络不稳定时仍会自动显示。")
+            }
+
+            Section {
+                HStack {
+                    Button("导出诊断…", action: exportDiagnostics)
+                        .disabled(!model.canExportDiagnostics)
+                    switch model.diagnosticExport {
+                    case .choosing, .finished(.cancelled): EmptyView()
+                    case .writing: Text("正在保存…").foregroundStyle(.secondary)
+                    case .finished(.saved): Text("已保存").foregroundStyle(.secondary)
+                    case .finished(.failed): Text("保存失败，请换个位置重试。").foregroundStyle(.red)
+                    }
+                }
+            } header: {
+                Text("引擎诊断")
+            } footer: {
+                Text("仅保存本次运行的分类计数，不含音频、字幕、密钥或设备信息。不会自动上传，退出后计数清零。")
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onAppear(perform: model.refreshFnPermission)
@@ -89,6 +115,16 @@ struct GeneralSettingsView: View {
                     Button("重新检测", action: model.recheckAndRebindHotkey)
                 }
             }
+        }
+    }
+
+    private func exportDiagnostics() {
+        guard model.beginDiagnosticExport() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "Sonlo-diagnostics.json"
+        panel.begin { [model] response in
+            model.finishDiagnosticPanel(to: response == .OK ? panel.url : nil)
         }
     }
 

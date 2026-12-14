@@ -3,12 +3,14 @@ import SwiftUI
 struct HUDCompactPillView: View {
     let model: AppModel
 
-    private var compactTitle: String {
+    var compactTitle: String {
+        if let message = model.deviceMessage { return message }
+        if let prompt = model.mutePrompt { return prompt }
         switch model.transportState {
         case .connecting:
             return model.statusLabel
         case .passthroughIdle:
-            return "原声直通 · \(model.hotkeyBinding.compactHint)"
+            return "按住发送原声 · \(model.hotkeyBinding.compactHint)"
         default:
             return "按住 \(model.hotkeyBinding.compactHint) 说话"
         }
@@ -18,21 +20,24 @@ struct HUDCompactPillView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 StatusIndicatorDot(
-                    color: SonloDesignTokens.statusColor(for: model.transportState),
+                    color: model.deviceAvailable ? SonloDesignTokens.statusColor(for: model.transportState) : .orange,
                     isLive: false
                 )
 
                 Text(compactTitle)
                     .font(.footnote.bold())
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(model.deviceMessage == nil ? 1 : 2)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                Text(model.targetLanguage)
-                    .font(.footnote.monospaced().bold())
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                if let language = model.hudLanguage {
+                    Text(language)
+                        .font(.footnote.monospaced().bold())
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
             }
 
             if let degraded = model.connectionDegradedMessage, !degraded.isEmpty {

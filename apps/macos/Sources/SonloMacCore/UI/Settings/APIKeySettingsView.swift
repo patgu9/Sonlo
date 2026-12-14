@@ -35,6 +35,26 @@ struct APIKeySettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            Section {
+                let candidates = TranslationModel.allCases.filter {
+                    model.enabledModels.contains($0) && $0 != model.defaultModel
+                }
+                Picker("备用模型", selection: Binding(
+                    get: { model.backupModel },
+                    set: model.setBackupModel
+                )) {
+                    Text("关闭").tag(TranslationModel?.none)
+                    ForEach(candidates, id: \.self) { option in
+                        Text(option.title).tag(Optional(option))
+                    }
+                }
+                .settingsControlLabel("备用模型")
+                .disabled(candidates.isEmpty || model.isSessionRunning || model.isPTTPressed)
+            } footer: {
+                Text("停止会话后可选择已启用的另一模型。仅在首次连接失败、超时或服务暂不可用时尝试一次。就绪或按下说话键后不再切换。共用密钥和音色，可能产生额外费用。")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section("隐私与计费") {
                 Text("密钥仅保存在本机系统钥匙串中，不会显示在界面上或写入偏好设置和日志。仅在按住快捷键说话时向 Google 发送语音。Google 可能按 API 用量收费。")
                     .font(.footnote)
@@ -59,7 +79,7 @@ struct APIKeySettingsView: View {
                     Label("默认", systemImage: "checkmark").foregroundStyle(.secondary)
                 } else if enabled {
                     Button("设为默认") { model.setDefaultModel(option) }
-                        .disabled(model.isPTTPressed)
+                        .disabled(model.hotkeyHeld)
                         .accessibilityLabel("将 \(option.title) 设为默认")
                 }
             }
@@ -76,7 +96,7 @@ struct APIKeySettingsView: View {
             ))
             .labelsHidden()
             .settingsControlLabel("启用 \(option.title)")
-            .disabled(isDefault)
+            .disabled(isDefault || (model.backupModel == option && model.isSessionRunning))
         }
     }
 }

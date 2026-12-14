@@ -1,6 +1,7 @@
 # Product design: Sonlo macOS UI and user flow redesign
 
-- Status: Agreed
+- Status: Assumed (unattended)
+- This revision covers SC8, SC9, F1-AC9 and F2-AC12 through F2-AC16. Other agreed decisions stand.
 - Mode: Builder
 - Date: 2026-12-15
 
@@ -24,7 +25,7 @@ When a Sonlo macOS user opens the app to set up or join a live multilingual meet
 - **Constraints.**
   - macOS 14.0 minimum compatibility with zero third-party frameworks.
   - Quiet menu-bar-only launch must never open a window, request microphone permission, or capture audio at startup.
-  - Local translation engine protocol, macOS Keychain-only API key storage, exact physical microphone name persistence, and automatic mute on screen lock or sleep remain unchanged.
+  - macOS Keychain-only API key storage and automatic mute on screen lock or sleep remain unchanged.
 
 ### Value over alternatives
 
@@ -54,6 +55,8 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 7. **Mid-session changes and recovery.** Switching target language from the menu bar language submenu while idle restarts the active session cleanly; switching while holding PTT is rejected with a notice (`F1`). Switching input microphone from the menu bar microphone submenu (or toggling speaker monitoring in Settings) during an active session surfaces an actionable **重启会话以生效** menu item (`F1`, `F2`). If the network degrades, the Floating HUD displays a warning and the menu surfaces a concise alert item routing to Settings (`F1`, `F3`). Screen lock, system sleep, user switch, or quitting (`⌘Q`) stops and mutes the session immediately and hides the HUD (`F1`, `F3`, `SC1`).
 8. **Voice selection.** Open **音色选择**. Keep the selected model or switch to another enabled model. Preview a voice and select its name. The checked name moves directly below **默认音色**. If the list fails, retry or choose **默认音色**. The next session uses the saved choice (`F5`, `SC7`).
 
+9. **Fn recovery.** If access ends during speech, Sonlo releases Fn or stops the session. After access returns, press Fn again to speak (`F2`, `SC7`).
+
 ### Scope
 
 - **Audience.** macOS users running Sonlo during live voice or video meetings.
@@ -67,7 +70,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
   - Merge `音频与语言` and `权限与设备` into `通用` (hotkey, full target language picker, HUD behavior) and `音频` (microphone permission, physical input mic, speaker monitor, virtual mic status and setup disclosure).
   - Remove custom bordered dashboard cards, hardcoded colors, fixed pixel font sizes, and the nested language scroll box.
 - **Non-goals.**
-  - No changes to Rust crates, the translation engine wire protocol, or virtual microphone driver packaging.
+  - Limit engine and Rust changes to physical microphone identity. Keep driver packaging unchanged.
   - No real auto-updater framework or network update check in v1 (`检查更新…` uses a local mocked confirmation handler).
   - No new shortcut types or changes to microphone access.
   - No multi-turn transcript history persistence or export.
@@ -76,6 +79,8 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 
 ### Assumptions and limits
 
+- **Fn recovery.** At `6ce73d6`, Sonlo checks access when the user opens Settings. Inference: if access changes during speech, macOS may never deliver the release. The user would have to stop the session.
+- Assumed default (TBD): Check access silently during a session with Fn, even without key events. Keep the session after a successful release so the user can resume without setup. Test with simulated access changes. Check physical Fn on macOS separately because the system may delay changes to access.
 - **Confirmed user decisions.**
   - Menu bar UI form factor: native macOS `NSMenu` dropdown (`NSStatusItem.menu`) aligned with Superwhisper's clean 3-group menu layout, keeping the four-page Settings window (`F2`) and hybrid adaptive Floating HUD (`F3`).
   - Minimalist menu bar exposure: expose live session status header, **启动/停止翻译会话** (plus conditional attention/restart items when abnormal), **翻译至<语言> (`>`)**, **翻译服务：<模型|未配置> (`>`)**, **麦克风：<设备|跟随系统默认> (`>`)**, **打开 Sonlo… (`⌘,`)**, **检查更新…** (mocked), and **退出 Sonlo (`⌘Q`)**. Exclude `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, live transcript preview, and version number row from the menu bar.
@@ -86,6 +91,11 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
   - Post-turn caption linger duration: `6 seconds` after returning to idle before collapsing from `LiveCaption` to `CompactPill` (or `Hidden` when hide-when-idle is enabled).
   - Default `hideHUDWhenIdle`: `false` (show the slim compact pill while a session is running and idle; user can opt into hiding with one toggle in Settings).
 - **Riskiest assumption and validation plan.** Updating the input microphone submenu after an asynchronous `menuWillOpen(_:)` device query must keep the open `NSMenu` stable without dropping submenu tracking or altering exact verbatim physical mic names. Validate with automated macOS UI lifecycle tests and live launch inspection on macOS.
+
+- **Microphone identity.** Two USB inputs can have the same name. The old choice recorded only that name (F1-E10). A user who unplugs one might start a meeting on the other. Use the stable device identifier (UID) for each fixed input.
+- Assumed default (TBD): After a snapshot shows two or more exact matches for an old name, require a manual choice even after relaunch. Unplugging one device cannot establish which one the user meant.
+- Assumed default (TBD): Distinguish identical labels with a stable hint. Keep unavailable choices visible and let the user refresh or select another input. A backend without stable identifiers can still follow the system default.
+- **Migration limit.** A unique name on the first successful match cannot prove historical ownership. Test zero, one and two exact matches, then replace the selected device with a namesake.
 
 - **Voice migration risk.** A previously saved voice could return after a reset. Test a conflicting pair, reset, switch models and relaunch twice. Check that neither old record changes.
 
@@ -100,6 +110,8 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | SC5 | Pre-ship | All macOS surfaces pass native HIG, Light and Dark appearance, Dynamic Type, Reduce Motion, VoiceOver accessibility, and modern SwiftUI engineering review checks. | Independent review against project SwiftUI guidelines and live visual verification. |
 | SC6 | Pre-ship | A valid shortcut takes one click and one key sequence. Canceling or trying an unauthorized Fn leaves the saved shortcut and active session intact. | Test with and without access, then check focus changes and the return from System Settings on macOS. |
 | SC7 | Pre-ship | The current model determines the list. Both Gemini models share one choice. Preview changes no setting. Each new session uses the selected name or leaves the sound to the model. | Check migration, relaunch, captured session starts, request counts, and interrupted playback. |
+| SC8 | Pre-ship | Both controls select the same physical input. Each start uses the saved UID or fails. Only an explicit default choice follows the system. | Replay device lists and session starts through the app, helper and capture selector. Check same-name hardware on macOS before release. |
+| SC9 | Pre-ship | Sonlo never reports partial Fn coverage as ready. Loss of access ends speech. Recovery alone starts zero turns. | Simulate failures in both registrations, loss of access without key events, release failure, and late events after recovery. |
 
 ## Requirements
 
@@ -121,11 +133,13 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **F1-AC3.** When one or more start prerequisites fail (`microphonePermission != .authorized`, `hasAPIKey == false`, or `hotkeyRegistered == false`), Group 1 displays concise actionable setup items below the session action (one per missing prerequisite). Clicking a setup item opens Settings directly to that item's page (`音频` for microphone permission, `模型` for API key, `通用` for hotkey). Clicking **启动翻译会话** while any prerequisite is missing opens Settings directly to the first missing page in priority order: `音频`, then `模型`, then `通用`, without prompting OS microphone permission.
 - **F1-AC4.** When all three prerequisites pass, clicking **启动翻译会话** starts the translation session without opening Settings, and clicking **停止翻译会话** stops the session cleanly.
 - **F1-AC6.** Group 2 includes a cascading **目标语言** submenu (`>`) whose root title displays `翻译至\(LanguageCatalog.shortDisplayName(for: model.targetLanguage))` (for example, `翻译至英语`, `翻译至简体中文`, `翻译至日语`, never bare `en` for known languages) and updates in place while the menu is open without disturbing submenu item identity on unrelated state changes. The submenu lists `LanguageCatalog.quickMenuLanguages` (using `menuDisplayTitle` such as `英语 (en)` and marking the active language with `.on`), includes the current language if it falls outside the quick list, followed by a separator and **更多语言…** (opens Settings `通用`). Selecting a new language while `isPTTPressed == true` leaves `targetLanguage` unchanged and sets the hold-blocked error message; selecting while running and not holding PTT updates `targetLanguage` and restarts the session.
-- **F1-AC9.** Group 2 includes a cascading **输入麦克风** submenu (`>`) whose root title displays `麦克风：<activeDevice>`, where `<activeDevice>` is the selected physical microphone name verbatim (appending `（离线）` when absent from the loaded snapshot), or `<defaultMicName>（默认）` when following system default and a default physical mic is known, or `跟随系统默认` before a snapshot loads. The submenu lists `跟随系统默认麦克风`, all detected physical microphones (exact verbatim names preserved, default tagged `（默认）`, active selection marked `.on`), an offline item if a saved device is unplugged, a separator, and **刷新设备列表**. Selecting a device updates `selectedInputDeviceName` and persists it; if a session is running and audio config now differs (`needsSessionRestartForAudioChange == true`), Group 1 exposes an actionable **重启会话以生效** item.
+- **F1-AC9.** Group 2 includes a cascading **输入麦克风** submenu (`>`) whose root title displays `麦克风：<activeDevice>`, where `<activeDevice>` is the selected physical microphone name verbatim (appending `（离线）` when absent from the loaded snapshot), or `<defaultMicName>（默认）` when following system default and a default physical mic is known, or `跟随系统默认` before a snapshot loads. The submenu lists `跟随系统默认麦克风`, all detected physical microphones (exact verbatim names preserved, default tagged `（默认）`, active selection marked `.on`), an offline item if a saved device is unplugged, a separator, and **刷新设备列表**. Use the same device identity and switch rules as F2-AC12 and F2-AC13. When the user selects a device, save its UID and display name. If a session is running and audio config now differs (`needsSessionRestartForAudioChange == true`), Group 1 exposes an actionable **重启会话以生效** item.
 - **F1-AC10.** The native menu follows a 3-group action-first layout with native macOS 14 section headers, template SF Symbols, and separators:
   - Group 1 (Session & Status): native status section header (`Sonlo · 待完成配置` when stopped with missing prerequisites, `Sonlo · 未启动` when stopped and ready, or `Sonlo · <statusLabel>` when running), **启动翻译会话** / **停止翻译会话**, plus conditional attention items only when needed (**重启会话以生效**, missing prerequisite items, or a concise clickable error/degraded notice opening Settings). The status bar button tooltip mirrors `<statusHeader> · <languageRootTitle>`.
   - Group 2 (Configuration): native `翻译配置` section header followed by **翻译至<语言>** (`>`), **翻译服务：<默认模型|未配置>** (`>`), and **麦克风：<当前设备>** (`>`) submenus. **翻译服务** lists enabled models, checks the default, updates its root title in place while open, and opens **模型** through **管理模型…**. The menu omits `扬声器监听`, `待机时隐藏悬浮窗`, hotkey keycaps, and live transcript previews.
   - Group 3 (App): **打开 Sonlo…** (`⌘,`, opens reusable Settings window), **检查更新…** (invokes a mocked update-check handler presenting a non-destructive up-to-date notice, with no version label row), and **退出 Sonlo** (`⌘Q`, runs synchronous safety teardown `.appWillTerminate` before terminating).
+
+The [optional language trial](../live-language/product-design.md) extends F1-AC6 only when explicitly enabled.
 
 #### Key examples
 
@@ -152,7 +166,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 > as a macOS Sonlo user,
 > I want a compact, native four-page Settings window with clear grouped controls.
 
-- **Related success criteria.** `SC1`, `SC2`, `SC3`, `SC5`, `SC6`
+- **Related success criteria.** `SC1`, `SC2`, `SC3`, `SC5`, `SC6`, `SC7`, `SC8`, `SC9`
 - **Boundaries and dependencies.** Preserves single-window reuse, standard main menu shortcuts, Keychain-only secret handling, and verbatim physical mic name persistence.
 
 #### Rules
@@ -160,7 +174,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **F2-AC1.** The Menu Bar, `⌘,` and app reopen share one Settings window (820×600 pt, minimum 700×460 pt). A full-height 198 pt material sidebar leaves space for the traffic lights and shows Sonlo branding. Its 36 pt rows use 22 pt colored icons and a rounded selection. The window title and leading semibold heading track the selected page. Grouped controls use 20 pt horizontal insets and follow system appearance.
 - **F2-AC2.** Opening or deminiaturizing the Settings window refreshes microphone permission status (read-only) and triggers a non-blocking device snapshot query. Closing the window hides it without releasing reuse and clears any unsaved API key draft.
 - **F2-AC3.** The `通用` page uses native grouped form rows for: (a) One inline push-to-talk shortcut recorder; (b) Target language display and button opening a searchable full-language picker sheet across all supported languages (matching code, English name, and Chinese name, displaying a native empty-search state when 0 results match, with zero nested scroll views); and (c) `待机时隐藏悬浮窗` toggle (default `false`).
-- **F2-AC4.** The `音频` page uses native grouped form rows for: (a) Microphone permission status with **请求权限** (only when not yet determined), **打开系统设置** (when denied or restricted), and refresh button; (b) Input microphone picker (`跟随系统默认麦克风`, all physical mics with exact name preservation, offline label for missing saved device) plus loopback warning when the system default input is a virtual device; (c) `扬声器监听` toggle plus current output route and echo cancellation status; (d) inline **重启会话以生效** prompt when input mic or speaker monitor changed during a running session; and (e) `Sonlo Virtual Mic` status, refresh check, **打开音频 MIDI 设置**, and a collapsible setup guide disclosure shown when virtual mic is not ready.
+- **F2-AC4.** The `音频` page uses native grouped form rows for: (a) Microphone permission status with **请求权限** (only when not yet determined), **打开系统设置** (when denied or restricted), and refresh button; (b) Input microphone picker (`跟随系统默认麦克风`, all physical mics with exact names and the selection rules in F2-AC12 and F2-AC13, offline label for missing saved device) plus loopback warning when the system default input is a virtual device; (c) `扬声器监听` toggle plus current output route and echo cancellation status; (d) inline **重启会话以生效** prompt when input mic or speaker monitor changed during a running session; and (e) `Sonlo Virtual Mic` status, refresh check, **打开音频 MIDI 设置**, and a collapsible setup guide disclosure shown when virtual mic is not ready.
 - **F2-AC5.** The `模型` page (internal route `.apiKey`) lists Gemini Live and Gemini Live Translate in separate rows with one shared Google key, Keychain status, privacy and usage costs. Show **删除已存密钥** only for a stored key. **添加密钥…** and **替换密钥…** open or focus one separate, closable window with a secure field. Never display the stored key. Disable **保存到钥匙串** for blank or whitespace-only input. A failed write shows an error in the editor and keeps the draft for retry, including during replacement. Success, Cancel, Esc or closing either window clears the draft and closes the editor.
 - **F2-AC6.** Standard Edit shortcuts (`⌘Z`, `⇧⌘Z`, `⌘X`, `⌘C`, `⌘V`, `⌘A`), App shortcuts (`⌘,`, `⌘Q`), and Window shortcuts (`⌘W`, `⌘M`) work via the app main menu and active text field responder in all text and secure inputs.
 - **F2-AC7.** Each model row shows its provider, model name, default action or status when enabled, and enable switch. Align the switches and the default controls in columns. Keep voice controls off this page. Place one shared Google key row below the models. Align its label and the explanatory text with the other row labels. Show the key status and one management menu. Adding a key here with no model enabled starts with Live. Replacing a key preserves the enabled models and default. With no key, enabling a model opens the key editor. Enable it only after a successful save. Keep the key when disabling a model.
@@ -168,6 +182,11 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 - **F2-AC9.** Show the current shortcut in one row. Click it to show **按下快捷键…** in place. Save a valid, conflict-free shortcut as soon as registration succeeds. Omit the green press effect, success line, long instructions, and separate cancel button. Esc, a click outside the editor, or loss of focus cancels the edit.
 - **F2-AC10.** Check Fn access when **通用** appears or regains focus. If access is missing, show **使用 Fn 需授权** and **去授权** before recording. If the user tries to record or restore Fn without access, end recording and show a modal alert. Explain why Fn needs access. **去授权** opens Accessibility in System Settings. **取消** closes the alert. Keep ordinary shortcuts available after dismissal. Never replace a working shortcut or stop a session for an unauthorized Fn, including **恢复默认 Fn**. After a grant, retry an already saved Fn. Keep any other saved shortcut.
 - **F2-AC11.** Show invalid input in the field. Expand the row only for conflicts. Block reserved shortcuts. For a warning, offer **仍要使用** and **重新录制**. Keep the previous binding until registration succeeds.
+- **F2-AC12.** Follow the system default on first use and after an explicit reset. Pin only a unique, nonblank, reliable UID. Show the current name verbatim. Distinguish namesakes. Reject changes while PTT is down. A change to the UID or mode requires a session restart. A rename alone does not.
+- **F2-AC13.** Migrate a legacy name only on exactly one verbatim physical match with a usable UID. Keep unresolved choices across launches. Block capture on unresolved or unavailable inputs. Never substitute another input. Refresh after reconnection to resume with the same UID. Preserve voice import and reset.
+- **F2-AC14.** Fn is ready only when it works both inside Sonlo and in other apps. If either registration fails, remove all parts of that attempt. Keep the saved shortcut.
+- **F2-AC15.** During a session with Fn, check access even when no key events arrive. On loss of access, disable Fn. Release a held shortcut once. If release fails, lock and stop the session. If the lock fails, terminate the session.
+- **F2-AC16.** When access returns, retry the saved Fn silently. Ignore events from earlier registrations. If Fn is still down, wait for release. Only a new press can start speech. Never restart a stopped session.
 
 #### Key examples
 
@@ -192,6 +211,17 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | F2-E17 | F2-AC1, F2-AC5, F2-AC7 | Both models enabled | Inspect **模型** at 820×600 and 700×460 pt in light and dark appearances | The names fit on one line. The two switches align. One key row has a status and menu. Help wraps without clipping. No voice picker appears. |
 | F2-E18 | F2-AC1, F2-AC2 | **模型** selected | Open **音色选择**, close and reopen | One window keeps its minimum size. The title, sidebar selection and keyboard focus track the page. |
 | F2-E19 | F2-AC5, F2-AC7 | No key or enabled model | Save a key from the shared row, enable and select Live Translate, then replace the key | Live starts as the default. Replacement leaves both models enabled and Live Translate selected. |
+| F2-E20 | F1-AC9, F2-AC12 | A and B both display USB, A is default | Choose B, reorder, rename B, then restart | Both controls mark only B. The next start uses B. The rename alone needs no restart. |
+| F2-E21 | F2-AC12 | B is fixed | Try A and default during PTT, then release and choose default | Both attempts leave B intact. After release the next session follows the current default. |
+| F2-E22 | F2-AC13 | An old choice is ` USB ` and a voice is saved | Refresh with only `USB`, then one exact match B | Keep the old text and block start until B appears. Import B and preserve the voice. |
+| F2-E23 | F2-AC13 | Two devices match an old name | Remove A, relaunch, then choose B | Require a choice until the user selects B. |
+| F2-E24 | F2-AC12, F2-AC13 | B is fixed | Unplug B with namesake A present, then reconnect B | Keep B offline and block start. Refresh restores B. Never open A. |
+| F2-E25 | F2-AC12, F2-AC13 | A device reports a blank, duplicate or name-derived unreliable ID | Try to pin, migrate or start a fixed choice | Reject each attempt. Keep the saved choice. The user can select the system default. |
+| F2-E26 | F2-AC14 | F8 saved | Try Fn with only one or neither registration available, then cancel | Fn stays inactive. F8 works again. |
+| F2-E27 | F2-AC14 | Both registrations succeed | Press Fn inside Sonlo, release in another app | One turn starts and ends. |
+| F2-E28 | F2-AC15 | Fn held in another app | Access ends without a release event | Sonlo releases once. The session stays open if release succeeds. Loss while idle sends no release. |
+| F2-E29 | F2-AC15 | Release fails after loss of access | Sonlo tries to lock | The session stops. If the lock fails, Sonlo terminates the session. |
+| F2-E30 | F2-AC16 | Access returns while Fn is down | An old press arrives, then the user releases and presses again | Only the new press starts speech in a running session. A late release cannot end it. |
 
 #### Shortcut transitions
 
@@ -206,6 +236,9 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
 | Conflict or warning | Retry | Listen again |
 | Listening | Valid key registers | Save and return to idle |
 | Any edit | Cancel | Restore the saved shortcut and return to idle |
+| Fn ready or held | Access ends | Disable Fn. Release if held. Stop if release fails |
+| Fn unavailable | Access returns and both registrations succeed | Wait for release if held. Otherwise wait for a new press |
+| Waiting for release | Fn goes up | Wait for a new press |
 
 ---
 

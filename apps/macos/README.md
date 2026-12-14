@@ -2,6 +2,15 @@
 
 GPL-3.0-only native macOS menu bar app built with **SwiftPM + SwiftUI + AppKit** (`LSUIElement = true`), coordinating with the local `sonlo-engine` helper binary over UTF-8 JSON lines.
 
+## Meeting prompt integration
+
+**通用 → 会议开始时提示开启翻译** defaults to off. No meeting detector is connected.
+A future detector must call the internal `AppModel.handleMeetingEvent(_:)` on the main actor after coordinator setup.
+Use `.entered(generation)` with a strictly increasing `UInt64` per process for each entry, including re-entry.
+Reuse that generation for duplicates and the matching `.left(generation)`. Blocked entries are consumed.
+Leaving dismisses the matching prompt and keeps any running session. Only **开启翻译** checks setup and
+starts translation. Release a held shortcut and press it again to speak.
+
 ## Highlights
 
 - **Quiet Menu Bar Launch**: Starts in `.accessory` (`LSUIElement`) mode with a template waveform status icon (`waveform` idle, `waveform.circle.fill` active, `waveform.badge.mic` live speaking), no Dock icon, and no automatic microphone permission prompts or audio capture on startup.
@@ -16,17 +25,39 @@ GPL-3.0-only native macOS menu bar app built with **SwiftPM + SwiftUI + AppKit**
   - **音色选择** loads the Google voice list only when this page is open and a model and key are configured. Both Gemini models share a choice. Select a name to pin it below **默认音色**. The choice takes effect next session. Select **默认音色** to use each model’s own default, even offline. On first launch after upgrade, Sonlo imports only the previously selected model’s valid voice. It keeps the old records and never imports them again after reset.
   - **试听** downloads a public sample without a key or microphone audio. A sample can sound different from live speech. Preview leaves the choice and scroll position unchanged. Selecting a voice, switching models, leaving the page, closing Settings or pressing push-to-talk stops preview.
 - **Hybrid Adaptive Floating HUD**: Single reusable non-activating `NSPanel` that stays a slim single-row compact pill when idle (`<= 44pt`, optionally hidden when idle), expands dynamically (`<= 420pt` wide) to fit multi-line live bilingual captions and degraded-network warnings without clipping, lingers for 6 seconds post-turn, and preserves user-dragged bottom-center positioning.
-- **Safety Lifecycle Hooks**: Automatically sends `{"cmd":"lock"}` and releases PTT on screen lock (`com.apple.screenIsLocked`), system sleep, fast user switch, and app quit.
+- **Safety Lifecycle Hooks**: Automatically sends `{"id":4,"req":{"cmd":"lock"}}` and releases PTT on screen lock (`com.apple.screenIsLocked`), system sleep, fast user switch, and app quit.
+
+## Microphone selection
+
+The menu and Audio settings share one selection. First launch follows the system default. Pinning requires a unique, nonblank macOS HAL UID with `uid_reliable: true`. A short device code distinguishes identical names across list reordering. A rename updates the label. Changing the UID or switching to the system default requires a session restart. Release PTT before switching.
+
+A saved name migrates only when exactly one physical input has that exact name and a reliable UID. Multiple matches require a manual choice, even after relaunch. An unresolved or disconnected choice blocks startup. Reconnect and refresh, or explicitly choose the system default. Neither mode substitutes the first input. Fixed capture checks the bound device ID and UID on VoiceProcessingIO and on input-only AUHAL, including permitted AEC fallback.
 
 ## Helper JSON Lines Protocol
 
 One `Process` per session (plus a short-lived process for device discovery), communicating over UTF-8 JSON lines on `stdin`/`stdout`:
 
-- Device query: write `{"cmd":"devices"}\n`, close `stdin`, read `{"devices": FfiDeviceSnapshot}` (or `{"failure":"safe_code"}`).
-- Session start: write `{"cmd":"start","api_key":"...","target_lang":"en","pipeline":"live-translate","input_device":null,"monitor_speakers":false}\n`.
-  The optional `pipeline` field selects Gemini Live (`live-prompt`, also the default when omitted) or Gemini Live Translate (`live-translate`).
-- Session control: `{"cmd":"down"}`, `{"cmd":"up"}`, `{"cmd":"lock"}`, `{"cmd":"stop"}`.
-- Events: externally tagged `FfiAppEvent` JSON objects or `{"failure":"safe_code"}`. Partial UTF-8 chunks are buffered without loss, and stale events from superseded sessions or turns are ignored.
+1. Send `{"id":1,"req":{"cmd":"hello","version":1}}` on each launch. Wait up to 3 seconds for
+   `{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","session","pipeline:live-prompt","pipeline:live-translate","voice_name"]}}}`.
+   Ignore extra capabilities. Reject incompatible helpers without fallback or automatic restart.
+2. For discovery require `devices`, then send `{"id":2,"req":{"cmd":"devices"}}`.
+   The matching `reply.devices` contains the original device snapshot. Return it without waiting for exit.
+3. For translation require `session` and the selected pipeline capability. An omitted pipeline uses
+   `live-prompt`. An explicit voice also requires `voice_name`. Only then send
+   `{"id":2,"req":{"cmd":"start","api_key":"...","target_lang":"en","pipeline":"live-translate","voice_name":"Novel","input_device":null,"input_device_uid":null,"monitor_speakers":false}}`.
+   For a pinned microphone, set `input_device_uid` to the exact UID and leave `input_device` null.
+   The helper rejects blank UIDs and requests containing both a UID and a legacy name.
+   Never send raw audio. `{"id":2,"reply":{"started":{}}}` confirms local acceptance.
+   Cloud readiness arrives separately as an externally tagged `SessionReady` event without an ID.
+4. Give each command a new increasing positive ID. For example, `{"id":3,"req":{"cmd":"down"}}`
+   receives `{"id":3,"reply":{"ok":{}}}`. Send `up`, `lock` or `stop` without waiting for prior acknowledgements.
+   During launch only a still-held shortcut triggers capture. Lock or stop cancels negotiation.
+   After start, close stdin after the shutdown command and allow 2 seconds for exit.
+
+Each local request after hello has a 10-second deadline. Ignore unknown and completed IDs.
+A matching `reply.failure` contains a safe code. Malformed frames or premature EOF end the attempt.
+The helper limits input lines to 64 KiB. Swift limits lines and queued early events to 1 MiB each,
+with a maximum of 256 queued events. See the [shared examples](../../tests/fixtures/engine-ipc/v1.json).
 
 ## Build, Test, and Package
 

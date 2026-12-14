@@ -864,6 +864,19 @@ mod tests {
         }
     }
 
+    /// [TC-AI-045] Config diagnostics distinguish default and selected voices without disclosing names.
+    #[test]
+    fn gemini_voice_debug_reports_only_presence() {
+        let request = prompt_request();
+        let mut cfg =
+            crate::AiClientConfig::for_pipeline(request.pipeline, "en", request.endpointing_mode);
+        let default = format!("{cfg:?}");
+        cfg.voice_name = GeminiVoice::new("Novel");
+        let selected = format!("{cfg:?}");
+        assert_ne!(default, selected);
+        assert!(!selected.contains("Novel"));
+    }
+
     fn prompt_request() -> SetupMessageRequest<'static> {
         SetupMessageRequest {
             voice_name: None,

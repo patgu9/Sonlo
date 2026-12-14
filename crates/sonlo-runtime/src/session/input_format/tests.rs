@@ -152,8 +152,13 @@ fn input_format_delayed_attachment_loses_only_unsent_turns() {
     preroll.begin_press(3);
     let chunks = preroll.push_samples(&[0.5; 1600]);
     assert!(!chunks.is_empty());
-    let mut active = Some(TurnSession::<sonlo_ai::client::AiLiveClient>::new(3, None, None));
-    let mut draining = VecDeque::from([TurnSession::<sonlo_ai::client::AiLiveClient>::new(1, None, None), TurnSession::<sonlo_ai::client::AiLiveClient>::new(2, None, None)]);
+    let mut active = Some(TurnSession::<sonlo_ai::client::AiLiveClient>::new(
+        3, None, None,
+    ));
+    let mut draining = VecDeque::from([
+        TurnSession::<sonlo_ai::client::AiLiveClient>::new(1, None, None),
+        TurnSession::<sonlo_ai::client::AiLiveClient>::new(2, None, None),
+    ]);
     draining[1].pending_uplink = chunks.clone().into();
     active.as_mut().expect("active").pending_uplink = chunks.into();
     let mut cancelled = Vec::new();
@@ -212,7 +217,8 @@ fn confirmed_press(sm: &mut CoreStateMachine) -> TurnSession {
         },
         now,
     );
-    let mut turn = TurnSession::<sonlo_ai::client::AiLiveClient>::new(sm.active_turn_gen(), None, None);
+    let mut turn =
+        TurnSession::<sonlo_ai::client::AiLiveClient>::new(sm.active_turn_gen(), None, None);
     turn.pending_uplink.push_back(vec![100; 320]);
     turn
 }

@@ -158,14 +158,18 @@ pub(super) async fn start(
                     Request::Recover(reply) => reply,
                     #[cfg(target_os = "macos")]
                     Request::Observe(reply) => {
-                        let result = stream.as_ref().ok_or(SonloError::Audio("missing stream".into()))
+                        let result = stream
+                            .as_ref()
+                            .ok_or(SonloError::Audio("missing stream".into()))
                             .and_then(PhysicalMicCapture::observe_format);
                         let _ = reply.send(result);
                         continue;
                     }
                     #[cfg(target_os = "macos")]
                     Request::Reopen(expected, reply) => {
-                        let result = stream.take().ok_or(SonloError::Audio("missing stream".into()))
+                        let result = stream
+                            .take()
+                            .ok_or(SonloError::Audio("missing stream".into()))
                             .and_then(|cap| cap.reopen_muted(expected))
                             .map(|(cap, consumer)| {
                                 let opened = Opened::new(&cap, consumer);
@@ -396,28 +400,44 @@ impl Microphone {
     fn replace(&mut self, opened: Opened) -> ringbuf::HeapCons<f32> {
         self.previous = self.stats();
         #[cfg(target_os = "macos")]
-        { self.format = opened.format; }
+        {
+            self.format = opened.format;
+        }
         self.control = opened.control;
         self.telemetry = opened.telemetry;
         opened.consumer
     }
 
     #[cfg(target_os = "macos")]
-    fn query<T>(&self, request: impl FnOnce(mpsc::Sender<Result<T, SonloError>>) -> Request) -> Result<T, SonloError> {
+    fn query<T>(
+        &self,
+        request: impl FnOnce(mpsc::Sender<Result<T, SonloError>>) -> Request,
+    ) -> Result<T, SonloError> {
         let stopped = || SonloError::Audio("capture worker unavailable".into());
         let (tx, rx) = mpsc::channel();
-        self.owner.commands.as_ref().ok_or_else(stopped)?.send(request(tx)).map_err(|_| stopped())?;
-        rx.recv_timeout(Duration::from_secs(2)).map_err(|_| stopped())?
+        self.owner
+            .commands
+            .as_ref()
+            .ok_or_else(stopped)?
+            .send(request(tx))
+            .map_err(|_| stopped())?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| stopped())?
     }
 
     #[cfg(target_os = "macos")]
     pub fn observe(&self) -> Result<Option<CaptureObservation>, SonloError> {
-        if self.recovery.missing || self.format.is_none() { return Ok(self.format); }
+        if self.recovery.missing || self.format.is_none() {
+            return Ok(self.format);
+        }
         self.query(Request::Observe).map(Some)
     }
 
     #[cfg(target_os = "macos")]
-    pub fn reopen(&mut self, expected: CaptureObservation) -> Result<ringbuf::HeapCons<f32>, SonloError> {
+    pub fn reopen(
+        &mut self,
+        expected: CaptureObservation,
+    ) -> Result<ringbuf::HeapCons<f32>, SonloError> {
         let opened = self.query(|reply| Request::Reopen(expected, reply))?;
         Ok(self.replace(opened))
     }

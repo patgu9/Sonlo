@@ -1,6 +1,6 @@
 use super::{
-    CoreStateMachine, Duration, Capture, RollingPreRollEngine, RuntimeError,
-    SessionEvent, StreamingMonoResampler, TurnSession, VecDeque,
+    Capture, CoreStateMachine, Duration, RollingPreRollEngine, RuntimeError, SessionEvent,
+    StreamingMonoResampler, TurnSession, VecDeque,
 };
 use ringbuf::traits::Consumer;
 use ringbuf::HeapCons;
@@ -27,7 +27,11 @@ impl<I: Capture> ActorInput<I> {
     pub fn system(opened: Opened, owner: Owner) -> MicInput<Self> {
         let mic = Microphone::new(opened.control, opened.telemetry, owner);
         #[cfg(target_os = "macos")]
-        let mic = { let mut mic = mic; mic.format = opened.format; mic };
+        let mic = {
+            let mut mic = mic;
+            mic.format = opened.format;
+            mic
+        };
         MicInput::new(Self::System(Box::new(mic)), opened.consumer)
     }
 
@@ -54,8 +58,14 @@ impl<I: Capture> MicInput<ActorInput<I>> {
         }
     }
 
-    pub fn read_timed(&mut self, finish: bool, timing: Option<&std::sync::Arc<super::TurnTiming>>) -> Vec<f32> {
-        if self.health().is_some_and(|mic| mic.waiting) { return Vec::new(); }
+    pub fn read_timed(
+        &mut self,
+        finish: bool,
+        timing: Option<&std::sync::Arc<super::TurnTiming>>,
+    ) -> Vec<f32> {
+        if self.health().is_some_and(|mic| mic.waiting) {
+            return Vec::new();
+        }
         self.read_samples(finish, timing)
     }
 
@@ -70,7 +80,9 @@ impl<I: Capture> MicInput<ActorInput<I>> {
 
     pub fn cancel(&mut self) {
         self.set_capture_active(false);
-        if let Some(cap) = self.health() { cap.cancel(); }
+        if let Some(cap) = self.health() {
+            cap.cancel();
+        }
         self.reset();
     }
 
@@ -79,7 +91,8 @@ impl<I: Capture> MicInput<ActorInput<I>> {
     }
 
     pub fn replace_consumer(&mut self, consumer: HeapCons<f32>) {
-        self.resampler = StreamingMonoResampler::new(self.source.as_ref().expect("opened").rate(), 16_000);
+        self.resampler =
+            StreamingMonoResampler::new(self.source.as_ref().expect("opened").rate(), 16_000);
         self.consumer = consumer;
         self.phase = Phase::Steady;
     }
@@ -130,7 +143,9 @@ impl<I: Capture> MicCaptureSource for ActorInput<I> {
             Self::Device(cap) => cap.set_capture_active(active),
         }
     }
-    fn rate(&self) -> u32 { self.telemetry().sample_rate }
+    fn rate(&self) -> u32 {
+        self.telemetry().sample_rate
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -210,14 +225,20 @@ impl<S: MicCaptureSource> MicInput<S> {
         self.read_samples(finish, None)
     }
 
-    fn read_samples(&mut self, finish: bool, timing: Option<&std::sync::Arc<super::TurnTiming>>) -> Vec<f32> {
+    fn read_samples(
+        &mut self,
+        finish: bool,
+        timing: Option<&std::sync::Arc<super::TurnTiming>>,
+    ) -> Vec<f32> {
         if self.phase == Phase::DeferredUntilRelease {
             return Vec::new();
         }
         let mut raw = Vec::new();
         while let Some(sample) = self.consumer.try_pop() {
             if raw.is_empty() {
-                if let Some(t) = timing { t.capture.get_or_init(std::time::Instant::now); }
+                if let Some(t) = timing {
+                    t.capture.get_or_init(std::time::Instant::now);
+                }
             }
             raw.push(sample);
         }

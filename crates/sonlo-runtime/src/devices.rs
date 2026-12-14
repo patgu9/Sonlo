@@ -38,7 +38,9 @@ pub trait Capture {
 }
 
 pub trait Output {
-    fn monitors_speakers(&self) -> bool { false }
+    fn monitors_speakers(&self) -> bool {
+        false
+    }
     fn push_raw(&self, samples: &[f32], rate: u32) -> bool {
         self.push_f32_mono(samples, rate);
         samples.iter().any(|&sample| sample != 0.0)
@@ -213,7 +215,9 @@ impl Capture for PhysicalMicCapture {
 }
 
 impl Output for StreamingVirtualMicPipeline {
-    fn monitors_speakers(&self) -> bool { self.monitors_speakers() }
+    fn monitors_speakers(&self) -> bool {
+        self.monitors_speakers()
+    }
     fn push_raw(&self, samples: &[f32], rate: u32) -> bool {
         self.push_f32_mono(samples, rate)
     }

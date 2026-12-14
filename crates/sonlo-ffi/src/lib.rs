@@ -31,8 +31,8 @@ use sonlo_runtime::{
 
 pub use dto::{
     FfiAppEvent, FfiAudioDevice, FfiConfirmedSession, FfiDeviceSnapshot, FfiDiagnostic, FfiError,
-    FfiPlatform,
-    FfiPreflightInput, FfiPreflightReport, FfiSessionConfig, FfiStateSnapshot, RuntimeCategory,
+    FfiPlatform, FfiPreflightInput, FfiPreflightReport, FfiSessionConfig, FfiStateSnapshot,
+    RuntimeCategory,
 };
 
 /// Callback sink implemented by native UI hosts to receive session lifecycle events.

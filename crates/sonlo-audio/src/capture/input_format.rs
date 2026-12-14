@@ -81,9 +81,11 @@ impl PhysicalMicCapture {
         }
         let (started, consumer) = match telemetry.active_backend {
             CaptureBackendKind::Cpal => start_cpal(selected)?,
-            kind => {
-                crate::platform::macos::vpio::CoreAudioInput::start(selected, self.binding.aec, kind)?
-            }
+            kind => crate::platform::macos::vpio::CoreAudioInput::start(
+                selected,
+                self.binding.aec,
+                kind,
+            )?,
         };
         observation.verify(uid, started.sample_rate)?;
         telemetry.device_name.clone_from(&selected.name);
@@ -91,7 +93,8 @@ impl PhysicalMicCapture {
         telemetry.bluetooth_mic_warning =
             is_bluetooth_mic_hint(&selected.name, started.sample_rate);
         telemetry.ducking_configured = started.ducking_configured;
-        telemetry.advanced_ducking = started.ducking_configured && self.binding.aec.advanced_ducking;
+        telemetry.advanced_ducking =
+            started.ducking_configured && self.binding.aec.advanced_ducking;
         Ok((
             Self {
                 _backend: started.backend,

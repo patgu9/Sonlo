@@ -30,16 +30,36 @@ pub(super) struct SessionOutput<O>(
 );
 
 impl<O: Output> Output for SessionOutput<O> {
-    fn writer_id(&self) -> Option<u32> { self.0.writer_id() }
-    fn failed(&self) -> bool { self.0.failed() }
-    fn route(&self) -> &str { self.0.route() }
-    fn monitors_speakers(&self) -> bool { self.0.monitors_speakers() }
-    fn mark_turn_draining(&self) { self.0.mark_turn_draining(); }
-    fn is_drained(&self) -> bool { self.0.is_drained() }
-    fn wait_for_drain(&self, wait: Duration) { self.0.wait_for_drain(wait); }
-    fn stats(&self) -> StreamingPipelineStats { self.0.stats() }
-    fn push_f32_mono(&self, samples: &[f32], rate: u32) { self.0.push_f32_mono(samples, rate); }
-    fn push_raw(&self, samples: &[f32], rate: u32) -> bool { self.0.push_raw(samples, rate) }
+    fn writer_id(&self) -> Option<u32> {
+        self.0.writer_id()
+    }
+    fn failed(&self) -> bool {
+        self.0.failed()
+    }
+    fn route(&self) -> &str {
+        self.0.route()
+    }
+    fn monitors_speakers(&self) -> bool {
+        self.0.monitors_speakers()
+    }
+    fn mark_turn_draining(&self) {
+        self.0.mark_turn_draining();
+    }
+    fn is_drained(&self) -> bool {
+        self.0.is_drained()
+    }
+    fn wait_for_drain(&self, wait: Duration) {
+        self.0.wait_for_drain(wait);
+    }
+    fn stats(&self) -> StreamingPipelineStats {
+        self.0.stats()
+    }
+    fn push_f32_mono(&self, samples: &[f32], rate: u32) {
+        self.0.push_f32_mono(samples, rate);
+    }
+    fn push_raw(&self, samples: &[f32], rate: u32) -> bool {
+        self.0.push_raw(samples, rate)
+    }
     fn push_pcm24k_mono(&self, pcm: &[i16]) {
         self.1.borrow_mut().extend_from_slice(pcm);
         self.0.push_pcm24k_mono(pcm);

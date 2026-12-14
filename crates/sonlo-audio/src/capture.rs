@@ -598,7 +598,8 @@ impl PhysicalMicCapture {
     ) -> Result<(Self, HeapCons<f32>), SonloError> {
         let qualified = qualify_input_devices(&enumerate_cpal_input_devices(), manifest);
         let selected = capture_input(&qualified, Some(&MicSelector::ExactUid(uid.to_owned())))?;
-        if (follow_default && !selected.is_default_input) || qualified.default_input_error.is_some() {
+        if (follow_default && !selected.is_default_input) || qualified.default_input_error.is_some()
+        {
             return Err(SonloError::Audio("input unavailable".into()));
         }
         Self::open(selected, manifest, aec, true, None)

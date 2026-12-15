@@ -17,6 +17,11 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    private final class SidebarFocus {
+        var rows: [SettingsSection] = []
+    }
+
+    @MainActor
     @Test func settingsSidebarClickMovesFocusFromGeneral() async throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
         model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data("{}".utf8) })
@@ -24,7 +29,16 @@ struct UILifecycleTests {
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
         defer { window.close() }
-        let host = try #require(window.contentView)
+        let original = try #require(window.contentView as? NSHostingView<SettingsRootView>)
+        let focus = SidebarFocus()
+        let content = original.rootView.overlayPreferenceValue(SettingsFocusedRows.self) { rows in
+            Color.clear.allowsHitTesting(false)
+                .onChange(of: rows, initial: true) { _, value in focus.rows = value }
+        }
+        let host = NSHostingView(rootView: content)
+        host.safeAreaRegions = original.safeAreaRegions
+        host.sizingOptions = original.sizingOptions
+        window.contentView = host
         window.makeKeyAndOrderFront(nil)
         await layout(window)
 
@@ -33,22 +47,18 @@ struct UILifecycleTests {
         }
         func focusedFrame() -> NSRect? {
             guard let focused = window.firstResponder as? NSView else { return nil }
-            let frame = focused.convert(focused.bounds, to: nil)
-            if focusedRows(frame).count > 1,
-               let element = window.value(forKey: "accessibilityFocusedUIElement") as? any NSAccessibilityProtocol {
-                let accessible = window.convertFromScreen(element.accessibilityFrame())
-                if focusedRows(accessible).count == 1 { return accessible }
-            }
-            return frame
+            return focused.convert(focused.bounds, to: nil)
         }
-        func focusedRows(_ frame: NSRect) -> [SettingsSection] {
-            rows.filter { frame.contains($0.1) }.map { $0.0 }
+        func matchesFocus(_ frame: NSRect) -> Bool {
+            let covered = rows.filter { frame.contains($0.1) }.map { $0.0 }
+            if #available(macOS 26.0, *) { return covered == focus.rows }
+            return covered.count > 1 ? focus.rows.count == 1 && covered.contains(focus.rows[0]) : covered == focus.rows
         }
         func requireFocus(_ section: SettingsSection) async throws {
-            await layout(window) { focusedFrame().map(focusedRows) == [section] }
-            let actual = focusedRows(try #require(focusedFrame()))
-            try #require(actual == [section],
-                         "Expected focus only on \(section). Check SettingsWindowController.openSettings and SettingsRootView.")
+            await layout(window) { focus.rows == [section] && focusedFrame().map(matchesFocus) == true }
+            try #require(focus.rows == [section])
+            let frame = try #require(focusedFrame())
+            try #require(matchesFocus(frame))
         }
         try await requireFocus(.general)
 
@@ -63,19 +73,19 @@ struct UILifecycleTests {
             try await requireFocus(.audio)
         } else {
             await layout(window) {
-                guard let frame = focusedFrame() else { return false }
-                let traversed = focusedRows(frame)
-                return traversed.count <= 1 && !traversed.contains(.apiKey)
+                !focus.rows.contains(.apiKey) && focusedFrame().map(matchesFocus) == true
             }
-            let traversed = focusedRows(try #require(focusedFrame()))
-            #expect(traversed.count <= 1 && !traversed.contains(.apiKey),
-                    "Expected reverse Tab to leave API Key without focusing a parent. Check SettingsRootView.")
+            let frame = try #require(focusedFrame())
+            try #require(!focus.rows.contains(.apiKey) && matchesFocus(frame))
         }
         let previous = try #require(focusedFrame())
+        let previousRows = focus.rows
         #expect(model.selectedSection == .apiKey)
         await model.refreshDevices()
         await layout(window)
         #expect(focusedFrame() == previous)
+        #expect(focus.rows == previousRows)
+        #expect(model.selectedSection == .apiKey)
         #expect(controller.openSettings() === window)
         try await requireFocus(.apiKey)
 

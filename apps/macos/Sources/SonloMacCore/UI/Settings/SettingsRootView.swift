@@ -103,6 +103,14 @@ struct SettingsRootView: View {
     }
 }
 
+struct SettingsFocusedRows: PreferenceKey {
+    static var defaultValue: [SettingsSection] { [] }
+
+    static func reduce(value: inout [SettingsSection], nextValue: () -> [SettingsSection]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 struct SettingsControlBounds: PreferenceKey {
     static var defaultValue: [String: Anchor<CGRect>] { [:] }
 

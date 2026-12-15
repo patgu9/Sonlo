@@ -65,7 +65,7 @@ jobs:
           done
 
           echo "::error::Swift tests exceeded 120 seconds"
-          if pid=$(pgrep -nx swiftpm-testing); then
+          if pid=$(pgrep -nf '[/]swiftpm-testing(-helper)?([[:space:]]|$)'); then
             report="$RUNNER_TEMP/swift-test.sample"
             perl -e 'alarm 20; exec @ARGV' sample "$pid" 3 -file "$report" || true
             sed -n '/Call graph:/,$p' "$report" | head -150 || true

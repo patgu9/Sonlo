@@ -2549,16 +2549,6 @@ extension UILifecycleTests {
     @MainActor private static var clickNumber = 0
 
     @MainActor
-    private static func takeRelease(for down: NSEvent, until deadline: Date) -> NSEvent? {
-        guard let up = NSApp.nextEvent(
-            matching: .leftMouseUp, until: deadline, inMode: .eventTracking, dequeue: false
-        ), up.windowNumber == down.windowNumber, up.eventNumber == down.eventNumber else { return nil }
-        return NSApp.nextEvent(
-            matching: .leftMouseUp, until: .distantPast, inMode: .eventTracking, dequeue: true
-        )
-    }
-
-    @MainActor
     private func clickControl(in window: NSWindow, frame: NSRect) throws {
         let root = try #require(window.contentView)
         let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
@@ -2573,16 +2563,24 @@ extension UILifecycleTests {
             ))
         }
         let down = try event(.leftMouseDown)
-        // Native controls can track the mouse synchronously inside sendEvent.
-        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        let up = try event(.leftMouseUp)
+        // Only a nested tracking loop needs the release before mouseDown returns.
+        let post: @MainActor @Sendable () -> Void = {
+            NSApp.postEvent(up, atStart: true)
+        }
+        let release = Timer(timeInterval: 0, repeats: false) { _ in
+            MainActor.assumeIsolated { post() }
+        }
+        RunLoop.main.add(release, forMode: .eventTracking)
         window.sendEvent(down)
-        if let up = Self.takeRelease(for: down, until: .distantPast) {
+        if release.isValid {
+            release.invalidate()
             window.sendEvent(up)
         }
     }
 
     @MainActor
-    @Test func clickMakesReleaseAvailableDuringMouseDown() throws {
+    @Test func clickMakesReleaseAvailableDuringMouseDown() async throws {
         final class Receiver: NSView {
             var trackedRelease = false
             var deliveredReleases = 0
@@ -2591,9 +2589,12 @@ extension UILifecycleTests {
 
             override func mouseDown(with event: NSEvent) {
                 guard !trackedRelease else { return }
-                trackedRelease = UILifecycleTests.takeRelease(
-                    for: event, until: Date(timeIntervalSinceNow: 0.1)
-                ) != nil
+                window?.trackEvents(matching: .leftMouseUp, timeout: 0.1, mode: .eventTracking) { up, stop in
+                    stop.pointee = true
+                    guard let up else { return }
+                    trackedRelease = up.windowNumber == event.windowNumber && up.eventNumber == event.eventNumber
+                    if !trackedRelease { NSApp.postEvent(up, atStart: true) }
+                }
             }
 
             override func mouseUp(with event: NSEvent) { deliveredReleases += 1 }
@@ -2607,6 +2608,7 @@ extension UILifecycleTests {
         root.addSubview(receiver)
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
+        await layout(window)
 
         try clickControl(in: window, frame: receiver.frame)
         #expect(receiver.trackedRelease)

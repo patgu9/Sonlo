@@ -38,6 +38,7 @@ struct UILifecycleTests {
         let host = NSHostingView(rootView: content)
         host.safeAreaRegions = original.safeAreaRegions
         host.sizingOptions = original.sizingOptions
+        window.orderOut(nil)
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         await layout(window)
@@ -52,13 +53,14 @@ struct UILifecycleTests {
         func matchesFocus(_ frame: NSRect) -> Bool {
             let covered = rows.filter { frame.contains($0.1) }.map { $0.0 }
             if #available(macOS 26.0, *) { return covered == focus.rows }
-            return covered.count > 1 ? focus.rows.count == 1 && covered.contains(focus.rows[0]) : covered == focus.rows
+            guard covered.count > 1 else { return covered == focus.rows }
+            return focus.rows.count == 1 && covered.contains(focus.rows[0])
         }
         func requireFocus(_ section: SettingsSection) async throws {
             await layout(window) { focus.rows == [section] && focusedFrame().map(matchesFocus) == true }
             try #require(focus.rows == [section])
             let frame = try #require(focusedFrame())
-            try #require(matchesFocus(frame))
+            try #require(matchesFocus(frame), "Responder \(frame) disagrees with SwiftUI focus \(focus.rows)")
         }
         try await requireFocus(.general)
 

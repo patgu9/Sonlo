@@ -68,13 +68,21 @@ struct UILifecycleTests {
             #expect(!previous.contains(apiKey))
         }
         #expect(model.selectedSection == .apiKey)
+        await model.refreshDevices()
+        await layout(window)
+        #expect(try focusedFrame() == previous)
+        #expect(controller.openSettings() === window)
+        await layout(window)
+        #expect(try focusedFrame().contains(apiKey))
+
         let voice = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
         controller.openSettings(section: voice)
         await layout(window)
         #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
         window.close()
-        controller.openSettings()
+        #expect(controller.openSettings() === window)
         await layout(window)
+        #expect(model.selectedSection == voice)
         #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
     }
 
@@ -596,7 +604,10 @@ struct UILifecycleTests {
             visited.removeAll()
             frames.removeAll()
             collectText(in: host)
-            #expect(frames[status] != nil)
+            #expect(frames[status] != nil, "缺少虚拟麦克风状态「\(status)」")
+            for other in ["待检测", "未就绪", "已就绪"] where other != status {
+                #expect(frames[other] == nil)
+            }
             let hint = frames[guidance] ?? .zero
             #expect(hint.height > 20 && window.frame.contains(hint), "会议麦克风提示不可见或未换行（\(status)）")
         }

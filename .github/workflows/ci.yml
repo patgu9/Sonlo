@@ -51,7 +51,8 @@ jobs:
           defaults write NSGlobalDomain AppleKeyboardUIMode -int 2
           export SWIFT_STATUS="$RUNNER_TEMP/swift-test.status"
           echo 1 > "$SWIFT_STATUS"
-          script -q /dev/null bash -c '
+          log="$RUNNER_TEMP/swift-test.log"
+          script -q "$log" bash -c '
             swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel
             echo $? > "$SWIFT_STATUS"
           ' &
@@ -59,7 +60,12 @@ jobs:
           for ((i = 0; i < 120; i++)); do
             if ! kill -0 "$runner" 2>/dev/null; then
               wait "$runner"
-              exit "$(cat "$SWIFT_STATUS")"
+              status=$(cat "$SWIFT_STATUS")
+              if [[ $status == 0 ]] && ! grep -Eq 'Test run with .* passed' "$log"; then
+                echo "::error::Swift Testing exited without a passing run summary"
+                exit 1
+              fi
+              exit "$status"
             fi
             sleep 1
           done

@@ -74,7 +74,7 @@ impl Drop for RawTermGuard {
     }
 }
 
-/// Windows/non-Unix no-op raw-terminal guard.
+/// Non-Unix no-op raw-terminal guard.
 #[cfg(not(unix))]
 pub struct RawTermGuard;
 
@@ -91,6 +91,7 @@ impl RawTermGuard {
 /// and forwards them into the runtime session command channel.
 #[cfg(unix)]
 pub fn spawn_signal_forwarder(tx_cmd: mpsc::Sender<SessionCommand>) {
+    let timed = sonlo_runtime::ptt_timing_enabled();
     let mut s_usr1 =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
     let mut s_usr2 =
@@ -104,7 +105,12 @@ pub fn spawn_signal_forwarder(tx_cmd: mpsc::Sender<SessionCommand>) {
         loop {
             tokio::select! {
                 _ = async { if let Some(ref mut s) = s_usr1 { s.recv().await } else { std::future::pending().await } } => {
-                    let _ = tx_cmd.send(SessionCommand::PttDown).await;
+                    let down = if timed {
+                        SessionCommand::SignalDown(std::time::Instant::now())
+                    } else {
+                        SessionCommand::PttDown
+                    };
+                    let _ = tx_cmd.send(down).await;
                 }
                 _ = async { if let Some(ref mut s) = s_usr2 { s.recv().await } else { std::future::pending().await } } => {
                     let _ = tx_cmd.send(SessionCommand::PttUp).await;
@@ -128,7 +134,7 @@ pub fn spawn_signal_forwarder(tx_cmd: mpsc::Sender<SessionCommand>) {
     });
 }
 
-/// Registers portable Ctrl+C handling on non-Unix platforms (Windows).
+/// Registers portable Ctrl+C handling on non-Unix platforms.
 #[cfg(not(unix))]
 pub fn spawn_signal_forwarder(tx_cmd: mpsc::Sender<SessionCommand>) {
     tokio::spawn(async move {
@@ -144,6 +150,7 @@ pub fn spawn_tty_keyboard_reader(tx_cmd: mpsc::Sender<SessionCommand>, stop_flag
         return;
     }
 
+    let timed = sonlo_runtime::ptt_timing_enabled();
     std::thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut byte = [0u8; 1];
@@ -151,7 +158,12 @@ pub fn spawn_tty_keyboard_reader(tx_cmd: mpsc::Sender<SessionCommand>, stop_flag
             match stdin.read(&mut byte) {
                 Ok(1) => match byte[0] {
                     b' ' => {
-                        let _ = tx_cmd.blocking_send(SessionCommand::SpaceKeyEvent);
+                        let key = if timed {
+                            SessionCommand::SpaceAt(std::time::Instant::now())
+                        } else {
+                            SessionCommand::SpaceKeyEvent
+                        };
+                        let _ = tx_cmd.blocking_send(key);
                     }
                     b'm' | b'M' => {
                         let _ = tx_cmd.blocking_send(SessionCommand::ToggleInputMode);

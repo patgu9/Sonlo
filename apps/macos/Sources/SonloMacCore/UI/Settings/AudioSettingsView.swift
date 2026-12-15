@@ -11,7 +11,7 @@ struct AudioSettingsView: View {
     private var permissionDescription: String {
         switch model.microphonePermission {
         case .authorized:
-            return "已授权。启动会话后会打开麦克风，仅在按住快捷键说话时发送语音进行实时翻译。"
+            return "已授权。启动会话后会打开麦克风，按住快捷键时采集语音。"
         case .notDetermined:
             return "尚未授权。点击「请求权限」并在系统弹窗中允许 Sonlo 使用麦克风。"
         case .denied:
@@ -33,7 +33,7 @@ struct AudioSettingsView: View {
             return "点击「刷新检测」查看当前麦克风与虚拟麦克风状态。"
         }
         if snapshot.virtualMicReady {
-            return "运行正常 · 已检测到 \(snapshot.physicalMics.count) 个物理麦克风"
+            return "已检测到 \(snapshot.physicalMics.count) 个物理麦克风"
         }
         return "未检测到驱动。可先开启扬声器监听，或安装驱动后点击「刷新检测」。"
     }
@@ -74,19 +74,23 @@ struct AudioSettingsView: View {
             }
 
             Section {
+                Toggle("断线后允许原声直通", isOn: Binding(
+                    get: { model.allowOfflinePassthrough },
+                    set: { model.setAllowOfflinePassthrough($0) }
+                ))
+                .disabled(model.isSessionRunning)
+            } footer: {
+                Text("默认静音。开启后，断线时松开再按，对方会听到你未经翻译的真实声音。请在会话停止后修改。")
+            }
+
+            Section {
                 HStack(spacing: 8) {
                     Picker("输入麦克风", selection: $model.selectedInputDeviceSelection) {
-                        Text("跟随系统默认麦克风").tag("")
-                        ForEach(model.physicalMics) { mic in
-                            Text(mic.isDefault ? "\(mic.name)（系统默认）" : mic.name)
-                                .tag(mic.name)
-                        }
-                        if let selected = model.selectedInputDeviceName,
-                           !model.physicalMics.contains(where: { $0.name == selected })
-                        {
-                            Text("\(selected)（离线）").tag(selected)
+                        ForEach(MenuBarMicrophoneOption.rows(for: model)) { option in
+                            Text(verbatim: option.title).tag(option.id).disabled(!option.selectable)
                         }
                     }
+                    .disabled(model.isPTTPressed)
 
                     if model.isRefreshingDevices {
                         ProgressView()
@@ -141,11 +145,18 @@ struct AudioSettingsView: View {
                                 : "exclamationmark.triangle.fill"
                         )
                         .foregroundStyle(model.virtualMicReady ? .green : .orange)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(virtualMicStatusText))
 
                         Button("刷新检测", action: refreshDevices)
                             .disabled(model.isRefreshingDevices)
                     }
+                    .accessibilityElement(children: .contain)
                 }
+
+                Text("会议麦克风未知。请在会议应用的音频设置中核对麦克风。发送译音请选择「Sonlo Virtual Mic」。")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
 
                 LabeledContent("系统音频工具") {
                     Button("打开音频 MIDI 设置", action: openAudioMIDISetup)
@@ -156,7 +167,6 @@ struct AudioSettingsView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("1. 未安装驱动也可先开启上方「扬声器监听」在本机收听翻译语音（建议佩戴耳机）。")
                             Text("2. 如需向 Zoom、Google Meet、Teams 输出译音，请安装 Sonlo 虚拟麦克风驱动后点击「刷新检测」。")
-                            Text("3. 状态变为「已就绪」后，在会议软件的麦克风选项中选择「Sonlo Virtual Mic」。")
                         }
                         .font(.footnote)
                         .foregroundStyle(.secondary)

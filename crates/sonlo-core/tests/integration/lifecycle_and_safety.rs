@@ -8,7 +8,9 @@ use crate::common::{boot_to_ready, ready_model_config, ready_preflight};
 /// [TC-CORE-005]
 #[test]
 fn seven_states_lifecycle_and_billing_notice_visibility() {
-    let mut sm = CoreStateMachine::new();
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let t0 = Duration::from_secs(0);
     assert_eq!(sm.state(), TransportState::Disconnected);
     assert!(!sm.is_billing_notice_active());
@@ -85,7 +87,9 @@ fn seven_states_lifecycle_and_billing_notice_visibility() {
 /// [TC-CORE-006]
 #[test]
 fn translating_lock_and_disconnect_races_always_land_in_passthrough_idle() {
-    let mut sm = CoreStateMachine::new();
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let conn_gen = boot_to_ready(&mut sm, Duration::from_secs(0));
 
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
@@ -112,7 +116,9 @@ fn translating_lock_and_disconnect_races_always_land_in_passthrough_idle() {
     assert!(sm.on_ptt_down(Duration::from_secs(4)).is_ok());
     assert_eq!(sm.state(), TransportState::PassthroughLive);
 
-    let mut sm2 = CoreStateMachine::new();
+    let mut sm2 = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let conn2 = boot_to_ready(&mut sm2, Duration::from_secs(0));
     let _ = sm2.on_ptt_down(Duration::from_secs(1)).unwrap();
     sm2.safety_gate().sync_force_close_all();
@@ -202,7 +208,7 @@ fn ptt_blocked_before_ready_and_recheck_or_release_races_enforce_silence() {
         },
         Duration::from_millis(3505),
     );
-    assert_eq!(sm.state(), TransportState::PassthroughIdle);
+    assert_eq!(sm.state(), TransportState::OfflineMuted);
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
 }
 
@@ -290,6 +296,8 @@ fn zero_physical_mics_blocks_ptt_until_device_reconnects() {
         CoreEvent::DeviceStatusUpdated(ready_preflight()),
         Duration::from_secs(3),
     );
+    assert!(sm.on_ptt_down(Duration::from_secs(4)).is_err());
+    sm.on_ptt_up(Duration::from_secs(4));
     assert!(sm.on_ptt_down(Duration::from_secs(4)).is_ok());
     assert_eq!(sm.state(), TransportState::Translating);
 }
@@ -297,7 +305,9 @@ fn zero_physical_mics_blocks_ptt_until_device_reconnects() {
 /// [TC-CORE-011]
 #[test]
 fn mic_or_virtual_mic_loss_during_passthrough_live_never_recovers_to_ready() {
-    let mut sm = CoreStateMachine::new();
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
 
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
@@ -308,6 +318,10 @@ fn mic_or_virtual_mic_loss_during_passthrough_live_never_recovers_to_ready() {
         },
         Duration::from_secs(2),
     );
+    assert_eq!(sm.state(), TransportState::PassthroughIdle);
+    assert!(sm.on_ptt_down(Duration::from_secs(2)).is_err());
+    sm.on_ptt_up(Duration::from_secs(2));
+    sm.on_ptt_down(Duration::from_secs(2)).unwrap();
     assert_eq!(sm.state(), TransportState::PassthroughLive);
 
     let _ = sm.reconnect(Duration::from_secs(3)).unwrap();
@@ -328,4 +342,18 @@ fn mic_or_virtual_mic_loss_during_passthrough_live_never_recovers_to_ready() {
     );
     assert_eq!(sm.state(), TransportState::PassthroughIdle);
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+}
+
+/// [TC-CORE-059]
+#[test]
+fn device_events_loopback_with_other_mics_mutes_active_press() {
+    let mut sm = CoreStateMachine::new();
+    boot_to_ready(&mut sm, Duration::ZERO);
+    sm.on_ptt_down(Duration::from_secs(1)).expect("press");
+    let mut pf = ready_preflight();
+    pf.default_mic_loopback = true;
+    sm.handle_event(CoreEvent::DeviceStatusUpdated(pf), Duration::from_secs(2));
+    assert!(!sm.safety_gate().is_capture_open());
+    assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+    assert!(sm.requires_key_zero_before_rearm());
 }

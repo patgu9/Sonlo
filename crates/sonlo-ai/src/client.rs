@@ -3,8 +3,8 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
@@ -171,12 +171,130 @@ pub enum AiError {
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("setup handshake failed: {0}")]
     SetupRejected(String),
+    #[error("service unavailable during setup")]
+    ServiceUnavailable,
     #[error("setup handshake timed out")]
     SetupTimeout,
     #[error("outbound websocket send timed out")]
     OutboundTimeout,
     #[error("client connection is closed")]
     Closed,
+}
+
+impl AiError {
+    pub fn allows_initial_backup(&self) -> bool {
+        use std::io::ErrorKind;
+        use tokio_tungstenite::tungstenite::Error;
+        match self {
+            Self::SetupTimeout | Self::ServiceUnavailable => true,
+            Self::WebSocket(Error::Http(response)) => {
+                let body = response.body().as_deref().unwrap_or_default();
+                let headers = response.headers();
+                // Tungstenite only retains bytes read alongside the upgrade headers.
+                matches!(response.status().as_u16(), 502..=504)
+                    && !headers.contains_key("transfer-encoding")
+                    && headers
+                        .get_all("content-encoding")
+                        .iter()
+                        .all(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+                    && headers.contains_key("content-length")
+                    && headers.get_all("content-length").iter().all(|length| {
+                        length.as_bytes().iter().all(u8::is_ascii_digit)
+                            && length.to_str().ok().and_then(|s| s.parse().ok()) == Some(body.len())
+                    })
+                    && transient_http_body(body)
+            }
+            Self::WebSocket(Error::Io(error)) => matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::TimedOut
+            ),
+            _ => false,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum GatewayBody {
+    Error { error: GatewayFailure },
+    Direct(GatewayFailure),
+    Code(u16),
+    Message(String),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum GatewayFailure {
+    Fields {
+        #[serde(default, deserialize_with = "present")]
+        code: Option<u16>,
+        #[serde(default, deserialize_with = "present")]
+        status: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        message: Option<String>,
+        #[serde(default, rename = "details")]
+        _details: [(); 0],
+        #[serde(default, rename = "errors")]
+        _errors: [(); 0],
+    },
+}
+
+fn present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn transient_http_body(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let GatewayFailure::Fields {
+        code,
+        status,
+        message,
+        ..
+    } = match serde_json::from_str(text) {
+        Ok(GatewayBody::Error { error } | GatewayBody::Direct(error)) => error,
+        Ok(GatewayBody::Code(code)) => return matches!(code, 502..=504),
+        Ok(GatewayBody::Message(message)) => return transient_http_text(&message),
+        Err(_) => return transient_http_text(text),
+    };
+    (code.is_some() || status.is_some() || message.is_some())
+        && matches!(code, None | Some(502..=504))
+        && matches!(status.as_deref(), None | Some("UNAVAILABLE"))
+        && message.as_deref().is_none_or(transient_http_text)
+}
+
+fn transient_http_text(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    matches!(
+        text.as_str(),
+        "bad gateway"
+            | "service unavailable"
+            | "temporarily unavailable"
+            | "service temporarily unavailable"
+            | "unavailable"
+            | "gateway timeout"
+            | "gateway time-out"
+            | "upstream request timeout"
+            | "the service is currently unavailable."
+    ) || text
+        .strip_prefix("upstream ")
+        .and_then(|rest| rest.strip_suffix(" timed out"))
+        .is_some_and(|id| {
+            !id.is_empty()
+                && id.bytes().all(|byte| byte.is_ascii_digit())
+                && !matches!(id.trim_start_matches('0'), "401" | "403" | "429")
+        })
 }
 
 /// Reports which input-language hint strategy the remote Live endpoint accepted during `setup`.
@@ -207,6 +325,7 @@ impl SourceLangDeliveryMode {
 
 #[derive(Clone)]
 pub struct AiClientConfig {
+    pub voice_name: Option<crate::GeminiVoice>,
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
     pub terms_prompt: Option<String>,
@@ -250,6 +369,7 @@ fn redact_endpoint_url(raw: &str) -> String {
 impl std::fmt::Debug for AiClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiClientConfig")
+            .field("has_voice", &self.voice_name.is_some())
             .field("pipeline", &self.pipeline)
             .field(
                 "system_prompt",
@@ -308,6 +428,7 @@ impl AiClientConfig {
     ) -> Self {
         Self {
             provider: AiProviderKind::default(),
+            voice_name: None,
             pipeline,
             system_prompt: None,
             terms_prompt: None,
@@ -346,8 +467,16 @@ enum CtrlMsg {
     Close,
 }
 
+#[derive(Default)]
+pub struct NetworkTiming {
+    pub sent: OnceLock<Instant>,
+    pub received: OnceLock<Instant>,
+}
+
+type TurnObserver = OnceLock<(u64, Arc<NetworkTiming>)>;
+
 enum OutboundMsg {
-    Text(String),
+    Text(String, Option<u64>),
 }
 
 /// Resolves the WebSocket endpoint URL for `provider` without ever falling back to Google
@@ -469,6 +598,7 @@ async fn emit_disconnected(
 pub struct AiLiveClient {
     conn_gen: u64,
     endpointing_mode: EndpointingMode,
+    observer: Arc<TurnObserver>,
     tx_out: mpsc::Sender<OutboundMsg>,
     tx_ctrl: mpsc::Sender<CtrlMsg>,
     cancel_tx: watch::Sender<bool>,
@@ -554,16 +684,15 @@ impl AiLiveClient {
                 }
                 Ok(Some(TranslatorEvent::Disconnected { reason, .. })) => {
                     client.close_connection(conn_gen);
-                    let is_invalid_payload = reason.contains("1007")
-                        || reason.to_ascii_lowercase().contains("invalid")
-                        || reason.to_ascii_lowercase().contains("unknown name")
-                        || reason.to_ascii_lowercase().contains("not supported");
+                    if reason == crate::protocol::SERVICE_UNAVAILABLE {
+                        return Err(AiError::ServiceUnavailable);
+                    }
+                    let is_invalid_payload = reason == "close code 1007";
                     let has_more_attempts = idx + 1 < attempts.len();
                     if is_invalid_payload && has_more_attempts {
                         tracing::warn!(
                             conn_gen,
                             mode = mode.label(),
-                            reason = %reason,
                             "remote rejected optional source-language setup field; retrying with narrower setup"
                         );
                         last_err = Some(AiError::SetupRejected(reason));
@@ -571,11 +700,9 @@ impl AiLiveClient {
                     }
                     return Err(AiError::SetupRejected(reason));
                 }
-                Ok(other) => {
+                Ok(_) => {
                     client.close_connection(conn_gen);
-                    return Err(AiError::SetupRejected(format!(
-                        "unexpected first event: {other:?}"
-                    )));
+                    return Err(AiError::SetupRejected("unexpected first event".into()));
                 }
                 Err(_) => {
                     client.close_connection(conn_gen);
@@ -640,6 +767,7 @@ impl AiLiveClient {
             cfg.model.as_str()
         };
         let setup_json = build_setup_message_from_request(&SetupMessageRequest {
+            voice_name: cfg.voice_name.as_ref(),
             pipeline: cfg.pipeline,
             model_id,
             target_language_code: &cfg.target_language,
@@ -669,6 +797,10 @@ impl AiLiveClient {
         let closed = Arc::new(AtomicBool::new(false));
         let usage = Arc::new(Mutex::new(SessionUsageMetrics::new(conn_gen)));
 
+        let observer = Arc::new(TurnObserver::new());
+        let observer_w = Arc::clone(&observer);
+        let observer_r = Arc::clone(&observer);
+        let min_tg_w = Arc::clone(&min_valid_turn_gen);
         let closed_w = Arc::clone(&closed);
         tokio::spawn(async move {
             let mut send_close_frame = false;
@@ -702,7 +834,7 @@ impl AiLiveClient {
                     }
                     maybe_out = rx_out.recv() => {
                         match maybe_out {
-                            Some(OutboundMsg::Text(t)) => {
+                            Some(OutboundMsg::Text(t, speech)) => {
                                 let send_res = tokio::select! {
                                     biased;
                                     () = wait_cancelled(&mut cancel_rx_w) => {
@@ -713,6 +845,11 @@ impl AiLiveClient {
                                 };
                                 if send_res.is_err() {
                                     break;
+                                }
+                                if let Some((tg, timing)) = observer_w.get() {
+                                    if speech == Some(*tg) && *tg >= min_tg_w.load(Ordering::SeqCst) {
+                                        timing.sent.get_or_init(Instant::now);
+                                    }
                                 }
                             }
                             None => {
@@ -810,7 +947,7 @@ impl AiLiveClient {
                                     text.as_str(),
                                     conn_gen,
                                     lang_ver,
-                                    &active_tg_r,
+                                    (&active_tg_r, &observer_r),
                                     &min_tg_r,
                                     &usage_r,
                                     &tx_events,
@@ -830,7 +967,7 @@ impl AiLiveClient {
                                             text,
                                             conn_gen,
                                             lang_ver,
-                                            &active_tg_r,
+                                            (&active_tg_r, &observer_r),
                                             &min_tg_r,
                                             &usage_r,
                                             &tx_events,
@@ -857,7 +994,7 @@ impl AiLiveClient {
                                 closed_r.store(true, Ordering::SeqCst);
                                 let reason = frame.map_or_else(
                                     || "remote closed".into(),
-                                    |f| format!("close code {}: {}", f.code, f.reason),
+                                    |f| format!("close code {}", u16::from(f.code)),
                                 );
                                 emit_disconnected(&tx_events, &mut cancel_rx_r, conn_gen, reason)
                                     .await;
@@ -898,6 +1035,7 @@ impl AiLiveClient {
         Ok(Self {
             conn_gen,
             endpointing_mode: cfg.endpointing_mode,
+            observer,
             tx_out,
             tx_ctrl,
             cancel_tx,
@@ -935,6 +1073,16 @@ impl AiLiveClient {
         turn_gen: u64,
         pcm_16k_mono: &[i16],
     ) -> Result<(), AiError> {
+        self.send_speech(turn_gen, pcm_16k_mono, None).await
+    }
+
+    /// The runtime assigns one speaking turn per connection. Silent taps never bind it.
+    pub async fn send_speech(
+        &self,
+        turn_gen: u64,
+        pcm_16k_mono: &[i16],
+        timing: Option<&Arc<NetworkTiming>>,
+    ) -> Result<(), AiError> {
         if pcm_16k_mono.is_empty() {
             return Ok(());
         }
@@ -943,7 +1091,11 @@ impl AiLiveClient {
         }
         self.active_turn_gen.fetch_max(turn_gen, Ordering::SeqCst);
         let payload = build_pcm16_audio_chunk(pcm_16k_mono);
-        self.send_json(&payload).await?;
+        let speech = timing.map(|slots| {
+            self.observer.get_or_init(|| (turn_gen, Arc::clone(slots)));
+            turn_gen
+        });
+        self.enqueue_json(&payload, speech).await?;
         if let Ok(mut m) = self.usage.lock() {
             m.uplink_pcm_ms += (pcm_16k_mono.len() as u64 * 1000) / 16_000;
         }
@@ -976,12 +1128,20 @@ impl AiLiveClient {
     }
 
     async fn send_json(&self, val: &serde_json::Value) -> Result<(), AiError> {
+        self.enqueue_json(val, None).await
+    }
+
+    async fn enqueue_json(
+        &self,
+        val: &serde_json::Value,
+        speech: Option<u64>,
+    ) -> Result<(), AiError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AiError::Closed);
         }
         match tokio::time::timeout(
             OUTBOUND_SEND_TIMEOUT,
-            self.tx_out.send(OutboundMsg::Text(val.to_string())),
+            self.tx_out.send(OutboundMsg::Text(val.to_string(), speech)),
         )
         .await
         {
@@ -1029,7 +1189,7 @@ async fn handle_server_json(
     text: &str,
     conn_gen: u64,
     lang_ver: u64,
-    active_tg_r: &Arc<AtomicU64>,
+    (active_tg_r, observer): (&AtomicU64, &TurnObserver),
     min_tg_r: &Arc<AtomicU64>,
     usage_r: &Arc<Mutex<SessionUsageMetrics>>,
     tx_events: &mpsc::Sender<TranslatorEvent>,
@@ -1046,6 +1206,11 @@ async fn handle_server_json(
 
                 match &ev {
                     TranslatorEvent::ModelAudioPcm24k { pcm_samples, .. } => {
+                        if let Some((tg, timing)) = observer.get() {
+                            if *tg == turn_gen && !pcm_samples.is_empty() {
+                                timing.received.get_or_init(Instant::now);
+                            }
+                        }
                         if let Ok(mut m) = usage_r.lock() {
                             m.downlink_pcm_ms += (pcm_samples.len() as u64 * 1000) / 24_000;
                         }

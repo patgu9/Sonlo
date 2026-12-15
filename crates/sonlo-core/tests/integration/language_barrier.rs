@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use sonlo_core::state_machine::{CoreAction, CoreEvent, CoreStateMachine};
-use sonlo_core::types::{OutputGateMode, TransportState, WaitReason};
+use sonlo_core::types::{ForceReleaseReason, OutputGateMode, TransportState, WaitReason};
 
 use crate::common::boot_to_ready;
 
@@ -203,6 +203,8 @@ fn pending_turn_timeout_and_candidate_drop_close_capture_gate_synchronously() {
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
     assert!(!sm.safety_gate().is_capture_open());
 
+    assert!(sm.on_ptt_down(Duration::from_secs(4)).is_err());
+    sm.on_ptt_up(Duration::from_secs(4));
     let _ = sm
         .set_target_language("de", Duration::from_secs(5))
         .unwrap();
@@ -251,7 +253,7 @@ fn tail_disconnect_with_pending_turn_clears_pending_and_blocks_illegal_reopen() 
         },
         Duration::from_millis(1500),
     );
-    assert_eq!(sm.state(), TransportState::PassthroughIdle);
+    assert_eq!(sm.state(), TransportState::OfflineMuted);
     assert!(sm.pending_turn().is_none());
     assert!(lost_actions
         .iter()
@@ -268,5 +270,122 @@ fn tail_disconnect_with_pending_turn_clears_pending_and_blocks_illegal_reopen() 
         a,
         CoreAction::FlushPendingTurnAndEnd { .. } | CoreAction::FlushPendingTurnAndContinue { .. }
     )));
+    assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+}
+
+/// [TC-CORE-091]
+#[test]
+fn offline_setup_at_deadline_before_tick_discards_pending_speech() {
+    for released in [false, true] {
+        let mut sm = CoreStateMachine::new();
+        boot_to_ready(&mut sm, Duration::ZERO);
+        let (lang_ver, _) = sm.set_target_language("ja", Duration::ZERO).unwrap();
+        sm.on_ptt_down(Duration::ZERO).unwrap();
+        let conn_gen = sm.standby_conn_gen().unwrap();
+        let press_id = sm.active_press_id().unwrap();
+        sm.handle_event(CoreEvent::SpeechConfirmed { press_id }, Duration::ZERO);
+        if released {
+            sm.on_ptt_up(Duration::from_secs(1));
+        }
+        let actions = sm.handle_event(
+            CoreEvent::StandbySetupComplete { conn_gen, lang_ver },
+            Duration::from_secs(2),
+        );
+        assert!(actions.contains(&CoreAction::DiscardPendingAudio));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            CoreAction::FlushPendingTurnAndContinue { .. }
+                | CoreAction::FlushPendingTurnAndEnd { .. }
+        )));
+        assert!(!sm.safety_gate().is_capture_open());
+        assert_eq!(sm.requires_key_zero_before_rearm(), !released);
+    }
+}
+
+fn failed_idle_switch(sm: &mut CoreStateMachine) -> (u64, u64) {
+    let primary = boot_to_ready(sm, Duration::ZERO);
+    let (lang_ver, _) = sm
+        .set_target_language("ja", Duration::from_secs(1))
+        .expect("idle session should accept a switch to Japanese");
+    let failed = sm.standby_conn_gen().expect("Japanese candidate");
+    let actions = sm.handle_event(
+        CoreEvent::ConnectionLost {
+            conn_gen: failed,
+            reason: "setup rejected".into(),
+        },
+        Duration::from_secs(2),
+    );
+    let retry = sm
+        .standby_conn_gen()
+        .expect("idle switch needs a retry generation");
+    assert_ne!(retry, failed);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        CoreAction::PrewarmStandby { conn_gen, lang_ver: version, target_language }
+            if *conn_gen == retry && *version == lang_ver && target_language == "ja"
+    )));
+    sm.handle_event(
+        CoreEvent::StandbySetupComplete {
+            conn_gen: failed,
+            lang_ver,
+        },
+        Duration::from_secs(3),
+    );
+    assert_eq!(sm.state(), TransportState::Ready);
+    assert_eq!(sm.active_conn_gen(), Some(primary));
+    assert_eq!(sm.active_lang_ver(), 1);
+    assert_eq!(sm.standby_conn_gen(), Some(retry));
+    (retry, lang_ver)
+}
+
+/// [TC-CORE-015]
+#[test]
+fn idle_switch_failed_setup_promotes_only_the_retry_generation() {
+    let mut sm = CoreStateMachine::new();
+    let (conn_gen, lang_ver) = failed_idle_switch(&mut sm);
+    sm.handle_event(
+        CoreEvent::StandbySetupComplete { conn_gen, lang_ver },
+        Duration::from_secs(4),
+    );
+    assert_eq!(sm.active_conn_gen(), Some(conn_gen));
+    assert_eq!(sm.active_lang_ver(), lang_ver);
+    assert_eq!(sm.standby_conn_gen(), None);
+}
+
+/// [TC-CORE-015]
+#[test]
+fn idle_switch_superseded_retry_keeps_the_new_candidate() {
+    let mut sm = CoreStateMachine::new();
+    let (conn_gen, lang_ver) = failed_idle_switch(&mut sm);
+    let primary = sm.active_conn_gen();
+    sm.set_target_language("fr", Duration::from_secs(4))
+        .unwrap();
+    let fr = sm.standby_conn_gen().expect("French candidate");
+    sm.handle_event(
+        CoreEvent::StandbySetupComplete { conn_gen, lang_ver },
+        Duration::from_secs(5),
+    );
+    assert_eq!(sm.active_conn_gen(), primary);
+    assert_eq!(sm.active_lang_ver(), 1);
+    assert_eq!(sm.standby_conn_gen(), Some(fr));
+}
+
+/// [TC-CORE-015]
+#[test]
+fn idle_switch_screen_lock_and_stop_keep_late_retry_muted() {
+    let mut sm = CoreStateMachine::new();
+    let (conn_gen, lang_ver) = failed_idle_switch(&mut sm);
+    sm.force_release_ptt(ForceReleaseReason::ScreenLock, Duration::from_secs(4));
+    assert!(!sm.safety_gate().is_capture_open());
+    assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
+    sm.stop_session(Duration::from_secs(7));
+    sm.handle_event(
+        CoreEvent::StandbySetupComplete { conn_gen, lang_ver },
+        Duration::from_secs(8),
+    );
+    assert_eq!(sm.state(), TransportState::Disconnected);
+    assert_eq!(sm.active_conn_gen(), None);
+    assert_eq!(sm.active_lang_ver(), 1);
+    assert!(!sm.safety_gate().is_capture_open());
     assert_eq!(sm.safety_gate().output_mode(), OutputGateMode::Silence);
 }

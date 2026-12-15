@@ -27,15 +27,21 @@ struct HUDLiveCaptionView: View {
 
                 Spacer(minLength: 8)
 
-                Text(model.targetLanguage)
-                    .font(.footnote.monospaced().bold())
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                if let language = model.hudLanguage {
+                    Text(language)
+                        .font(.footnote.monospaced().bold())
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
             }
 
-            if model.transcript.hasContent {
+            if model.transportState == .passthroughLive {
+                Text("对方听到的是你的原声，松键即静音。")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            } else if model.transcript.hasContent {
                 VStack(alignment: .leading, spacing: 4) {
                     if !model.transcript.inputText.isEmpty {
                         Text(model.transcript.inputText)

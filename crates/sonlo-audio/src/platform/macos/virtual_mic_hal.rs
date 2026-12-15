@@ -30,7 +30,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use sonlo_core::types::{DeviceManifest, SonloError};
 
-use crate::platform::{with_cpal_host, VirtualMicWriterBackend};
+use crate::platform::VirtualMicWriterBackend;
 use crate::playback::{resample_linear_mono, validate_sample_rate, CallbackUnderrunPuller};
 use crate::resampler::StreamingMonoResampler;
 use crate::virtual_mic::{LoopbackVerificationReport, VirtualMicDriverInspection};
@@ -367,8 +367,8 @@ pub(crate) fn inspect(manifest: &DeviceManifest) -> VirtualMicDriverInspection {
 
     let tr24_isolation_passed = visible_mic_in_public_list
         && hidden_writer_excluded_from_public_list
-        && visible_mic_device_id.is_some()
-        && hidden_writer_device_id.is_some()
+        && visible_mic_device_id.is_some_and(super::hal_devices::is_alive)
+        && hidden_writer_device_id.is_some_and(super::hal_devices::is_alive)
         && visible_mic_input_channels > 0
         && visible_mic_output_channels == 0
         && hidden_writer_input_channels == 0
@@ -529,24 +529,22 @@ pub(crate) fn run_loopback(
     let write_samples = resample_linear_mono(input_mono, input_sample_rate, driver_rate);
     let written_mono_samples = write_samples.len();
 
-    let visible_device_name = manifest.visible_device_name.clone();
-    let (mic_dev, monitor_spk) = with_cpal_host(move |host| {
-        let mic_dev = host
-            .input_devices()
-            .map_err(|e| SonloError::Audio(format!("input_devices failed: {e}")))?
-            .find(|d| d.name().ok().as_deref() == Some(visible_device_name.as_str()))
-            .ok_or_else(|| {
-                SonloError::Audio(format!(
-                    "visible virtual mic '{visible_device_name}' not found in cpal input devices"
-                ))
-            })?;
-        let monitor_spk = if monitor_speakers {
-            host.default_output_device()
-        } else {
-            None
-        };
-        Ok::<_, SonloError>((mic_dev, monitor_spk))
-    })??;
+    let visible_device_name = manifest.visible_device_name.as_str();
+    let host = cpal::default_host();
+    let mic_dev = host
+        .input_devices()
+        .map_err(|e| SonloError::Audio(format!("input_devices failed: {e}")))?
+        .find(|d| d.name().ok().as_deref() == Some(visible_device_name))
+        .ok_or_else(|| {
+            SonloError::Audio(format!(
+                "visible virtual mic '{visible_device_name}' not found in cpal input devices"
+            ))
+        })?;
+    let monitor_spk = if monitor_speakers {
+        host.default_output_device()
+    } else {
+        None
+    };
     let mic_cfg = mic_dev
         .default_input_config()
         .map_err(|e| SonloError::Audio(format!("virtual mic default_input_config failed: {e}")))?;
@@ -933,6 +931,10 @@ impl LiveHalWriter {
 }
 
 impl VirtualMicWriterBackend for LiveHalWriter {
+    fn device_id(&self) -> Option<u32> {
+        Some(self.writer_id)
+    }
+
     fn try_start(
         manifest: &DeviceManifest,
         flush_epoch: &Arc<AtomicU64>,

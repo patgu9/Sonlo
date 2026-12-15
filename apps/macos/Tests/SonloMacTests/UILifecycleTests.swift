@@ -19,6 +19,7 @@ struct UILifecycleTests {
     @MainActor
     @Test func settingsSidebarClickMovesFocusFromGeneral() async throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data("{}".utf8) })
         defer { ephemeral.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
@@ -67,6 +68,22 @@ struct UILifecycleTests {
             #expect(!previous.contains(apiKey))
         }
         #expect(model.selectedSection == .apiKey)
+        await model.refreshDevices()
+        await layout(window)
+        #expect(try focusedFrame() == previous)
+        #expect(controller.openSettings() === window)
+        await layout(window)
+        #expect(try focusedFrame().contains(apiKey))
+
+        let voice = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
+        controller.openSettings(section: voice)
+        await layout(window)
+        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
+        window.close()
+        #expect(controller.openSettings() === window)
+        await layout(window)
+        #expect(model.selectedSection == voice)
+        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
     }
 
     @MainActor
@@ -197,7 +214,7 @@ struct UILifecycleTests {
         #expect(firstWindow.titlebarAppearsTransparent)
         #expect(firstWindow.frame.size == NSSize(width: 820, height: 600))
         #expect(firstWindow.minSize == NSSize(width: 700, height: 460))
-        #expect(SettingsSection.allCases.map(\.title) == ["通用", "音频", "模型"])
+        #expect(SettingsSection.allCases.map(\.title) == ["通用", "音频", "模型", "音色选择"])
         #expect(firstWindow.title == "模型")
 
         let secondWindow = controller.openSettings(section: .audio)
@@ -224,6 +241,7 @@ struct UILifecycleTests {
     @MainActor
     @Test func settingsWindowKeepsSizesAfterLayoutAcrossSections() async {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data("{}".utf8) })
         defer { ephemeral.cleanup() }
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
@@ -549,6 +567,45 @@ struct UILifecycleTests {
         #expect(quitItem.action != nil)
     }
 
+    @MainActor @Test func meetingMicrophoneStaysUnknownAcrossDriverRefreshes() async throws {
+        let (model, ephemeral, engine, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup() }
+        model.selectedSection = .audio
+        let host = NSHostingView(rootView: SettingsRootView(model: model, openAPIKeyWindow: { _ in }))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+
+        let guidance = "会议麦克风未知。请在会议应用的音频设置中核对麦克风。发送译音请选择「Sonlo Virtual Mic」。"
+        let states: [(Bool?, String)] = [(nil, "待检测"), (false, "未就绪"), (true, "已就绪")]
+        for (ready, status) in states {
+            if let ready {
+                engine.devicesResult = .success(FfiDeviceSnapshot(
+                    platform: .macOs, physicalMics: [], virtualMicReady: ready, defaultMicLoopback: false,
+                    outputRoute: .builtInSpeaker, aecCapability: .macOsVoiceProcessingIo
+                ))
+                await model.refreshDevices()
+            }
+            await layout(window)
+            try #require(host.bounds.width == 700)
+            var frames = controls(window)
+            for (label, frame) in frames where label.hasPrefix("Sonlo Virtual Mic") {
+                let fields = label.components(separatedBy: CharacterSet(charactersIn: ",，:：\n"))
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                guard fields.first == "Sonlo Virtual Mic" else { continue }
+                for (_, text) in states where fields.contains(text) {
+                    frames[text] = frame
+                }
+            }
+            #expect(frames[status] != nil, "缺少虚拟麦克风状态「\(status)」")
+            for (_, other) in states where other != status {
+                #expect(frames[other] == nil)
+            }
+            let hint = frames[guidance] ?? .zero
+            #expect(hint.height > 20 && window.frame.contains(hint), "会议麦克风提示不可见或未换行（\(status)）")
+        }
+    }
+
     @MainActor
     @Test func settingsWindowQueriesDevicesWhenOpenedAndRestoredFromMinimized() async throws {
         let (model, ephemeral, engine, mic, _) = makeIsolatedModel()
@@ -852,6 +909,38 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func openMenuSeparatesConfirmedInputFromPreferredInput() async throws {
+        let (model, defaults, engine, _, _) = makeIsolatedModel()
+        defer { defaults.cleanup() }
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        await model.refreshDevices()
+        model.selectMicrophone(uid: "mic-2")
+        let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in })
+        let menu = controller.menu
+        controller.menuWillOpen(menu)
+        defer { controller.menuDidClose(menu) }
+        let mic = try #require(findMenuItem(in: menu, identifier: MenuBarItemIdentifier.microphoneMenu))
+        let options = try #require(mic.submenu).items
+        let wire = """
+        {"SessionReady":{"target_lang":"ja","route":"virtual","aec_status":"active",
+        "confirmed":{"pipeline":"live-translate","model_id":"models/test","input_device":"Mic A",
+        "monitor_speakers":true,"voice_name":"Kore"}}}
+        """
+        session.emit(.message(try EngineProtocolCodec.decodeLine(Data(wire.utf8))))
+        await waitForCondition { menu.items.contains { $0.title.contains("Mic A") } }
+        let active = try #require(menu.items.first { $0.title.contains("Mic A") })
+        for value in ["当前", "Gemini Live Translate", "日语", "监听开", "Kore"] {
+            #expect(active.title.contains(value))
+        }
+        #expect(mic.title.contains("USB Studio Mic") && !active.title.contains("USB Studio Mic"))
+        #expect(mic.submenu?.items.elementsEqual(options, by: { $0 === $1 }) == true)
+        model.stopSession()
+        await waitForCondition { !active.title.contains("Mic A") }
+        #expect(!active.title.contains("Mic A"))
+    }
+
+    @MainActor
     @Test func openMenuTracksStatusAndLanguageWithoutReplacingUnchangedOptions() async throws {
         let (model, ephemeral, engine, mic, _) = makeIsolatedModel(micState: .notDetermined)
         defer { ephemeral.cleanup() }
@@ -1042,6 +1131,7 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func menuBarOpenPreservesMicrophoneSubmenuItemIdentityOnUnrelatedStateChanges() async throws {
+        _ = NSApplication.shared
         let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
@@ -1089,14 +1179,32 @@ struct UILifecycleTests {
             #expect(before === after)
         }
 
-        model.setSelectedInputDevice("USB Studio Mic")
+        model.selectMicrophone(uid: "mic-2")
+        #expect(model.selectedInputDeviceName == nil)
+        #expect(micSubmenu.items[0].isEnabled == false)
+        #expect(micSubmenu.items[2].isEnabled == false)
+        micSubmenu.performActionForItem(at: 2)
+        #expect(model.inputDeviceSelection == .systemDefault)
+        hotkey.simulateRelease()
+        model.selectMicrophone(uid: "mic-2")
         await waitForCondition {
             micMenuItem.title == "麦克风：USB Studio Mic"
         }
         let selectedUSBItem = try #require(
-            micSubmenu.items.first { ($0.representedObject as? String) == "USB Studio Mic" }
+            micSubmenu.items.first { ($0.representedObject as? String) == "mic-2" }
         )
         #expect(selectedUSBItem.state == .on)
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed && model.needsSessionRestart)
+        hotkey.simulateRelease()
+        #expect(micMenuItem.submenu === micSubmenu)
+        #expect(micSubmenu.items.count == itemsBeforeUnrelatedChanges.count)
+        for (before, after) in zip(itemsBeforeUnrelatedChanges, micSubmenu.items) {
+            #expect(before === after)
+            if after !== selectedUSBItem {
+                #expect(after.state == .off)
+            }
+        }
 
         controller.menuDidClose(controller.menu)
         #expect(controller.isMenuOpen == false)
@@ -1264,17 +1372,175 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    @Test func microphoneUIDMenuAndPickerFollowSameDeviceAcrossRefresh() async throws {
+        _ = NSApplication.shared
+        let (model, suite, engine, _, hotkey) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let a = FfiAudioDevice(uid: "A-same-tail", name: "USB", isDefault: true, uidReliable: true)
+        let b = FfiAudioDevice(uid: "B-same-tail", name: "USB", isDefault: false, uidReliable: true)
+        let c = FfiAudioDevice(uid: "C-same-tail", name: "USB", isDefault: false, uidReliable: true)
+        engine.showInputs([a, b, c])
+        await model.refreshDevices()
+        let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in },
+                                           onCheckForUpdates: {}, onQuit: {})
+        func submenu() throws -> NSMenu {
+            try #require(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.submenu)
+        }
+        let menu = try submenu()
+        let titles = menu.items.map(\.title)
+        #expect(titles[2] != titles[3])
+        #expect(titles[2].contains("USB") && !titles[2].contains(b.uid))
+        try #require(menu.items[2].isEnabled && menu.items[2].action != nil)
+        menu.performActionForItem(at: 2)
+        #expect(model.inputDeviceSelection == .fixed(uid: b.uid, name: "USB"))
+        let bTag = model.selectedInputDeviceSelection
+        model.selectMicrophone(uid: a.uid)
+        let aTag = model.selectedInputDeviceSelection
+        #expect(aTag != bTag)
+        model.selectedInputDeviceSelection = bTag
+        model.startSession()
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == b.uid)
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed)
+        model.selectedInputDeviceSelection = aTag
+        model.selectedInputDeviceSelection = ""
+        model.selectMicrophone(uid: nil)
+        #expect(model.selectedInputDeviceSelection == bTag)
+        hotkey.simulateRelease()
+        engine.showInputs([c, a, b])
+        await model.refreshDevices()
+        await waitForCondition { (try? submenu().items[3].title) == titles[2] }
+        let reordered = try submenu()
+        #expect(reordered.items[3].title == titles[2])
+        #expect(reordered.items[3].state == .on && reordered.items[1].state == .off)
+        let renamed = FfiAudioDevice(uid: b.uid, name: " USB Pro ", isDefault: false, uidReliable: true)
+        engine.showInputs([a, renamed])
+        await model.refreshDevices()
+        #expect(model.selectedInputDeviceName == " USB Pro ")
+        #expect(!model.needsSessionRestartForAudioChange)
+        #expect(UserDefaultsSettingsStore(userDefaults: suite.defaults).load().inputDeviceSelection
+            == .fixed(uid: b.uid, name: " USB Pro "))
+        model.selectMicrophone(uid: a.uid)
+        #expect(model.needsSessionRestartForAudioChange)
+        model.selectedInputDeviceSelection = bTag
+        #expect(!model.needsSessionRestartForAudioChange)
+        model.stopSession()
+        engine.showInputs([a])
+        await model.refreshDevices()
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风： USB Pro （离线）")
+        model.startSession()
+        #expect(engine.snapshotState().configs.count == 1)
+        engine.showInputs([a, b])
+        await model.refreshDevices()
+        model.startSession()
+        #expect(engine.snapshotState().configs.count == 2)
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == b.uid)
+        model.selectedInputDeviceSelection = ""
+        #expect(model.needsSessionRestartForAudioChange)
+        model.restartSessionIfRunning()
+        #expect(engine.snapshotState().configs.count == 3)
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == nil)
+    }
+
+    @MainActor
+    @Test func microphoneUIDUnreliableInputsCannotPinMigrateOrStart() async throws {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let b = FfiAudioDevice(uid: "B", name: "USB", isDefault: true, uidReliable: true)
+        let old = try JSONDecoder().decode(FfiAudioDevice.self, from: Data(#"{"uid":"B","name":"USB","is_default":true}"#.utf8))
+        let blank = FfiAudioDevice(uid: " ", name: "USB", isDefault: true, uidReliable: true)
+        let unreliable = FfiAudioDevice(uid: "B", name: "USB", isDefault: true, uidReliable: false)
+        let duplicate = FfiAudioDevice(uid: "B", name: "Other", isDefault: false, uidReliable: true)
+        for (inputs, platform) in [([old], FfiPlatform.macOs), ([blank], .macOs), ([unreliable], .macOs),
+                                   ([b, duplicate], .macOs), ([b], .other)] {
+            engine.showInputs(inputs, platform: platform)
+            await model.refreshDevices()
+            model.selectMicrophone(uid: inputs[0].uid)
+            #expect(model.inputDeviceSelection == .systemDefault)
+            let controller = MenuBarController(model: model, onOpenSettingsSection: { _ in },
+                                               onCheckForUpdates: {}, onQuit: {})
+            let menu = try #require(findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.microphoneMenu)?.submenu)
+            #expect(!menu.items[1].isEnabled)
+            let rows = MenuBarMicrophoneOption.rows(for: model)
+            #expect(Set(rows.map(\.id)).count == rows.count)
+            #expect(rows.dropFirst().allSatisfy { !$0.selectable })
+            engine.showInputs([b])
+            await model.refreshDevices()
+            model.selectMicrophone(uid: b.uid)
+            engine.showInputs(inputs, platform: platform)
+            await model.refreshDevices()
+            model.startSession()
+            #expect(engine.snapshotState().configs.isEmpty)
+            #expect(model.inputDeviceSelection == .fixed(uid: b.uid, name: b.name))
+            let presentation = MenuBarPresentation.make(from: model)
+            let options = MenuBarMicrophoneOption.rows(for: model)
+            #expect(presentation.microphoneOptions == options)
+            #expect(Set(options.map(\.id)).count == options.count)
+            let checked = options.filter(\.isSelected)
+            #expect(checked.count == 1)
+            let choice = try #require(checked.first)
+            #expect(choice.id == model.selectedInputDeviceSelection)
+            #expect(!choice.selectable)
+            if inputs[0].uid == blank.uid {
+                #expect(choice.title == "USB（离线）")
+            } else if inputs.count == 1 {
+                #expect(options.count == 2)
+                #expect(choice.title == "USB（默认）（不可固定）")
+            } else {
+                #expect(options.count == 4)
+                #expect(choice.title == "USB（不可固定）")
+                #expect(options[1].title == "USB（默认）（不可固定）")
+                #expect(options[2].title == "Other（不可固定）")
+                #expect(!options[1].isSelected && !options[2].isSelected)
+            }
+            #expect(presentation.microphoneRootTitle == "麦克风：\(choice.title)")
+            model.selectMicrophone(uid: nil)
+        }
+        let composed = FfiAudioDevice(uid: "é", name: "USB", isDefault: true, uidReliable: true)
+        let decomposed = FfiAudioDevice(uid: "e\u{301}", name: "USB", isDefault: false, uidReliable: true)
+        #expect(composed.uid == decomposed.uid)
+        #expect(!composed.uid.utf8.elementsEqual(decomposed.uid.utf8))
+        engine.showInputs([composed, decomposed])
+        await model.refreshDevices()
+        let tags = MenuBarMicrophoneOption.rows(for: model).dropFirst().map(\.id)
+        try #require(tags.count == 2)
+        #expect(tags[0] != tags[1])
+        model.selectMicrophone(uid: composed.uid)
+        #expect(model.selectedInputDeviceSelection == tags[0])
+        model.startSession()
+        let initial = try #require(engine.snapshotState().configs.last?.inputDeviceUID)
+        #expect(initial.utf8.elementsEqual(composed.uid.utf8))
+        model.selectMicrophone(uid: decomposed.uid)
+        #expect(model.selectedInputDeviceSelection == tags[1])
+        #expect(model.needsSessionRestartForAudioChange)
+        model.restartSessionIfRunning()
+        #expect(engine.snapshotState().configs.count == 2)
+        #expect(!model.needsSessionRestartForAudioChange)
+        let uid = try #require(engine.snapshotState().configs.last?.inputDeviceUID)
+        #expect(uid.utf8.elementsEqual(decomposed.uid.utf8))
+        engine.showInputs([composed])
+        await model.refreshDevices()
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风：USB（离线）")
+        engine.showInputs([decomposed])
+        await model.refreshDevices()
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风：USB")
+        #expect(model.selectedInputDeviceSelection == tags[1])
+    }
+
+    @MainActor
     @Test func menuBarMicrophoneSubmenuPreservesVerbatimNameOfflineSuffixAndRestartPrompt() async throws {
+        _ = NSApplication.shared
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
+        _ = NSApplication.shared
         let verbatimMicName = "  USB Mic  "
         engine.devicesResult = .success(
             FfiDeviceSnapshot(
                 platform: .macOs,
                 physicalMics: [
                     FfiAudioDevice(uid: "mic-1", name: "MacBook Pro Microphone", isDefault: true),
-                    FfiAudioDevice(uid: "mic-2", name: verbatimMicName, isDefault: false),
+                    FfiAudioDevice(uid: "mic-2", name: verbatimMicName, isDefault: false, uidReliable: true),
                 ],
                 virtualMicReady: true,
                 defaultMicLoopback: false,
@@ -1302,9 +1568,10 @@ struct UILifecycleTests {
         )
         let micSubmenu = try #require(micMenuItem.submenu)
         let verbatimIndex = try #require(
-            micSubmenu.items.firstIndex { ($0.representedObject as? String) == verbatimMicName }
+            micSubmenu.items.firstIndex { ($0.representedObject as? String) == "mic-2" }
         )
         #expect(micSubmenu.items[verbatimIndex].title == verbatimMicName)
+        try #require(micSubmenu.items[verbatimIndex].isEnabled)
         micSubmenu.performActionForItem(at: verbatimIndex)
 
         #expect(model.selectedInputDeviceName == verbatimMicName)
@@ -1326,7 +1593,7 @@ struct UILifecycleTests {
 
         try triggerMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.restartSession)
         #expect(engine.snapshotState().sessions.count == 2)
-        #expect(engine.snapshotState().configs.last?.inputDevice == verbatimMicName)
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == "mic-2")
         #expect(model.needsSessionRestartForAudioChange == false)
         await waitForCondition {
             findMenuItem(in: controller.menu, identifier: MenuBarItemIdentifier.restartSession) == nil
@@ -1448,6 +1715,7 @@ struct UILifecycleTests {
 
     @MainActor
     @Test func menuBarQuitTriggersSafetyTeardownWithLockDuringPTTHold() async throws {
+        _ = NSApplication.shared
         let (model, ephemeral, engine, _, hotkey) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
 
@@ -1839,6 +2107,366 @@ extension UILifecycleTests {
     }
 
     @MainActor
+    private final class ControlFrames {
+        var bounds = [String: NSRect]()
+
+        init(_ window: NSWindow) throws {
+            let original = try #require(window.contentView as? NSHostingView<SettingsRootView>)
+            let content = original.rootView.overlayPreferenceValue(SettingsControlBounds.self) { anchors in
+                GeometryReader { geometry in
+                    let frames = anchors.mapValues { geometry[$0] }
+                    Color.clear.allowsHitTesting(false)
+                        .onChange(of: frames, initial: true) { _, value in self.bounds = value }
+                }
+            }
+            let host = NSHostingView(rootView: content)
+            host.safeAreaRegions = original.safeAreaRegions
+            host.sizingOptions = original.sizingOptions
+            window.contentView = host
+        }
+    }
+
+    @MainActor
+    private func controls(_ window: NSWindow, _ measured: ControlFrames? = nil) -> [String: NSRect] {
+        var frames = measured?.bounds ?? [:]
+        var visited = Set<ObjectIdentifier>()
+        func collect(_ element: any NSAccessibilityProtocol) {
+            guard visited.insert(ObjectIdentifier(element)).inserted else { return }
+            let frame = element.accessibilityFrame()
+            if frame.width > 0 {
+                for name in [element.accessibilityLabel(), element.accessibilityTitle(),
+                             element.accessibilityValue() as? String].compactMap({ $0 }) where !name.isEmpty {
+                    if frames[name] == nil { frames[name] = frame }
+                }
+            }
+            for child in (element as? NSView)?.subviews ?? [] { collect(child) }
+            for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                collect(child)
+            }
+        }
+        if let root = window.contentView { collect(root) }
+        return frames
+    }
+
+    @MainActor
+    private func layout(_ window: NSWindow) async {
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform { continuation.resume() }
+        }
+        window.display()
+    }
+
+    @MainActor
+    @Test func sharedVoiceModelLayoutAndKeyReplacement() async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel(apiKey: nil)
+        defer { suite.cleanup() }
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .apiKey)
+        let measured = try ControlFrames(window)
+        defer { window.close() }
+        controller.openAPIKeyWindow()
+        controller.uiState.draftAPIKey = "fixture"
+        controller.saveAPIKeyDraft()
+        #expect(model.enabledModels == [.livePrompt])
+        model.setModelEnabled(.liveTranslate, enabled: true)
+        model.setDefaultModel(.liveTranslate)
+        controller.openAPIKeyWindow()
+        controller.uiState.draftAPIKey = "replacement"
+        controller.saveAPIKeyDraft()
+        #expect(model.enabledModels == [.livePrompt, .liveTranslate])
+        #expect(model.defaultModel == .liveTranslate)
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: appearance)
+            var titleHeight: CGFloat?
+            for size in [NSSize(width: 820, height: 600), NSSize(width: 700, height: 460)] {
+                window.setContentSize(size)
+                await layout(window)
+                #expect(window.contentView?.bounds.size == size)
+                let frames = controls(window, measured)
+                #expect(frames["备用模型"] != nil)
+                #expect(frames["Gemini Live 音色"] == nil && frames["Gemini Live Translate 音色"] == nil)
+                let live = try #require(frames["启用 Gemini Live"])
+                let translate = try #require(frames["启用 Gemini Live Translate"])
+                #expect(abs(live.midX - translate.midX) <= 1)
+                let title = try #require(frames["Gemini Live Translate"])
+                #expect(title.height == (titleHeight ?? title.height))
+                titleHeight = title.height
+                let key = try #require(frames["Google API 密钥"])
+                #expect(abs(key.minX - title.minX) <= 1)
+                #expect(frames["管理 Google API 密钥"] != nil)
+            }
+        }
+    }
+
+    @MainActor
+    @Test func sharedVoicePersistenceAndNextSession() async throws {
+        let (model, ephemeral, engine, _, _) = makeIsolatedModel()
+        defer { ephemeral.cleanup(); model.stopSession() }
+        let store = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
+        let first = try #require(GeminiVoice("Novel"))
+        model.startSession()
+        model.setVoice(first)
+        #expect(store.load().geminiVoice == first)
+        #expect(engine.snapshotState().configs.map(\.voice) == [nil])
+        model.setDefaultModel(.liveTranslate)
+        model.setDefaultModel(.livePrompt)
+        model.setVoice(nil)
+        #expect(engine.snapshotState().configs.map(\.voice) == [nil, first, first])
+        model.setDefaultModel(.liveTranslate)
+        #expect(engine.snapshotState().configs.map(\.voice) == [nil, first, first, nil])
+        model.setVoice(first)
+        let offline = AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(initialKey: nil),
+                               microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+                               hotkeyController: FakeHotkeyController(), hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+                               engineClient: FakeEngineClient())
+        #expect(offline.geminiVoice == first)
+        let catalog = GeminiVoiceCatalog { request in
+            #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "test-key")
+            return Data(#"{"voices":[{"type":"prebuilt","id":"novel","display_name":"Novel"}]}"#.utf8)
+        }
+        await #expect(throws: (any Error).self) { try await offline.loadVoices(using: catalog) }
+        #expect(try await model.loadVoices(using: catalog).first?.voice == first)
+        #expect(model.geminiVoice == first)
+    }
+
+    @MainActor
+    @Test func sharedVoiceSetupRetryAndReopen() async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel(apiKey: nil)
+        defer { suite.cleanup() }
+        var requests = 0
+        let page = VoicePageState(catalog: GeminiVoiceCatalog { _ in
+            requests += 1
+            if requests == 1 { throw URLError(.notConnectedToInternet) }
+            if requests == 2 { return Data("{}".utf8) }
+            return Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8)
+        })
+        model.voicePage = page
+        let section = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: section)
+        let measured = try ControlFrames(window)
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await layout(window)
+        #expect(page.state == .needsSetup && requests == 0)
+        #expect(controls(window, measured)["前往模型"] != nil)
+        model.selectedSection = .apiKey
+        #expect(model.saveAPIKey("fixture"))
+        let kore = try #require(GeminiVoice("Kore"))
+        model.setVoice(kore)
+        model.startSession()
+        model.stopSession()
+        await layout(window)
+        #expect(requests == 0)
+        model.selectedSection = section
+        await waitForCondition { page.state == .failed }
+        #expect(page.state == .failed && requests == 1)
+        await layout(window)
+        #expect(controls(window, measured)["Kore"] != nil)
+        model.setVoice(nil)
+        #expect(model.geminiVoice == nil)
+        page.retry(model)
+        await waitForCondition { page.state == .empty }
+        #expect(page.state == .empty && requests == 2)
+        page.retry(model)
+        let puck = try #require(GeminiVoice("Puck"))
+        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "")])
+        await waitForCondition { page.state == loaded }
+        #expect(page.state == loaded && requests == 3)
+        model.setVoice(puck)
+        window.close()
+        #expect(controller.openSettings() === window)
+        await layout(window)
+        #expect(window.title == "音色选择" && window.minSize == NSSize(width: 700, height: 460))
+        #expect(controls(window, measured)["试听 Puck"] != nil)
+        #expect(page.state == loaded && model.geminiVoice == puck && requests == 3)
+    }
+
+    @MainActor
+    @Test(arguments: [SystemSafetyEvent.screenLocked, .systemSleep, .userSessionResigned, .appWillTerminate])
+    func voiceSafetyEventStopsPreviewWithoutSession(_ event: SystemSafetyEvent) async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        var pending: CheckedContinuation<Data, Never>?
+        var requests = 0
+        var starts = 0
+        var playing = false
+        let preview = VoicePreviewController(request: { _ in
+            requests += 1
+            if requests == 2 {
+                return await withCheckedContinuation { pending = $0 }
+            }
+            return Data()
+        }, play: { _, _ in
+            starts += 1
+            playing = true
+            return { playing = false }
+        })
+        let page = VoicePageState(catalog: GeminiVoiceCatalog { _ in
+            Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8)
+        }, preview: preview)
+        model.voicePage = page
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close(); pending?.resume(returning: Data()) }
+        await waitForCondition { !page.entries.isEmpty }
+        let voice = try #require(page.entries.first?.voice)
+        try #require(!model.isSessionRunning)
+        page.toggle(voice, model: model)
+        await waitForCondition { playing }
+        try #require(playing)
+        model.handleSystemSafetyEvent(event)
+        #expect(!playing && preview.active == nil)
+
+        page.stop()
+        let delayed = Task { await preview.toggle(voice) }
+        await waitForCondition { pending != nil }
+        let download = try #require(pending)
+        model.handleSystemSafetyEvent(event)
+        #expect(preview.active == nil)
+        pending = nil
+        download.resume(returning: Data())
+        await delayed.value
+        #expect(starts == 1 && !playing)
+
+        page.stop()
+        page.toggle(voice, model: model)
+        model.handleSystemSafetyEvent(event)
+        await layout(window)
+        #expect(requests == 2 && starts == 1 && preview.active == nil)
+    }
+
+    @MainActor
+    @Test func sharedVoiceStaleLoadsAndPreviewCancellation() async throws {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup(); model.stopSession() }
+        var pending = [CheckedContinuation<Data, Error>]()
+        var samples = 0
+        var playing = false
+        let preview = VoicePreviewController(request: { _ in
+            samples += 1
+            return Data()
+        }, play: { _, _ in
+            playing = true
+            return { playing = false }
+        })
+        let page = VoicePageState(catalog: GeminiVoiceCatalog { _ in
+            try await withCheckedThrowingContinuation { pending.append($0) }
+        }, preview: preview)
+        model.voicePage = page
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .apiKey)
+        defer {
+            window.close()
+            for request in pending { request.resume(throwing: CancellationError()) }
+        }
+        model.startSession()
+        await layout(window)
+        #expect(pending.isEmpty && samples == 0)
+        let section = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
+        model.selectedSection = section
+        await waitForCondition { pending.count == 1 }
+        try #require(pending.count == 1)
+        model.handleHotkeyPressed()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.defaultModel == .livePrompt && page.state == .loading)
+        model.handleHotkeyReleased()
+        model.setDefaultModel(.liveTranslate)
+        await waitForCondition { pending.count == 2 }
+        #expect(engine.snapshotState().configs.map(\.pipeline) == [.livePrompt, .liveTranslate])
+        #expect(model.selectedSection == section)
+        window.close()
+        model.setDefaultModel(.livePrompt)
+        await layout(window)
+        #expect(pending.count == 2)
+        controller.openSettings()
+        await waitForCondition { pending.count == 3 }
+        try #require(pending.count == 3)
+        pending.removeLast().resume(returning: Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8))
+        let puck = try #require(GeminiVoice("Puck"))
+        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "")])
+        await waitForCondition { page.state == loaded }
+        pending.removeFirst().resume(returning: Data("{}".utf8))
+        pending.removeFirst().resume(throwing: URLError(.cancelled))
+        await layout(window)
+        #expect(page.state == loaded && samples == 0)
+        page.toggle(puck, model: model)
+        model.handleHotkeyPressed()
+        page.toggle(puck, model: model)
+        model.handleHotkeyReleased()
+        await layout(window)
+        #expect(samples == 0 && !playing)
+        for action in 0..<5 {
+            page.toggle(puck, model: model)
+            await waitForCondition { playing }
+            try #require(playing)
+            #expect(model.geminiVoice == nil)
+            switch action {
+            case 0: model.setDefaultModel(.liveTranslate)
+            case 1: model.handleHotkeyPressed(); model.handleHotkeyReleased()
+            case 2: model.selectedSection = .audio; model.selectedSection = section
+            case 3: window.close(); controller.openSettings()
+            default: model.setVoice(puck)
+            }
+            #expect(!playing && preview.active == nil)
+            #expect(page.state == loaded && pending.isEmpty)
+        }
+        #expect(samples == 5 && model.geminiVoice == puck)
+    }
+
+    @MainActor
+    @Test func backupModelRequiresExplicitConsentAndClearsStaleSelections() {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let store = UserDefaultsSettingsStore(userDefaults: suite.defaults)
+        let key = "sonlo.settings.backupModel"
+        #expect(model.backupModel == nil)
+        model.setBackupModel(.livePrompt)
+        #expect(model.backupModel == nil)
+        model.setVoice(GeminiVoice("Novel"))
+        model.setBackupModel(.liveTranslate)
+        #expect(store.load().backupModel == .liveTranslate)
+        #expect(store.load().defaultModel == .livePrompt)
+        model.startSession()
+        defer { model.stopSession() }
+        model.setBackupModel(nil)
+        model.setModelEnabled(.liveTranslate, enabled: false)
+        model.handleHotkeyPressed()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.defaultModel == .livePrompt && model.backupModel == .liveTranslate)
+        #expect(model.enabledModels.contains(.liveTranslate))
+        model.handleHotkeyReleased()
+        model.setDefaultModel(.liveTranslate)
+        #expect(model.backupModel == nil && store.load().backupModel == nil)
+        let configs = engine.snapshotState().configs
+        #expect(configs.map(\.pipeline) == [.livePrompt, .liveTranslate])
+        #expect(configs.map(\.backupPipeline) == [.liveTranslate, nil])
+        #expect(configs.map(\.voice) == [GeminiVoice("Novel"), GeminiVoice("Novel")])
+        model.stopSession()
+        model.setBackupModel(.livePrompt)
+        #expect(model.backupModel == .livePrompt)
+        model.setBackupModel(nil)
+        #expect(store.load().backupModel == nil)
+        model.setBackupModel(.livePrompt)
+        model.setModelEnabled(.livePrompt, enabled: false)
+        model.setBackupModel(.livePrompt)
+        #expect(model.backupModel == nil)
+        for raw in ["unknown", "live-translate", "live-prompt"] {
+            suite.defaults.set(raw, forKey: key)
+            #expect(store.load().backupModel == nil)
+            #expect(suite.defaults.object(forKey: key) == nil)
+        }
+        model.setModelEnabled(.livePrompt, enabled: true)
+        #expect(model.backupModel == nil)
+        model.setBackupModel(.livePrompt)
+        #expect(store.load().backupModel == .livePrompt)
+        model.deleteAPIKey()
+        #expect(model.backupModel == nil && store.load().backupModel == nil)
+    }
+
+    @MainActor
     @Test func translationModelMenuTracksSelectionAndSession() async throws {
         let (model, ephemeral, engine, _, _) = makeIsolatedModel()
         defer { ephemeral.cleanup() }
@@ -1901,6 +2529,8 @@ extension UILifecycleTests {
                 engineClient: FakeEngineClient()
             )
         }
+        model.setBackupModel(.liveTranslate)
+        #expect(reload().backupModel == .liveTranslate)
         model.setDefaultModel(.liveTranslate)
         model.setModelEnabled(.livePrompt, enabled: false)
         model.setHideHUDWhenIdle(true)
@@ -1914,5 +2544,163 @@ extension UILifecycleTests {
         ephemeral.defaults.set("unknown", forKey: "sonlo.settings.defaultModel")
         #expect(reload().enabledModels == [.livePrompt, .liveTranslate])
         #expect(reload().defaultModel == .livePrompt)
+    }
+
+    @MainActor private static var clickNumber = 0
+
+    @MainActor
+    private func clickControl(in window: NSWindow, frame: NSRect) throws {
+        let root = try #require(window.contentView)
+        let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
+        try #require(root.bounds.contains(point))
+        Self.clickNumber += 1
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                eventNumber: Self.clickNumber, clickCount: 1, pressure: 1
+            ))
+        }
+        let down = try event(.leftMouseDown)
+        let up = try event(.leftMouseUp)
+        // Only a nested tracking loop needs the release before mouseDown returns.
+        let post: @MainActor @Sendable () -> Void = {
+            NSApp.postEvent(up, atStart: true)
+        }
+        let release = Timer(timeInterval: 0, repeats: false) { _ in
+            MainActor.assumeIsolated { post() }
+        }
+        RunLoop.main.add(release, forMode: .eventTracking)
+        window.sendEvent(down)
+        if release.isValid {
+            release.invalidate()
+            window.sendEvent(up)
+        }
+    }
+
+    @MainActor
+    @Test func clickMakesReleaseAvailableDuringMouseDown() async throws {
+        final class Receiver: NSView {
+            var trackedRelease = false
+            var deliveredReleases = 0
+
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+            override func mouseDown(with event: NSEvent) {
+                guard !trackedRelease else { return }
+                window?.trackEvents(matching: .leftMouseUp, timeout: 0.1, mode: .eventTracking) { up, stop in
+                    stop.pointee = true
+                    guard let up else { return }
+                    trackedRelease = up.windowNumber == event.windowNumber && up.eventNumber == event.eventNumber
+                    if !trackedRelease { NSApp.postEvent(up, atStart: true) }
+                }
+            }
+
+            override func mouseUp(with event: NSEvent) { deliveredReleases += 1 }
+        }
+
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 80, height: 40),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let root = try #require(window.contentView)
+        let receiver = Receiver(frame: root.bounds)
+        root.addSubview(receiver)
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        await layout(window)
+
+        try clickControl(in: window, frame: receiver.frame)
+        #expect(receiver.trackedRelease)
+        #expect(receiver.deliveredReleases == 0)
+        try clickControl(in: window, frame: receiver.frame)
+        #expect(receiver.deliveredReleases == 1)
+    }
+
+    @MainActor
+    @Test func MeetingPreferenceEntryAtMinimumWidth() async throws {
+        let (model, suite, engine, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data(#"{"voices":[]}"#.utf8) })
+        model.saveMeetingPreference(bundleID: "org.call", language: "ja", voice: GeminiVoice("Kore"))
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close() }
+        let measured = try ControlFrames(window)
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await layout(window)
+        let root = try #require(window.contentView)
+        func click(_ name: String) throws {
+            let frame = try #require(measured.bounds[name])
+            #expect(root.bounds.contains(frame) && frame.width > 0)
+            try clickControl(in: window, frame: frame)
+        }
+        try click("会议偏好")
+        await layout(window)
+        #expect(window.minSize == NSSize(width: 700, height: 460))
+        try click("下次使用 org.call")
+        await layout(window)
+        #expect(model.pendingMeetingAppID == "org.call")
+        try click("取消选择 org.call")
+        await layout(window)
+        #expect(model.pendingMeetingAppID == nil)
+        try click("编辑 org.call")
+        await layout(window)
+        #expect(measured.bounds["保存会议偏好"] != nil)
+        #expect(engine.snapshotState().configs.isEmpty && model.geminiVoice == nil)
+    }
+
+    @MainActor
+    @Test func sharedVoiceScrollChangesOnlyOnSelection() async throws {
+        let (model, suite, _, _, _) = makeIsolatedModel()
+        defer { suite.cleanup() }
+        let names = (97...116).map { "Voice" + String(UnicodeScalar($0)!) } + ["Zephyr"]
+        let data = try JSONSerialization.data(withJSONObject: ["voices": names.map {
+            ["type": "prebuilt", "id": $0.lowercased(), "display_name": $0]
+        }])
+        let preview = VoicePreviewController(request: { _ in Data() }, play: { _, _ in {} })
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in data }, preview: preview)
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close() }
+        let measured = try ControlFrames(window)
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await waitForCondition { model.voicePage.entries.count == names.count }
+        await layout(window)
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = scrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+        let root = try #require(window.contentView)
+        let scroll = try #require(scrollView(in: root))
+        let document = try #require(scroll.documentView)
+        let top = scroll.documentVisibleRect.minY
+        document.scroll(NSPoint(x: 0, y: document.bounds.height - scroll.documentVisibleRect.height))
+        await layout(window)
+        let bottom = scroll.documentVisibleRect.minY
+        try #require(bottom > top)
+        func click(_ name: String) throws {
+            let frame = try #require(measured.bounds[name])
+            try clickControl(in: window, frame: frame)
+        }
+        try click("试听 Zephyr")
+        await layout(window)
+        #expect(preview.active?.name == "Zephyr")
+        #expect(model.geminiVoice == nil && scroll.documentVisibleRect.minY == bottom)
+        try click("Zephyr")
+        await layout(window)
+        #expect(preview.active == nil && model.geminiVoice?.name == "Zephyr")
+        #expect(abs(scroll.documentVisibleRect.minY - top) <= 1, "top \(top), current \(scroll.documentVisibleRect.minY), bottom \(bottom)")
+        let first = try #require(measured.bounds["默认音色"])
+        let second = try #require(measured.bounds["Zephyr"])
+        let third = try #require(measured.bounds["Voicea"])
+        #expect(first.midY < second.midY && second.midY < third.midY)
+        try click("默认音色")
+        await layout(window)
+        #expect(model.geminiVoice == nil)
+        #expect(try #require(measured.bounds["Voicea"]).midY == second.midY)
     }
 }

@@ -1,10 +1,16 @@
-# Sonlo Windows Virtual Microphone Driver (`drivers/windows-virtual-mic/`)
+# Windows virtual microphone
 
-Placeholder directory for the Windows virtual audio capture driver (SysVAD / Audio Processing Object / virtual capture endpoint) paired with `crates/sonlo-audio/src/platform/windows/`.
+Windows is unsupported. This directory contains documentation only. There is no driver, generated manifest, installer, or supported loopback path. The [desktop shell notes](../../apps/windows/README.md) describe the related audio and session constraints.
 
-## Isolation & Manifest Contract (TR24 / TR27)
+## Previous design constraints
 
-1. Expose a dedicated visible capture endpoint (`Sonlo Virtual Mic`) for conferencing apps (Zoom, Teams, Meet, Discord).
-2. Keep the internal audio write path isolated so conferencing apps cannot cause speaker-to-mic loopback (`duplex_fallback_allowed = false`).
-3. Never hijack the Windows default communication or system recording device on installation.
-4. Emit `drivers/windows-virtual-mic/generated/device-manifest.json` matching `sonlo-core`'s `DeviceManifest` (`schema_version = 1`) so `sonlo-audio` detects and validates the installed driver automatically.
+The proposed design considered SysVAD and an audio processing object. TR24 requires exactly one visible, capture-only `Sonlo Virtual Mic` endpoint for conferencing apps and an isolated, hidden writer for translated audio. Never allow a shared duplex fallback. Keep the driver out of the app and Rust crates.
+
+TR27 requires a deterministic `generated/device-manifest.json` matching `sonlo-core::DeviceManifest`. Use `schema_version = 1`, distinct stable `main_device_uid` and `mirror_device_uid`, `expected_visible_count = 1`, `isolation_mode = "visible_readonly_mic_plus_hidden_writer"`, and `duplex_fallback_allowed = false`. Record endpoint names, channels, version, provenance, license, and the binary SHA-256.
+
+## Restoring support
+
+1. Select a GPL-3.0-only compatible driver design. Build and sign the package and generate the manifest from the shipped binary. Verify its hash and endpoint identities. Reject missing, stale, mismatched, or duplex manifests during device qualification.
+2. On a clean machine, record the system and communications defaults for playback and recording. Install and upgrade the signed driver. Verify the signature, unchanged defaults, and one visible microphone after each operation and reboot.
+3. Restore backend discovery and loopback checks. Send a known signal to the hidden writer and record it through the visible microphone in a conferencing client. Confirm ordinary playback does not enter the recording and the client cannot select the writer. Exclude both endpoints from physical input selection. Detect a virtual default input before starting capture.
+4. Test failed-install rollback and uninstall. Verify the package and endpoints are gone after reboot, prior defaults remain intact, and the app reports the driver as unavailable.

@@ -6,7 +6,7 @@ Replaces unstructured prose rules with deterministic CI checks:
   2. Strict unidirectional crate dependency boundaries (`sonlo-core`, `sonlo-audio`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`, `sonlo-cli`).
   3. `#![forbid(unsafe_code)]` in pure-Rust crates (`sonlo-core`, `sonlo-ai`, `sonlo-runtime`, `sonlo-ffi`).
   4. `AudioBackend` and `RealtimeTranslator` traits defined only in `crates/sonlo-core/src/traits.rs`.
-  5. Non-goal guard: `"speechConfig"` never emitted in non-test production Rust code.
+  5. Only an explicit prebuilt voice can set `"speechConfig"` in Live setup.
   6. Test pyramid hygiene:
      - No flat `*_tdd.rs` / `*_functional.rs` files under `crates/*/tests/`.
      - Every integration suite dir under `crates/*/tests/<suite>/` (except `common`) has `main.rs`.
@@ -16,10 +16,9 @@ Replaces unstructured prose rules with deterministic CI checks:
   7. Production lint suppressions are limited to expiring legacy entries.
   8. Real-time audio callbacks avoid locks, allocations, blocking I/O, and logging.
   9. Screen lock synchronously releases PTT and mutes physical capture before teardown.
-  10. Direct `cpal::default_host()` calls are isolated inside `crates/sonlo-audio/src/platform/mod.rs`.
-  11. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
-  12. macOS Swift isolation, secret handling, Rust contract parity, packaging and UI safety.
-  13. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
+  10. Python scripts enforce explicit UTF-8 encoding and `.gitattributes` enforces LF line endings.
+  11. macOS Swift isolation, secret handling, Rust contract parity, packaging and UI safety.
+  12. Production structs holding sensitive fields must not `#[derive(Debug)]`; manual redacting `fmt::Debug` is required.
 """
 
 from __future__ import annotations
@@ -527,158 +526,6 @@ def rt_callback_bodies(code: str) -> Iterator[tuple[str, int, int]]:
         yield call.group(1), body_start, body_end if body_end is not None else args_end
 
 
-CPAL_FORBIDDEN_SYMBOLS = ("default_host", "host_from_id", "available_hosts", "WasapiHost")
-CPAL_FORBIDDEN_SYMBOL_RE = "|".join(CPAL_FORBIDDEN_SYMBOLS)
-CPAL_FORBIDDEN_FUNC_RE = r"(?:default_host|host_from_id|available_hosts)"
-
-
-def _collect_use_tree_bindings(tree: str, parent_seg: str) -> set[str]:
-    tree = tree.strip()
-    if not tree or tree == "*":
-        return set()
-    if tree.startswith("{"):
-        close = closing_delimiter_index(tree, 0)
-        if close is not None:
-            bindings: set[str] = set()
-            for item_start, item_end in comma_separated_items(tree, 1, close):
-                bindings |= _collect_use_tree_bindings(tree[item_start:item_end], parent_seg)
-            return bindings
-    brace_idx = tree.find("{")
-    if brace_idx != -1:
-        close = closing_delimiter_index(tree, brace_idx)
-        if close is not None:
-            prefix = tree[:brace_idx].strip()
-            segs = [seg.strip() for seg in prefix.split("::") if seg.strip()]
-            next_parent = segs[-1] if segs else parent_seg
-            return _collect_use_tree_bindings(tree[brace_idx : close + 1], next_parent)
-    as_match = re.search(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", tree)
-    if as_match:
-        alias = as_match.group(1)
-        return {alias} if alias != "_" else set()
-    segs = [seg.strip() for seg in tree.split("::") if seg.strip()]
-    if not segs:
-        return set()
-    last = segs[-1]
-    seg = (segs[-2] if len(segs) >= 2 else parent_seg) if last == "self" else last
-    if seg not in ("_", "self", "*") and seg not in CPAL_FORBIDDEN_SYMBOLS and seg[0].islower():
-        return {seg}
-    return set()
-
-
-def _collect_cpal_aliases(code: str) -> set[str]:
-    aliases: set[str] = {"cpal"}
-    while True:
-        alias_pattern = "|".join(re.escape(alias) for alias in sorted(aliases))
-        new_aliases: set[str] = set()
-        direct_alias_re = re.compile(
-            rf"\b(?:use\s+(?:::\s*)?|extern\s+crate\s+)(?:{alias_pattern})"
-            r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-        )
-        self_alias_re = re.compile(
-            rf"\buse\s+(?:::\s*)?(?:{alias_pattern})(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*"
-            r"\s*::\s*\{[^;]*\bself\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-        )
-        grouped_alias_re = re.compile(
-            rf"\buse\s+(?:::\s*)?\{{[^;]*\b(?:{alias_pattern})"
-            r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-        )
-        for pattern in (direct_alias_re, self_alias_re, grouped_alias_re):
-            for match in pattern.finditer(code):
-                alias = match.group(1)
-                if alias != "_":
-                    new_aliases.add(alias)
-        use_path_re = re.compile(rf"\buse\s+(?:::\s*)?({alias_pattern})\s*::")
-        for match in use_path_re.finditer(code):
-            stmt_end = code.find(";", match.end())
-            tree = code[match.end() : len(code) if stmt_end == -1 else stmt_end]
-            new_aliases |= _collect_use_tree_bindings(tree, match.group(1))
-        root_group_re = re.compile(r"\buse\s+(?:::\s*)?\{")
-        root_item_re = re.compile(rf"^({alias_pattern})\s*::")
-        for match in root_group_re.finditer(code):
-            close = closing_delimiter_index(code, match.end() - 1)
-            if close is None:
-                continue
-            for item_start, item_end in comma_separated_items(code, match.end(), close):
-                item = code[item_start:item_end].strip()
-                item_match = root_item_re.match(item)
-                if item_match:
-                    new_aliases |= _collect_use_tree_bindings(item[item_match.end() :], item_match.group(1))
-        if new_aliases <= aliases:
-            return aliases
-        aliases |= new_aliases
-
-
-def check_cpal_host_isolation(root: Path, errors: list[str]) -> None:
-    allowed_rel = "crates/sonlo-audio/src/platform/mod.rs"
-    wasapi_host_re = re.compile(r"\bWasapiHost\s*::")
-    trailing_sep_re = re.compile(r"(?:::|\.)\s*$")
-    rename_func_re = re.compile(rf"\b{CPAL_FORBIDDEN_FUNC_RE}\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-
-    for rs_file in sorted(root.glob("crates/**/*.rs")):
-        rel = rs_file.relative_to(root).as_posix()
-        if rel == allowed_rel:
-            continue
-        code = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
-        cpal_aliases = _collect_cpal_aliases(code)
-        alias_pattern = "|".join(re.escape(alias) for alias in sorted(cpal_aliases))
-
-        cpal_path_re = re.compile(
-            rf"\b(?:{alias_pattern})\s*::(?:\s*[A-Za-z0-9_]+\s*::)*\s*(?:{CPAL_FORBIDDEN_SYMBOL_RE})\b"
-        )
-        cpal_import_re = re.compile(
-            rf"\buse\s+(?:::\s*)?(?:{alias_pattern})\s*::[^;]*\b(?:{CPAL_FORBIDDEN_SYMBOL_RE})\b"
-        )
-        cpal_glob_import_re = re.compile(rf"\buse\s+(?:::\s*)?(?:{alias_pattern})\s*::[^;]*\*")
-
-        hit_lines: set[int] = set()
-        for match in cpal_path_re.finditer(code):
-            hit_lines.add(code.count("\n", 0, match.start()) + 1)
-        for match in wasapi_host_re.finditer(code):
-            hit_lines.add(code.count("\n", 0, match.start()) + 1)
-
-        has_forbidden_import = False
-        bare_fn_names: set[str] = set()
-        for match in cpal_import_re.finditer(code):
-            hit_lines.add(code.count("\n", 0, match.start()) + 1)
-            has_forbidden_import = True
-            stmt_end = code.find(";", match.start())
-            stmt = code[match.start() : len(code) if stmt_end == -1 else stmt_end]
-            for rename in rename_func_re.finditer(stmt):
-                if rename.group(1) != "_":
-                    bare_fn_names.add(rename.group(1))
-
-        if has_forbidden_import or cpal_glob_import_re.search(code):
-            bare_fn_names.update(("default_host", "host_from_id", "available_hosts"))
-        if bare_fn_names:
-            bare_fn_re = re.compile(rf"\b(?:{'|'.join(re.escape(name) for name in sorted(bare_fn_names))})\s*\(")
-            for match in bare_fn_re.finditer(code):
-                if not trailing_sep_re.search(code, 0, match.start()):
-                    hit_lines.add(code.count("\n", 0, match.start()) + 1)
-
-        for line in sorted(hit_lines):
-            errors.append(
-                f"{rel}:{line}: direct cpal host construction (`default_host` / `host_from_id` / "
-                "`available_hosts` / `WasapiHost`) is forbidden outside "
-                "`crates/sonlo-audio/src/platform/mod.rs`; use `crate::platform::with_cpal_host` "
-                "so Windows WASAPI host queries stay pinned to the persistent STA worker."
-            )
-
-    platform_mod = root / allowed_rel
-    platform_code = (
-        strip_comments_and_strings(split_prod_and_test_code(platform_mod.read_text(encoding="utf-8"))[0])
-        if platform_mod.is_file()
-        else ""
-    )
-    if not (
-        re.search(r"\bwindows\s*::\s*run_on_wasapi_sta\b", platform_code)
-        and re.search(r"\bfn\s+with_cpal_host\b", platform_code)
-    ):
-        errors.append(
-            "crates/sonlo-audio/src/platform/mod.rs: platform seam must define `fn with_cpal_host` "
-            "and route Windows host queries through `windows::run_on_wasapi_sta`."
-        )
-
-
 SUBPROCESS_TEXT_FUNCS = frozenset({"run", "Popen", "check_output", "check_call"})
 SUBPROCESS_FORBIDDEN_FUNCS = frozenset({"getoutput", "getstatusoutput"})
 NON_TEXT_OPEN_MODULES = frozenset(
@@ -722,11 +569,11 @@ def _check_open_call_encoding(
         encoding_expr = node.args[encoding_pos]
     if not _has_utf8_encoding(encoding_expr):
         errors.append(
-            f'{rel}:{node.lineno}: text-mode `{label}` must specify `encoding="utf-8"` for Windows CP1252 portability.'
+            f'{rel}:{node.lineno}: text-mode `{label}` must specify `encoding="utf-8"` for consistent text decoding across locales.'
         )
 
 
-def check_windows_portability(root: Path, errors: list[str]) -> None:
+def check_portability(root: Path, errors: list[str]) -> None:
     for subdir in ("scripts", "tests"):
         base = root / subdir
         if not base.is_dir():
@@ -795,7 +642,7 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                 if forbidden_subprocess_call is not None:
                     errors.append(
                         f"{rel}:{node.lineno}: `{forbidden_subprocess_call}(...)` always uses the OS locale encoding; "
-                        'use `subprocess.run(..., text=True, encoding="utf-8")` instead for Windows CP1252 portability.'
+                        'use `subprocess.run(..., text=True, encoding="utf-8")` instead for consistent text decoding across locales.'
                     )
                     continue
 
@@ -817,7 +664,7 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                     if text_mode and not _has_utf8_encoding(kwargs.get("encoding")):
                         errors.append(
                             f"{rel}:{node.lineno}: `{call_name}(..., text=True)` must specify "
-                            '`encoding="utf-8"` so Windows CP1252 locales never raise `UnicodeDecodeError`.'
+                            '`encoding="utf-8"` so non-UTF-8 locales do not cause `UnicodeDecodeError`.'
                         )
                     continue
 
@@ -879,7 +726,7 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
                     if not _has_utf8_encoding(encoding_expr):
                         errors.append(
                             f"{rel}:{node.lineno}: `.{attr}(...)` must specify "
-                            '`encoding="utf-8"` for Windows CP1252 portability.'
+                            '`encoding="utf-8"` for consistent text decoding across locales.'
                         )
 
     rustfmt_toml = root / "rustfmt.toml"
@@ -894,7 +741,7 @@ def check_windows_portability(root: Path, errors: list[str]) -> None:
         if not has_lf_rule:
             errors.append(
                 'rustfmt.toml: `newline_style = "Unix"` requires `.gitattributes` to enforce `eol=lf` '
-                "(e.g. `* text=auto eol=lf`) so Windows `core.autocrlf=true` checkouts do not break `cargo fmt --check`."
+                "(e.g. `* text=auto eol=lf`) so `core.autocrlf=true` checkouts do not break `cargo fmt --check`."
             )
 
 
@@ -933,7 +780,18 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
                 found_traits.add(match.group(1))
 
         if "/tests/" not in f"/{rel.as_posix()}" and '"speechConfig"' in prod_text:
-            errors.append(f"{rel}: production code must omit `speechConfig` to preserve default original voiceprint.")
+            allowed = """
+                if let Some(voice) = req.voice_name {
+                    setup["generationConfig"]["speechConfig"] = json!({
+                        "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice.0 } }
+                    });
+                }
+            """
+            normalized = " ".join(prod_text.split())
+            if rel.as_posix() != "crates/sonlo-ai/src/protocol.rs" or (
+                '"speechConfig"' in normalized.replace(" ".join(allowed.split()), "", 1)
+            ):
+                errors.append(f"{rel}: only an explicit prebuilt Live voice may set `speechConfig`.")
 
         if re.search(r"\bapi_key\s*:\s*String\b", prod_text):
             errors.append(
@@ -1529,8 +1387,7 @@ def main() -> int:
         "traits": check_traits_and_nongoals,
         "suppressions": check_prod_lint_suppressions,
         "rt_callbacks": check_rt_audio_callbacks,
-        "cpal_host": check_cpal_host_isolation,
-        "portability": check_windows_portability,
+        "portability": check_portability,
         "secrets": check_secret_debug_redaction,
         "test_hygiene": check_test_hygiene,
     }

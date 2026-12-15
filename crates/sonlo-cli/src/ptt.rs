@@ -136,6 +136,7 @@ fn render_session_event(
     stop_reader: &Arc<AtomicBool>,
 ) {
     match event {
+        SessionEvent::PttTiming(row) => eprintln!("SONLO_PTT_TIMING {row}"),
         SessionEvent::StartupReady(info) => {
             print_banner(pid, info);
             hud_log(&format!(
@@ -150,6 +151,17 @@ fn render_session_event(
         }
         SessionEvent::InputModeChanged { mode } => {
             hud_log(&format!("[模式] 已切换为: {}", mode.label()));
+        }
+        SessionEvent::DeviceStatusChanged { reason, state } => {
+            use sonlo_runtime::devices::DeviceReason;
+            let message = match reason {
+                DeviceReason::InputLost => "输入设备不可用，已静音",
+                DeviceReason::DefaultChanged => "默认输入已变更，已静音",
+                DeviceReason::Loopback => "检测到回环输入，已静音",
+                DeviceReason::WriterLost => "虚拟麦克风不可用，已静音",
+                DeviceReason::Restored => "音频设备已恢复，请松开后重新按键",
+            };
+            hud_log(&format!("[设备] {message}（{}）", state.canonical_label()));
         }
         SessionEvent::ScreenLockForcedRelease { state } => {
             hud_log(&format!(
@@ -179,7 +191,7 @@ fn render_session_event(
         }
         SessionEvent::ConnectionRecovered { state } => {
             hud_log(&format!(
-                "[恢复] 🟢 预热连接就绪，已从直通待机恢复至 {}",
+                "[恢复] 🟢 预热连接就绪，已恢复至 {}",
                 state.canonical_label()
             ));
         }
@@ -288,6 +300,9 @@ fn render_session_event(
                 }
             }
         }
+        SessionEvent::PttReleaseRequired => {
+            hud_log("[控制] 请松开发言键，再重新按下。");
+        }
         SessionEvent::PttStartRejected { reason } => {
             hud_log(&format!("[控制] ⚠️ 无法开始发言: {reason}"));
         }
@@ -359,7 +374,10 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     };
 
     let session_cfg = SessionConfig {
+        offline_voice_policy: sonlo_core::OfflineVoicePolicy::Mute,
+        voice_name: None,
         pipeline: opts.pipeline,
+        backup_pipeline: None,
         system_prompt: opts.system_prompt,
         terms_prompt: opts.terms_prompt,
         provider: opts.provider,

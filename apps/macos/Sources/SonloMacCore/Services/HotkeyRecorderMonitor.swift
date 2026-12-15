@@ -19,7 +19,7 @@ final class HotkeyRecorderMonitor {
         monitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             if event.type != .keyDown && event.type != .flagsChanged {
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, !(event.window is MeetingPromptPanel) else { return }
                     let inside = [self.field, self.warningActions].compactMap { $0 }.contains { view in
                         let point = view.convert(event.locationInWindow, from: nil)
                         return view.window === event.window && view.bounds.contains(point) && view.visibleRect.contains(point)

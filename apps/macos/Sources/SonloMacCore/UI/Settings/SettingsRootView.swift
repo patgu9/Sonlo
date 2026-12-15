@@ -1,7 +1,9 @@
+import Combine
 import SwiftUI
 
 struct SettingsRootView: View {
     let model: AppModel
+    var sidebarFocusRequest = PassthroughSubject<SettingsSection?, Never>()
     let openAPIKeyWindow: (TranslationModel) -> Void
     @FocusState private var focusedSection: SettingsSection?
 
@@ -25,6 +27,8 @@ struct SettingsRootView: View {
                         GeneralSettingsView(model: model)
                     case .audio:
                         AudioSettingsView(model: model)
+                    case .voice:
+                        VoiceSettingsView(model: model)
                     case .apiKey:
                         APIKeySettingsView(model: model, openEditor: openAPIKeyWindow)
                     }
@@ -81,8 +85,11 @@ struct SettingsRootView: View {
         .padding(.bottom, 10)
         .frame(width: SonloDesignTokens.sidebarWidth)
         .background(.regularMaterial)
-        .onAppear {
-            if focusedSection == nil { focusedSection = model.selectedSection }
+        .onReceive(sidebarFocusRequest) { section in
+            focusedSection = section
+        }
+        .onChange(of: model.selectedSection, initial: true) { _, section in
+            focusedSection = section
         }
     }
 
@@ -91,6 +98,22 @@ struct SettingsRootView: View {
         case .general: .gray
         case .audio: .blue
         case .apiKey: .indigo
+        case .voice: .purple
         }
+    }
+}
+
+struct SettingsControlBounds: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
+extension View {
+    func settingsControlLabel(_ label: String) -> some View {
+        accessibilityLabel(Text(label))
+            .anchorPreference(key: SettingsControlBounds.self, value: .bounds) { [label: $0] }
     }
 }

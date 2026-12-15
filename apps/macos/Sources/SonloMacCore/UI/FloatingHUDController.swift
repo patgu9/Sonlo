@@ -23,8 +23,9 @@ public final class FloatingHUDController: NSObject, NSWindowDelegate {
         withObservationTracking {
             _ = model.hudPresentationMode
             _ = model.statusLabel
+            _ = model.deviceMessage
             _ = model.transportState
-            _ = model.targetLanguage
+            _ = model.hudLanguage
             _ = model.hotkeyBinding
             _ = model.transcript
             _ = model.connectionDegradedMessage

@@ -58,7 +58,7 @@ struct HotkeyBindingAndConflictTests {
 
     @MainActor @Test func fnMonitoringRequiresPermissionAndTracksOnlySoloTransitions() {
         let permission = FakeModifierMonitoringPermissionProvider()
-        let controller = CarbonHotkeyController(modifierPermissionProvider: permission)
+        let controller = CarbonHotkeyController(modifierPermissionProvider: permission, monitors: FakeFnMonitors())
         defer { controller.unregister() }
         var events: [Bool] = []
         func bind(_ binding: HotkeyBinding) -> HotkeyRegistrationResult {

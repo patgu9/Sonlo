@@ -1,25 +1,122 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
+
+public struct ConfirmedSession: Equatable, Sendable {
+    public var targetLanguage: String
+    public let configuration: ConfirmedConfiguration?
+}
 
 @MainActor
 @Observable
 public final class AppModel {
-    private struct ActiveSessionAudioConfig: Equatable {
-        let inputDevice: String?
+    private struct LaunchSelection: Equatable {
+        let pipeline: TranslationModel?
+        var targetLanguage: String
+        let voice: GeminiVoice?
+        let inputTag: String
         let monitorSpeakers: Bool
+    }
+
+    private enum SessionPhase {
+        case stopped
+        case waiting(UUID)
+        case connecting(LaunchSelection)
+        case running(LaunchSelection, ConfirmedSession, pendingLanguage: String?)
+
+        var launch: LaunchSelection? {
+            switch self {
+            case .stopped, .waiting: nil
+            case let .connecting(selection), let .running(selection, _, _): selection
+            }
+        }
     }
 
     public static let defaultCaptionLingerDuration: TimeInterval = 6.0
 
-    public var selectedSection: SettingsSection = .general {
+    var meetingPromptEnabled: Bool {
         didSet {
-            if oldValue != selectedSection { cancelHotkeyRecording() }
+            if !meetingPromptEnabled { pendingMeeting = nil }
+            if oldValue != meetingPromptEnabled { onMeetingPromptEnabledChange?(meetingPromptEnabled) }
+            persistSettings()
         }
     }
 
-    public private(set) var targetLanguage: String
-    public private(set) var selectedInputDeviceName: String?
+    @ObservationIgnored var onMeetingPromptEnabledChange: ((Bool) -> Void)?
+    @ObservationIgnored var onMeetingPromptChange: ((UInt64?) -> Void)?
+    @ObservationIgnored private var lastMeetingEntry: UInt64?
+    @ObservationIgnored private var meetingBlocks: Set<SystemSafetyEvent> = []
+    private enum HotkeyState {
+        case released, held, awaitingRelease
+    }
+
+    @ObservationIgnored private var hotkeyState: HotkeyState = .released
+    @ObservationIgnored private var pendingMeeting: UInt64? {
+        didSet {
+            if oldValue != pendingMeeting { onMeetingPromptChange?(pendingMeeting) }
+        }
+    }
+
+    func handleMeetingEvent(_ event: MeetingEvent) {
+        switch event {
+        case let .entered(id):
+            if let lastMeetingEntry, id <= lastMeetingEntry { return }
+            lastMeetingEntry = id
+            pendingMeeting = meetingPromptEnabled && meetingBlocks.isEmpty && !isSessionRunning ? id : nil
+        case let .left(id):
+            ignoreMeeting(id)
+        }
+    }
+
+    func ignoreMeeting(_ id: UInt64) {
+        if pendingMeeting == id { pendingMeeting = nil }
+    }
+
+    func confirmMeeting(_ id: UInt64) -> SettingsSection? {
+        guard pendingMeeting == id, !isSessionRunning else { return nil }
+        pendingMeeting = nil
+        guard !isRecordingHotkey else { return .general }
+        refreshFnPermission()
+        if hotkeyState == .held { hotkeyState = .awaitingRelease }
+        return requestStartOrRouteToSetup()
+    }
+
+    public var selectedSection: SettingsSection = .general {
+        didSet {
+            if oldValue != selectedSection {
+                voicePage.refresh(self)
+                cancelHotkeyRecording()
+            }
+        }
+    }
+
+    private var globalTargetLanguage: String
+    public var targetLanguage: String { activeMeeting?.targetLanguage ?? globalTargetLanguage }
+    public private(set) var inputDeviceSelection: InputDeviceSelection
+    public var selectedInputDeviceName: String? { inputDeviceSelection.name }
+    private var explicitInputName: String?
+    public private(set) var allowOfflinePassthrough: Bool
+    private var suppressInterruptedCaptions = false
+    private var interruptedHold = false
+
+    public func setAllowOfflinePassthrough(_ enabled: Bool) {
+        guard !isSessionRunning, !isPTTPressed else { return }
+        allowOfflinePassthrough = enabled
+        persistSettings()
+    }
+
+    public var needsFreshPress: Bool {
+        interruptedHold && isPTTPressed && transportState != .offlineMuted
+    }
+
+    var mutePrompt: String? {
+        if transportState == .offlineMuted { return "已静音，等待重连" }
+        if needsFreshPress { return "已静音，请松开后再按" }
+        if transportState == .passthroughIdle && isPTTPressed { return "正在等待原声直通确认" }
+        return nil
+    }
+
     public private(set) var monitorSpeakers: Bool
     public private(set) var hotkeyBinding: HotkeyBinding
     public private(set) var hotkeyConflict: HotkeyConflict?
@@ -32,6 +129,7 @@ public final class AppModel {
     public private(set) var isCaptionLingering: Bool = false
 
     public private(set) var enabledModels: Set<TranslationModel> = []
+    public private(set) var backupModel: TranslationModel?
     public private(set) var defaultModel: TranslationModel?
 
     public private(set) var hasAPIKey: Bool = false
@@ -42,17 +140,71 @@ public final class AppModel {
 
     public private(set) var transportState: TransportState = .disconnected
     public private(set) var statusLabel: String = TransportState.disconnected.canonicalLabel
-    public private(set) var isSessionRunning: Bool = false
-    public private(set) var isPTTPressed: Bool = false
+    private var phase = SessionPhase.stopped
+    private var retryCount = 0
+    private var activeMeeting: MeetingPreference?
+    public var confirmedSession: ConfirmedSession? {
+        guard case let .running(_, confirmed, _) = phase else { return nil }
+        return confirmed
+    }
+    private var selection: LaunchSelection {
+        LaunchSelection(
+            pipeline: defaultModel, targetLanguage: globalTargetLanguage, voice: geminiVoice,
+            inputTag: inputDeviceSelection.tag, monitorSpeakers: monitorSpeakers
+        )
+    }
+    public var needsSessionRestart: Bool {
+        guard let launch = phase.launch else { return false }
+        return launch != selection
+    }
+    public var hudLanguage: String? { confirmedSession?.targetLanguage }
+    public var isSessionRunning: Bool {
+        if case .stopped = phase { return false }
+        return true
+    }
+    var hotkeyHeld: Bool { isHotkeyHeld }
+    public private(set) var isHotkeyHeld = false
+    private(set) var deviceAvailable = true
+    private var interruptionReason: DeviceReason?
+    var deviceMessage: String? {
+        guard let interruptionReason else { return nil }
+        let cause: String
+        switch interruptionReason {
+        case .inputLost: cause = "输入设备断开"
+        case .defaultChanged: cause = "默认输入已更改"
+        case .loopback: cause = "检测到回环输入"
+        case .writerLost: cause = "虚拟麦克风中断"
+        case .restored: return nil
+        }
+        guard deviceAvailable else { return "\(cause)，已静音" }
+        let action = isHotkeyHeld ? "松开后重按" : "可重新发言"
+        return "\(cause) · 已恢复，\(action)"
+    }
+
+    private var pressInterrupted = false
+    private var sentHotkeyDown = false
+    private var refreshPending = false
+    public var isPTTPressed: Bool { sentHotkeyDown && !pressInterrupted }
     public private(set) var activeRouteSummary: String? = nil
     public private(set) var activeAECStatus: String? = nil
     public private(set) var turnsCompleted: Int = 0
     public private(set) var transcript: TranscriptState = TranscriptState()
     public private(set) var connectionDegradedMessage: String? = nil
-    public private(set) var lastErrorMessage: String? = nil
-    public private(set) var lastNoticeMessage: String? = nil
+    private var appError: String?
+    public private(set) var lastErrorMessage: String? {
+        get { appError ?? deviceRefreshError }
+        set {
+            appError = newValue
+            deviceRefreshError = nil
+        }
+    }
+    private var generalNotice: String?
+    public private(set) var lastNoticeMessage: String? {
+        get { deviceMessage ?? generalNotice }
+        set { generalNotice = newValue }
+    }
 
-    private var activeSessionAudioConfig: ActiveSessionAudioConfig? = nil
+    private var deviceRefreshError: String?
 
     @ObservationIgnored private let settingsStore: any SettingsStoring
     @ObservationIgnored private let keychainStore: any KeychainStoring
@@ -60,14 +212,25 @@ public final class AppModel {
     @ObservationIgnored private let modifierPermissionProvider: any ModifierMonitoringPermissionProviding
     @ObservationIgnored private let hotkeyConflictChecker: any HotkeyConflictChecking
     @ObservationIgnored private var suspendedHotkeyForRecording = false
-    @ObservationIgnored private var registrationID = UUID()
+    @ObservationIgnored private var registrationID = UUID() {
+        didSet { hotkeyState = .released }
+    }
     @ObservationIgnored private let hotkeyController: any HotkeyControlling
     @ObservationIgnored private let engineClient: any EngineClientControlling
+    @ObservationIgnored private var fnCheckID: UUID?
+    @ObservationIgnored private let fnCheckScheduler: any LingerTimerScheduling
     @ObservationIgnored private let lingerTimerScheduler: any LingerTimerScheduling
     @ObservationIgnored private let captionLingerDuration: TimeInterval
+    @ObservationIgnored private let liveLanguageEnabled: Bool
+    @ObservationIgnored private let languageTimer: any LingerTimerScheduling
+    @ObservationIgnored private let languageNow: @MainActor () -> TimeInterval
+    private var supportsLiveLanguage = false
+    private var languageRequestID: UInt64 = 0
+    private var pendingLanguage: (id: UInt64, target: String, deadline: TimeInterval)?
+    private var ignoredThroughTurn: UInt64?
 
     @ObservationIgnored private var activeSession: (any EngineSessionHandling)?
-    @ObservationIgnored private var activeSessionID: UUID?
+    @ObservationIgnored private let recoveryTimerScheduler: any LingerTimerScheduling
 
     private static let holdLanguageChangeBlockedMessage = "按住说话期间无法切换目标语言，请先松开快捷键后再切换。"
     private static let holdRestartBlockedMessage = "按住说话期间无法重启会话，请先松开快捷键后再试。"
@@ -78,8 +241,14 @@ public final class AppModel {
     }
 
     public var selectedInputDeviceSelection: String {
-        get { selectedInputDeviceName ?? "" }
-        set { setSelectedInputDevice(newValue.isEmpty ? nil : newValue) }
+        get { inputDeviceSelection.tag }
+        set {
+            if newValue.isEmpty {
+                selectMicrophone(uid: nil)
+            } else if let mic = physicalMics.first(where: { InputDeviceSelection.tag(for: $0.uid) == newValue }) {
+                selectMicrophone(uid: mic.uid)
+            }
+        }
     }
 
     public var monitorSpeakersBinding: Bool {
@@ -115,13 +284,16 @@ public final class AppModel {
     }
 
     public var needsSessionRestartForAudioChange: Bool {
-        guard isSessionRunning, let active = activeSessionAudioConfig else { return false }
-        return active.inputDevice != selectedInputDeviceName || active.monitorSpeakers != monitorSpeakers
+        guard let active = phase.launch else { return false }
+        return active.inputTag != inputDeviceSelection.tag || active.monitorSpeakers != monitorSpeakers
     }
 
     public var hudPresentationMode: HUDPresentationMode {
         guard isSessionRunning, transportState.isSessionActive else {
             return .hidden
+        }
+        if deviceMessage != nil || needsFreshPress || transportState == .offlineMuted || transportState == .passthroughIdle {
+            return .compactPill
         }
         if transportState.isLiveSpeaking || isPTTPressed || (isCaptionLingering && transcript.hasContent) {
             return .liveCaption
@@ -145,7 +317,7 @@ public final class AppModel {
     }
 
     public var canStartSession: Bool {
-        missingPrerequisites.isEmpty
+        missingPrerequisites.isEmpty && microphoneAvailable
     }
 
     public init(
@@ -156,8 +328,13 @@ public final class AppModel {
         hotkeyConflictChecker: any HotkeyConflictChecking = SystemHotkeyConflictChecker(),
         modifierPermissionProvider: any ModifierMonitoringPermissionProviding = SystemModifierMonitoringPermissionProvider(),
         engineClient: any EngineClientControlling = ProcessEngineClient(),
+        recoveryTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
         lingerTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
-        captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration
+        fnCheckScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration,
+        liveLanguageEnabled: Bool = false,
+        languageTimer: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        languageNow: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.settingsStore = settingsStore
         self.keychainStore = keychainStore
@@ -166,16 +343,25 @@ public final class AppModel {
         self.hotkeyController = hotkeyController
         self.hotkeyConflictChecker = hotkeyConflictChecker
         self.engineClient = engineClient
+        self.fnCheckScheduler = fnCheckScheduler
+        self.recoveryTimerScheduler = recoveryTimerScheduler
         self.lingerTimerScheduler = lingerTimerScheduler
         self.captionLingerDuration = captionLingerDuration
+        self.liveLanguageEnabled = liveLanguageEnabled
+        self.languageTimer = languageTimer
+        self.languageNow = languageNow
 
         let persisted = settingsStore.load()
-        self.targetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
-        self.selectedInputDeviceName = persisted.selectedInputDeviceName
+        geminiVoice = persisted.geminiVoice
+        meetingPreferences = persisted.meetingPreferences
+        globalTargetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
+        self.inputDeviceSelection = persisted.inputDeviceSelection
+        self.allowOfflinePassthrough = persisted.allowOfflinePassthrough
         self.monitorSpeakers = persisted.monitorSpeakers
         self.hotkeyBinding = persisted.hotkeyBinding
         self.fnAuthorized = modifierPermissionProvider.isAuthorized()
         self.hideHUDWhenIdle = persisted.hideHUDWhenIdle
+        self.meetingPromptEnabled = persisted.meetingPromptEnabled
 
         self.hasAPIKey = keychainStore.hasAPIKey()
         self.microphonePermission = microphonePermissionProvider.authorizationState()
@@ -184,6 +370,10 @@ public final class AppModel {
 
         if hasAPIKey {
             restoreModels(persisted)
+        } else if persisted.backupModel != nil {
+            var sanitized = persisted
+            sanitized.backupModel = nil
+            settingsStore.save(sanitized)
         }
         registerCurrentHotkey(reportFailure: false)
     }
@@ -215,22 +405,108 @@ public final class AppModel {
     private func restoreModels(_ settings: PersistedSettings) {
         enabledModels = settings.enabledModels.isEmpty ? Set(TranslationModel.allCases) : settings.enabledModels
         defaultModel = settings.defaultModel ?? .livePrompt
+        if let backup = settings.backupModel, enabledModels.contains(backup), backup != defaultModel {
+            backupModel = backup
+        }
+    }
+
+    private(set) var meetingPreferences: [String: MeetingPreference] = [:]
+    private(set) var pendingMeetingAppID: String?
+
+    @discardableResult
+    func saveMeetingPreference(bundleID: String, language: String, voice: GeminiVoice?) -> Bool {
+        guard let id = MeetingPreference.canonicalID(bundleID),
+              let code = LanguageCatalog.normalize(language) else { return false }
+        meetingPreferences[id] = MeetingPreference(targetLanguage: code, voiceName: voice?.name)
+        if pendingMeetingAppID == id { pendingMeetingAppID = nil }
+        persistMeetingPreferences()
+        return true
+    }
+
+    func removeMeetingPreference(bundleID: String) {
+        guard let id = MeetingPreference.canonicalID(bundleID) else { return }
+        meetingPreferences.removeValue(forKey: id)
+        if pendingMeetingAppID == id { pendingMeetingAppID = nil }
+        persistMeetingPreferences()
+    }
+
+    func clearMeetingPreferences() {
+        meetingPreferences.removeAll()
+        pendingMeetingAppID = nil
+        persistMeetingPreferences()
+    }
+
+    private func persistMeetingPreferences() {
+        if let store = settingsStore as? any MeetingPreferenceStoring {
+            store.saveMeetingPreferences(meetingPreferences)
+            return
+        }
+        var settings = settingsStore.load()
+        settings.meetingPreferences = meetingPreferences
+        settingsStore.save(settings)
+    }
+
+    func selectMeetingApps(_ ids: [String]) {
+        guard !isSessionRunning, !isPTTPressed else { return }
+        pendingMeetingAppID = nil
+        guard let first = ids.first, let id = MeetingPreference.canonicalID(first),
+              meetingPreferences[id] != nil,
+              ids.dropFirst().allSatisfy({ MeetingPreference.canonicalID($0) == id }) else { return }
+        pendingMeetingAppID = id
+    }
+
+    private func sessionVoice(for meeting: MeetingPreference?) -> GeminiVoice? {
+        guard let meeting else { return geminiVoice }
+        let available: [VoiceEntry]?
+        switch voicePage.state {
+        case .loaded(let entries): available = entries
+        case .empty: available = []
+        default: available = nil
+        }
+        return meeting.resolvedVoice(global: geminiVoice, available: available)
+    }
+
+    var voicePage = VoicePageState()
+    public private(set) var geminiVoice: GeminiVoice?
+
+    public func setVoice(_ voice: GeminiVoice?) {
+        guard !isPTTPressed else { return }
+        voicePage.stop()
+        geminiVoice = voice
+        persistSettings()
+    }
+
+    func loadVoices(using catalog: GeminiVoiceCatalog = GeminiVoiceCatalog()) async throws -> [VoiceEntry] {
+        guard let key = try? keychainStore.loadAPIKey(),
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VoiceCatalogError.missingKey
+        }
+        return try await catalog.fetch(key: key)
+    }
+
+    public func setBackupModel(_ model: TranslationModel?) {
+        guard hasAPIKey, !isSessionRunning, !isPTTPressed, model != backupModel else { return }
+        if let model, model == defaultModel || !enabledModels.contains(model) { return }
+        backupModel = model
+        persistSettings()
     }
 
     public func setDefaultModel(_ model: TranslationModel) {
         guard enabledModels.contains(model), model != defaultModel else { return }
-        guard !isPTTPressed else {
+        guard !hotkeyHeld else {
             lastNoticeMessage = nil
             lastErrorMessage = "请先松开说话快捷键，再切换翻译模型。"
             return
         }
         defaultModel = model
+        if backupModel == model { backupModel = nil }
+        voicePage.refresh(self)
         persistSettings()
         restartSessionIfRunning()
     }
 
     public func setModelEnabled(_ model: TranslationModel, enabled: Bool) {
-        guard hasAPIKey, enabledModels.contains(model) != enabled else { return }
+        guard !isPTTPressed, hasAPIKey, enabledModels.contains(model) != enabled else { return }
         if enabled {
             enabledModels.insert(model)
             if defaultModel == nil { defaultModel = model }
@@ -238,6 +514,10 @@ public final class AppModel {
             guard model != defaultModel else {
                 lastNoticeMessage = "请先将其他模型设为默认，再关闭此模型。"
                 return
+            }
+            if backupModel == model {
+                guard !isSessionRunning, !isPTTPressed else { return }
+                backupModel = nil
             }
             enabledModels.remove(model)
         }
@@ -248,38 +528,163 @@ public final class AppModel {
         hasAPIKey = false
         enabledModels = []
         defaultModel = nil
+        backupModel = nil
+        voicePage.refresh(self)
         persistSettings()
     }
 
     public func setTargetLanguage(_ code: String) {
         guard let normalized = LanguageCatalog.normalize(code) else { return }
-        guard normalized != targetLanguage else { return }
-        if isPTTPressed {
+        guard normalized != globalTargetLanguage || activeMeeting != nil else { return }
+        if hotkeyHeld {
             lastNoticeMessage = nil
             lastErrorMessage = Self.holdLanguageChangeBlockedMessage
             return
         }
-        targetLanguage = normalized
+        if supportsLiveLanguage, activeMeeting == nil, let session = activeSession {
+            guard pendingLanguage == nil else { return }
+            guard transportState == .ready else {
+                lastErrorMessage = "会话尚未就绪，请等播报结束后再切换语言。"
+                return
+            }
+            lastErrorMessage = nil
+            lastNoticeMessage = nil
+            languageRequestID += 1
+            let id = languageRequestID
+            pendingLanguage = (id, normalized, languageNow() + 15)
+            scheduleLanguageTimeout(id: id, after: 15)
+            do {
+                try session.send(.setTargetLanguage(requestID: id, targetLang: normalized))
+            } catch {
+                stopUnconfirmedSwitch()
+            }
+            return
+        }
+        globalTargetLanguage = normalized
         persistSettings()
 
         if isSessionRunning {
-            stopSession()
-            startSession()
+            restartSessionIfRunning()
         } else if lastErrorMessage == Self.holdLanguageChangeBlockedMessage {
             lastErrorMessage = nil
         }
     }
 
-    public func setSelectedInputDevice(_ deviceName: String?) {
-        if let deviceName, !deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            selectedInputDeviceName = deviceName
-        } else {
-            selectedInputDeviceName = nil
+    private func scheduleLanguageTimeout(id: UInt64, after delay: TimeInterval) {
+        languageTimer.schedule(after: delay) { [weak self] in
+            guard let self, let request = pendingLanguage, request.id == id else { return }
+            let remaining = request.deadline - languageNow()
+            if remaining > 0 {
+                scheduleLanguageTimeout(id: id, after: remaining)
+            } else {
+                stopUnconfirmedSwitch()
+            }
         }
-        persistSettings()
+    }
+
+    private func stopUnconfirmedSwitch() {
+        stopSession()
+        lastErrorMessage = "无法确认目标语言，已停止会话并保留原语言。请重新启动会话。"
+    }
+
+    private func finishLanguageSwitch(id: UInt64, target: String, status: String, throughTurn: UInt64) {
+        guard let request = pendingLanguage, request.id == id, request.target == target else { return }
+        guard languageNow() < request.deadline else {
+            stopUnconfirmedSwitch()
+            return
+        }
+        languageTimer.cancel()
+        pendingLanguage = nil
+        switch status {
+        case "ready":
+            ignoredThroughTurn = max(ignoredThroughTurn ?? 0, throughTurn, transcript.turnGen)
+            clearCaptionLinger()
+            transcript = TranscriptState()
+            guard case let .running(selection, current, _) = phase else { return }
+            var launch = selection
+            var confirmed = current
+            launch.targetLanguage = target
+            confirmed.targetLanguage = target
+            phase = .running(launch, confirmed, pendingLanguage: nil)
+            globalTargetLanguage = target
+            persistSettings()
+            lastErrorMessage = nil
+        case "busy", "rejected":
+            lastErrorMessage = "未能切换目标语言，已保留原语言。请在会话空闲时重试。"
+        default:
+            stopUnconfirmedSwitch()
+        }
+    }
+
+    public func setSelectedInputDevice(_ deviceName: String?) {
+        guard let name = deviceName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            saveMicrophone(.systemDefault)
+            return
+        }
+        saveMicrophone(.legacy(name: name))
+        if deviceSnapshot == nil {
+            explicitInputName = name
+        } else {
+            reconcileMicrophone()
+        }
+    }
+
+    func usableMicrophone(uid: String) -> FfiAudioDevice? {
+        guard deviceSnapshot?.platform == .macOs,
+              !uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let matches = physicalMics.filter { $0.uid.utf8.elementsEqual(uid.utf8) }
+        guard matches.count == 1, matches[0].uidReliable == true else { return nil }
+        return matches[0]
+    }
+
+    var microphoneAvailable: Bool {
+        switch inputDeviceSelection {
+        case .systemDefault: true
+        case let .fixed(uid, _): usableMicrophone(uid: uid) != nil
+        case .legacy: explicitInputName != nil && deviceSnapshot == nil
+        case .ambiguous: false
+        }
+    }
+
+    public func selectMicrophone(uid: String?) {
+        guard !isPTTPressed else { return }
+        guard let uid else {
+            saveMicrophone(.systemDefault)
+            return
+        }
+        guard let mic = usableMicrophone(uid: uid) else { return }
+        saveMicrophone(.fixed(uid: uid, name: mic.name))
+    }
+
+    private func saveMicrophone(_ selection: InputDeviceSelection) {
+        guard selection != inputDeviceSelection else { return }
+        explicitInputName = nil
+        inputDeviceSelection = selection
+        var settings = settingsStore.load()
+        settings.inputDeviceSelection = selection
+        settingsStore.save(settings)
+    }
+
+    private func reconcileMicrophone() {
+        switch inputDeviceSelection {
+        case let .legacy(name):
+            let matches = physicalMics.filter { $0.name.utf8.elementsEqual(name.utf8) }
+            if matches.count > 1 {
+                saveMicrophone(.ambiguous(name: name))
+            } else if let mic = matches.first {
+                selectMicrophone(uid: mic.uid)
+            }
+        case let .fixed(uid, _):
+            if let mic = usableMicrophone(uid: uid) {
+                saveMicrophone(.fixed(uid: uid, name: mic.name))
+            }
+        case .systemDefault, .ambiguous:
+            break
+        }
     }
 
     public func setMonitorSpeakers(_ enabled: Bool) {
+        guard !isPTTPressed else { return }
         monitorSpeakers = enabled
         persistSettings()
     }
@@ -290,15 +695,32 @@ public final class AppModel {
         persistSettings()
     }
 
+    private func syncFnCheck() {
+        guard isSessionRunning, let sessionID = activeSession?.sessionID, hotkeyBinding.isFnKey, !isRecordingHotkey else {
+            fnCheckID = nil
+            fnCheckScheduler.cancel()
+            return
+        }
+        guard fnCheckID == nil else { return }
+        let id = UUID()
+        fnCheckID = id
+        fnCheckScheduler.schedule(after: 0.5) { [weak self] in
+            guard let self, self.fnCheckID == id, self.activeSession?.sessionID == sessionID else { return }
+            self.fnCheckID = nil
+            self.refreshFnPermission()
+            self.syncFnCheck()
+        }
+    }
+
     public func refreshFnPermission() {
         fnAuthorized = modifierPermissionProvider.isAuthorized()
         guard hotkeyBinding.isFnKey, !isRecordingHotkey else { return }
         if !fnAuthorized {
             if hotkeyRegistered {
-                if isPTTPressed { handleHotkeyReleased() }
                 registrationID = UUID()
-                hotkeyController.unregister()
                 hotkeyRegistered = false
+                hotkeyController.unregister()
+                if hotkeyHeld { handleHotkeyReleased() }
             }
             hotkeyConflict = .permissionRequired
         } else if !hotkeyRegistered {
@@ -338,20 +760,22 @@ public final class AppModel {
             return
         }
         endRecording()
-        if isPTTPressed { handleHotkeyReleased() }
+        if hotkeyHeld { handleHotkeyReleased() }
         hotkeyBinding = binding
+        syncFnCheck()
         persistSettings()
         registerCurrentHotkey()
     }
 
     public func beginHotkeyRecording() {
-        if isPTTPressed { handleHotkeyReleased() }
+        if hotkeyHeld { handleHotkeyReleased() }
         if !suspendedHotkeyForRecording {
             registrationID = UUID()
             hotkeyController.unregister()
             suspendedHotkeyForRecording = true
         }
         hotkeyRecordingStatus = .listening(liveModifierSymbols: [])
+        syncFnCheck()
     }
 
     public func updateRecordingModifierSymbols(_ symbols: [String]) {
@@ -393,6 +817,7 @@ public final class AppModel {
             endRecording()
             hotkeyRegistered = true
             hotkeyConflict = warning
+            syncFnCheck()
             persistSettings()
             clearUnboundError()
         }
@@ -413,6 +838,7 @@ public final class AppModel {
         let restore = suspendedHotkeyForRecording
         endRecording()
         if restore { registerCurrentHotkey(reportFailure: false) }
+        syncFnCheck()
     }
 
     public func refreshHotkeyConflicts() {
@@ -447,6 +873,7 @@ public final class AppModel {
             if enabledModels.isEmpty {
                 setModelEnabled(requestedModel, enabled: true)
             }
+            voicePage.refresh(self)
             lastErrorMessage = nil
             lastNoticeMessage = "Gemini API 密钥已安全保存至系统钥匙串。"
             return true
@@ -473,32 +900,41 @@ public final class AppModel {
     public func refreshDevices() async {
         guard !isRefreshingDevices else { return }
         isRefreshingDevices = true
-        defer { isRefreshingDevices = false }
+        defer {
+            isRefreshingDevices = false
+            if refreshPending {
+                refreshPending = false
+                Task { await refreshDevices() }
+            }
+        }
 
         do {
             let snapshot = try await engineClient.queryDevices()
             deviceSnapshot = snapshot
-            lastErrorMessage = nil
+            reconcileMicrophone()
+            deviceRefreshError = nil
         } catch let error as EngineTransportError {
             switch error {
             case .executableNotFound:
-                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "engine_not_found")
+                deviceRefreshError = SessionFailureMapper.chineseMessage(forSafeCode: "engine_not_found")
             case let .deviceQueryFailed(code):
-                lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: code)
+                deviceRefreshError = SessionFailureMapper.chineseMessage(forSafeCode: code)
             default:
-                lastErrorMessage = "刷新音频设备状态失败，请确认 sonlo-engine 可用后重试。"
+                deviceRefreshError = "刷新音频设备状态失败，请确认 sonlo-engine 可用后重试。"
             }
         } catch {
-            lastErrorMessage = "刷新音频设备状态失败，请稍后重试。"
+            deviceRefreshError = "刷新音频设备状态失败，请稍后重试。"
         }
     }
 
     public func requestStartOrRouteToSetup() -> SettingsSection? {
+        pendingMeeting = nil
         refreshPermissionStatus()
         if !hotkeyRegistered {
             registerCurrentHotkey(reportFailure: false)
         }
         if let section = firstMissingPrerequisiteSection {
+            pendingMeetingAppID = nil
             return section
         }
         startSession()
@@ -510,16 +946,30 @@ public final class AppModel {
 
     public func restartSessionIfRunning() {
         guard isSessionRunning else { return }
-        if isPTTPressed {
+        if hotkeyHeld {
             lastNoticeMessage = nil
             lastErrorMessage = Self.holdRestartBlockedMessage
             return
         }
+        guard activeSession != nil else { return }
         stopSession()
         startSession()
     }
 
     public func startSession() {
+        guard !isSessionRunning else { return }
+        pendingMeeting = nil
+        let meeting = pendingMeetingAppID.flatMap { meetingPreferences[$0] }
+        pendingMeetingAppID = nil
+        retryCount = 0
+        launchAttempt(meeting: meeting)
+    }
+
+    private func launchAttempt(meeting: MeetingPreference?) {
+        guard microphoneAvailable else {
+            lastErrorMessage = "所选麦克风不可用，请刷新设备列表或重新选择麦克风。"
+            return
+        }
         refreshPermissionStatus()
         guard microphonePermission == .authorized else {
             lastErrorMessage = "尚未授予麦克风权限，请前往「音频」开启麦克风访问。"
@@ -551,10 +1001,6 @@ public final class AppModel {
             return
         }
 
-        if activeSession != nil {
-            stopSession()
-        }
-
         clearCaptionLinger()
         lastErrorMessage = nil
         lastNoticeMessage = nil
@@ -562,32 +1008,41 @@ public final class AppModel {
         activeRouteSummary = nil
         activeAECStatus = nil
         turnsCompleted = 0
-        isPTTPressed = false
         transcript = TranscriptState()
 
-        let configuration = EngineSessionConfiguration(
+        let launch = selection
+        var configuration = EngineSessionConfiguration(
             apiKey: apiKey,
-            targetLang: targetLanguage,
-            inputDevice: selectedInputDeviceName,
-            monitorSpeakers: monitorSpeakers,
-            pipeline: defaultModel
+            targetLang: meeting?.targetLanguage ?? launch.targetLanguage,
+            inputDevice: explicitInputName,
+            inputDeviceUID: inputDeviceSelection.uid,
+            monitorSpeakers: launch.monitorSpeakers,
+            pipeline: launch.pipeline
         )
+        configuration.allowOfflinePassthrough = allowOfflinePassthrough
+        configuration.backupPipeline = backupModel
+        switch launch.pipeline {
+        case .livePrompt, .liveTranslate: configuration.voice = sessionVoice(for: meeting)
+        case nil: configuration.voice = nil
+        }
 
         do {
             let handle = try engineClient.startSession(configuration: configuration) { [weak self] sessionID, notification in
-                Task { @MainActor [weak self] in
+                DispatchQueue.main.async { [weak self] in
                     self?.handleSessionNotification(sessionID: sessionID, notification: notification)
                 }
             }
             activeSession = handle
-            activeSessionID = handle.sessionID
-            activeSessionAudioConfig = ActiveSessionAudioConfig(
-                inputDevice: selectedInputDeviceName,
-                monitorSpeakers: monitorSpeakers
-            )
-            isSessionRunning = true
+            activeMeeting = meeting
+            phase = .connecting(launch)
+            syncFnCheck()
+            let id = handle.sessionID
+            recoveryTimerScheduler.schedule(after: 15) { [weak self] in
+                guard let self, self.activeSession?.sessionID == id, case .connecting = self.phase else { return }
+                self.recoverAfterInterruption(timedOut: true)
+            }
             transportState = .connecting
-            statusLabel = TransportState.connecting.canonicalLabel
+            statusLabel = retryCount == 0 ? TransportState.connecting.canonicalLabel : "正在恢复翻译会话…"
         } catch let error as EngineTransportError {
             resetSessionState()
             switch error {
@@ -602,12 +1057,47 @@ public final class AppModel {
         }
     }
 
+    enum DiagnosticExport: Equatable {
+        case choosing, writing, finished(DiagnosticSaveResult)
+    }
+
+    private(set) var diagnosticExport: DiagnosticExport = .finished(.cancelled)
+
+    var canExportDiagnostics: Bool {
+        guard case .finished = diagnosticExport else { return false }
+        return !hotkeyHeld
+    }
+
+    func beginDiagnosticExport() -> Bool {
+        guard canExportDiagnostics else { return false }
+        diagnosticExport = .choosing
+        return true
+    }
+
+    @discardableResult
+    func finishDiagnosticPanel(to url: URL?) -> Task<Void, Never>? {
+        guard diagnosticExport == .choosing else { return nil }
+        guard let url else {
+            diagnosticExport = .finished(.cancelled)
+            return nil
+        }
+        guard let diagnostics = (engineClient as? ProcessEngineClient)?.diagnostics else {
+            diagnosticExport = .finished(.failed)
+            return nil
+        }
+        diagnosticExport = .writing
+        return Task {
+            let result = await Task.detached { diagnostics.save(to: url) }.value
+            diagnosticExport = .finished(result)
+        }
+    }
+
     public func stopSession() {
         guard let session = activeSession else {
             resetSessionState()
             return
         }
-        closeSession(session, command: .stop)
+        closeSession(session, command: sentHotkeyDown ? .lock : .stop)
     }
 
     public func toggleSession() {
@@ -619,11 +1109,21 @@ public final class AppModel {
     }
 
     public func handleHotkeyPressed() {
-        guard !isRecordingHotkey, isSessionRunning, let session = activeSession, !isPTTPressed else { return }
-        isPTTPressed = true
+        guard hotkeyState != .awaitingRelease else { return }
+        hotkeyState = .held
+        guard !isRecordingHotkey, isSessionRunning, !hotkeyHeld, pendingLanguage == nil else { return }
+        isHotkeyHeld = true
+        guard let session = activeSession, deviceAvailable else { return }
+        if case .connecting = phase, retryCount > 0 { return }
+        let down = PttTiming.down(flag: PttTiming.flag) { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+        pressInterrupted = false
+        interruptionReason = nil
+        voicePage.stop()
+        interruptedHold = transportState == .offlineMuted
         beginCaptionLingerHold()
         do {
-            try session.send(.down)
+            try session.send(down)
+            sentHotkeyDown = true
         } catch {
             closeSession(session, command: .stop)
             lastErrorMessage = "发送按住说话指令失败，已自动停止会话。"
@@ -631,8 +1131,11 @@ public final class AppModel {
     }
 
     public func handleHotkeyReleased() {
-        guard isPTTPressed else { return }
-        isPTTPressed = false
+        hotkeyState = .released
+        isHotkeyHeld = false
+        interruptedHold = false
+        guard sentHotkeyDown else { return }
+        sentHotkeyDown = false
         guard isSessionRunning, let session = activeSession else { return }
         do {
             try session.send(.up)
@@ -646,47 +1149,53 @@ public final class AppModel {
         }
     }
 
+    private func resumeAfterSafetyEvent(_ block: SystemSafetyEvent) {
+        guard meetingBlocks.remove(block) != nil, meetingBlocks.isEmpty,
+              !isSessionRunning, hotkeyRegistered, hotkeyState != .released else { return }
+        registerCurrentHotkey(reportFailure: false)
+    }
+
     public func handleSystemSafetyEvent(_ event: SystemSafetyEvent) {
+        switch event {
+        case .screenUnlocked:
+            resumeAfterSafetyEvent(.screenLocked)
+            return
+        case .systemWake:
+            resumeAfterSafetyEvent(.systemSleep)
+            return
+        case .userSessionActive:
+            resumeAfterSafetyEvent(.userSessionResigned)
+            return
+        case .screenLocked, .systemSleep, .userSessionResigned, .appWillTerminate:
+            meetingBlocks.insert(event)
+            pendingMeeting = nil
+        }
+        voicePage.stop()
         if event == .appWillTerminate {
             endRecording()
             registrationID = UUID()
         } else {
             cancelHotkeyRecording()
         }
-        let wasPressed = isPTTPressed
-        isPTTPressed = false
-        clearCaptionLinger()
-
-        guard let session = activeSession else {
-            if event == .appWillTerminate {
-                hotkeyController.unregister()
-                hotkeyRegistered = false
-            }
-            return
+        let quitting = event == .appWillTerminate
+        let wasRunning = isSessionRunning
+        if let session = activeSession {
+            closeSession(session, command: quitting && !sentHotkeyDown ? .stop : .lock)
+        } else {
+            resetSessionState()
         }
-
-        resetSessionState()
-
-        switch event {
-        case .screenLocked, .systemSleep, .userSessionResigned:
-            do {
-                try session.send(.lock)
-            } catch {
-                session.terminate()
-            }
+        if wasRunning && !quitting {
             lastNoticeMessage = "系统已锁定或休眠，翻译会话已自动停止并静音。"
-        case .appWillTerminate:
-            do {
-                try session.send(wasPressed ? .lock : .stop)
-            } catch {
-                session.terminate()
-            }
+        }
+        if quitting {
             hotkeyController.unregister()
             hotkeyRegistered = false
+            (engineClient as? EngineShutdownHandling)?.shutdown()
         }
     }
 
     public func clearBannerMessages() {
+        if lastErrorMessage == nil && deviceAvailable { interruptionReason = nil }
         lastErrorMessage = nil
         lastNoticeMessage = nil
     }
@@ -719,17 +1228,23 @@ public final class AppModel {
     }
 
     private func persistSettings() {
-        settingsStore.save(
-            PersistedSettings(
-                targetLanguage: targetLanguage,
-                selectedInputDeviceName: selectedInputDeviceName,
-                monitorSpeakers: monitorSpeakers,
-                hotkeyBinding: hotkeyBinding,
-                hideHUDWhenIdle: hideHUDWhenIdle,
-                enabledModels: enabledModels,
-                defaultModel: defaultModel
-            )
+        var settings = PersistedSettings(
+            targetLanguage: globalTargetLanguage,
+            inputDeviceSelection: inputDeviceSelection,
+            monitorSpeakers: monitorSpeakers,
+            hotkeyBinding: hotkeyBinding,
+            hideHUDWhenIdle: hideHUDWhenIdle,
+            meetingPromptEnabled: meetingPromptEnabled,
+            enabledModels: enabledModels,
+            defaultModel: defaultModel,
+            backupModel: backupModel
         )
+        if !(settingsStore is any MeetingPreferenceStoring) {
+            settings.meetingPreferences = settingsStore.load().meetingPreferences
+        }
+        settings.allowOfflinePassthrough = allowOfflinePassthrough
+        settings.geminiVoice = geminiVoice
+        settingsStore.save(settings)
     }
 
     private func registerCurrentHotkey(reportFailure: Bool = true) {
@@ -748,7 +1263,7 @@ public final class AppModel {
             hotkeyConflict = .registrationFailed(osStatus: status)
         }
         if !hotkeyRegistered {
-            if activeSession != nil { stopSession() }
+            if isSessionRunning && !hotkeyBinding.isFnKey { stopSession() }
             if reportFailure {
                 lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: "hotkey_unbound")
             }
@@ -789,12 +1304,28 @@ public final class AppModel {
     }
 
     private func resetSessionState() {
+        isHotkeyHeld = false
+        activeMeeting = nil
+        pendingMeetingAppID = nil
+        clearAttempt()
+    }
+
+    private func clearAttempt() {
+        recoveryTimerScheduler.cancel()
         clearCaptionLinger()
         activeSession = nil
-        activeSessionID = nil
-        activeSessionAudioConfig = nil
-        isSessionRunning = false
-        isPTTPressed = false
+        phase = .stopped
+        syncFnCheck()
+        languageTimer.cancel()
+        pendingLanguage = nil
+        supportsLiveLanguage = false
+        ignoredThroughTurn = nil
+        deviceAvailable = true
+        interruptionReason = nil
+        pressInterrupted = false
+        sentHotkeyDown = false
+        interruptedHold = false
+        suppressInterruptedCaptions = false
         transportState = .disconnected
         statusLabel = TransportState.disconnected.canonicalLabel
         activeRouteSummary = nil
@@ -803,17 +1334,48 @@ public final class AppModel {
     }
 
     private func handleSessionNotification(sessionID: UUID, notification: EngineSessionNotification) {
-        guard sessionID == activeSessionID else { return }
+        guard sessionID == activeSession?.sessionID else { return }
 
         switch notification {
         case let .message(message):
             handleIncomingMessage(message)
         case let .terminated(exitCode):
-            let wasRunning = isSessionRunning
-            resetSessionState()
-            if wasRunning && exitCode != 0 {
-                lastErrorMessage = "翻译引擎意外退出（状态码：\(exitCode)），请重新启动会话。"
+            if pendingLanguage != nil {
+                stopUnconfirmedSwitch()
+                return
             }
+            recoverAfterInterruption(timedOut: false)
+            if exitCode != 0 {
+                let action = isSessionRunning ? "正在尝试恢复。" : "多次恢复失败，请重新启动会话。"
+                lastErrorMessage = "翻译引擎意外退出（状态码：\(exitCode)），\(action)"
+            }
+        }
+    }
+
+    private func recoverAfterInterruption(timedOut: Bool) {
+        let session = activeSession
+        let command: EngineCommand = sentHotkeyDown ? .lock : .stop
+        clearAttempt()
+        if timedOut, let session {
+            do { try session.send(command) } catch { session.terminate() }
+        }
+
+        let delays: [TimeInterval] = [1, 2, 4]
+        guard retryCount < delays.count else {
+            resetSessionState()
+            lastErrorMessage = "翻译引擎多次恢复失败，请重新启动会话。"
+            return
+        }
+        let delay = delays[retryCount]
+        retryCount += 1
+        let token = UUID()
+        phase = .waiting(token)
+        statusLabel = "正在恢复翻译会话（第 \(retryCount) 次）…"
+        recoveryTimerScheduler.schedule(after: delay) { [weak self] in
+            guard let self, case let .waiting(current) = self.phase, current == token else { return }
+            self.phase = .stopped
+            self.launchAttempt(meeting: self.activeMeeting)
+            if !self.isSessionRunning { self.resetSessionState() }
         }
     }
 
@@ -821,9 +1383,10 @@ public final class AppModel {
         switch message {
         case let .devices(snapshot):
             deviceSnapshot = snapshot
+            reconcileMicrophone()
 
         case let .failure(code):
-            let wasPressed = isPTTPressed
+            let wasPressed = isHotkeyHeld
             if let session = activeSession {
                 closeSession(session, command: wasPressed ? .lock : .stop)
             } else {
@@ -838,40 +1401,71 @@ public final class AppModel {
 
     private func handleAppEvent(_ event: FfiAppEvent) {
         switch event {
-        case let .sessionReady(targetLang, route, aecStatus):
-            if let normalized = LanguageCatalog.normalize(targetLang) {
-                targetLanguage = normalized
-            }
+        case let .languageSwitchResult(id, target, status, throughTurn):
+            finishLanguageSwitch(id: id, target: target, status: status, throughTurn: throughTurn)
+
+        case let .sessionReady(targetLang, route, aecStatus, configuration, liveLanguage):
+            guard case let .connecting(launch) = phase,
+                  let language = LanguageCatalog.normalize(targetLang) else { return }
+            recoveryTimerScheduler.cancel()
+            supportsLiveLanguage = liveLanguageEnabled && liveLanguage
+            let confirmed = ConfirmedSession(targetLanguage: language, configuration: configuration)
+            phase = .running(launch, confirmed, pendingLanguage: nil)
             activeRouteSummary = route
             activeAECStatus = aecStatus
-            if transportState == .connecting {
+            if transportState == .connecting || retryCount > 0 {
                 transportState = .ready
                 statusLabel = TransportState.ready.canonicalLabel
             }
 
-        case let .stateChanged(state, stateLabel, targetLang):
+        case let .stateChanged(state, stateLabel, _):
+            let previousState = transportState
             transportState = state
-            self.statusLabel = stateLabel.isEmpty ? state.canonicalLabel : stateLabel
-            if let normalized = LanguageCatalog.normalize(targetLang) {
-                targetLanguage = normalized
+            switch state {
+            case .offlineMuted, .passthroughIdle, .passthroughLive:
+                if state == .passthroughLive {
+                    interruptedHold = false
+                } else if state == .offlineMuted || (previousState != .passthroughIdle && previousState != .passthroughLive) {
+                    interruptedHold = isPTTPressed
+                }
+                suppressInterruptedCaptions = true
+                clearCaptionLinger()
+                transcript = TranscriptState(turnGen: transcript.turnGen)
+                statusLabel = state.canonicalLabel
+            case .translating:
+                interruptedHold = false
+                suppressInterruptedCaptions = false
+                statusLabel = stateLabel.isEmpty ? state.canonicalLabel : stateLabel
+            default:
+                statusLabel = stateLabel.isEmpty ? state.canonicalLabel : stateLabel
+            }
+            if case .connecting = phase, retryCount > 0 {
+                transportState = .connecting
+                statusLabel = "正在恢复翻译会话…"
             }
             if state == .disconnected {
-                isPTTPressed = false
-                clearCaptionLinger()
+                stopSession()
             } else if state.isLiveSpeaking {
                 beginCaptionLingerHold()
             } else if state == .ready || state == .passthroughIdle {
                 scheduleCaptionLingerDecayIfNeeded()
             }
 
-        case let .languageChanged(targetLang, _):
-            if let normalized = LanguageCatalog.normalize(targetLang) {
-                targetLanguage = normalized
-                persistSettings()
+        case let .languageChanged(targetLang, ready):
+            guard !supportsLiveLanguage else { return }
+            guard case let .running(launch, confirmed, pending) = phase,
+                  let language = LanguageCatalog.normalize(targetLang) else { return }
+            if !ready {
+                phase = .running(launch, confirmed, pendingLanguage: language)
+            } else if language == pending {
+                var updated = confirmed
+                updated.targetLanguage = language
+                phase = .running(launch, updated, pendingLanguage: nil)
             }
 
         case let .transcriptUpdate(turnGen, isInput, text, languageCode, finished):
-            guard turnGen >= transcript.turnGen else { return }
+            if let ignoredThroughTurn, turnGen <= ignoredThroughTurn { return }
+            guard !suppressInterruptedCaptions, turnGen >= transcript.turnGen else { return }
             if turnGen > transcript.turnGen {
                 transcript = TranscriptState(turnGen: turnGen)
             }
@@ -892,11 +1486,26 @@ public final class AppModel {
             }
 
         case let .turnCompleted(turnGen, turnsCompleted):
+            if let ignoredThroughTurn, turnGen <= ignoredThroughTurn { return }
             guard turnGen >= transcript.turnGen else { return }
             self.turnsCompleted = turnsCompleted
 
+        case let .deviceStatusChanged(reason, state):
+            transportState = state
+            statusLabel = state.canonicalLabel
+            deviceAvailable = reason == .restored
+            pressInterrupted = true
+            clearCaptionLinger()
+            if !deviceAvailable { interruptionReason = reason }
+            if isRefreshingDevices {
+                refreshPending = true
+            } else {
+                Task { await refreshDevices() }
+            }
+
         case let .screenLockReleased(state):
-            isPTTPressed = false
+            isHotkeyHeld = false
+            sentHotkeyDown = false
             transportState = state
             statusLabel = state.canonicalLabel
             if state == .disconnected {
@@ -909,10 +1518,21 @@ public final class AppModel {
                 : nil
 
         case let .error(message):
+            if message == "invalid_config" {
+                handleIncomingMessage(.failure(code: message))
+                return
+            }
+            if case let .running(launch, confirmed, .some) = phase {
+                phase = .running(launch, confirmed, pendingLanguage: nil)
+            }
             lastErrorMessage = SessionFailureMapper.chineseMessage(forSafeCode: message)
 
         case let .sessionStopped(turnsCompleted):
             self.turnsCompleted = turnsCompleted
+            if pendingLanguage != nil {
+                stopUnconfirmedSwitch()
+                return
+            }
             if let session = activeSession {
                 closeSession(session, command: .stop)
             } else {

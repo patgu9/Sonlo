@@ -228,9 +228,21 @@ pub fn build_live_prompt_system_instruction(
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiVoice(String);
+
+impl GeminiVoice {
+    pub fn new(name: &str) -> Option<Self> {
+        let (first, rest) = name.as_bytes().split_first()?;
+        (name.len() <= 64 && first.is_ascii_uppercase() && rest.iter().all(u8::is_ascii_lowercase))
+            .then(|| Self(name.to_owned()))
+    }
+}
+
 /// Parameters for one Live setup attempt, including any negotiated source-language hints.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SetupMessageRequest<'a> {
+    pub voice_name: Option<&'a GeminiVoice>,
     pub pipeline: TranslationPipeline,
     pub model_id: &'a str,
     pub target_language_code: &'a str,
@@ -245,6 +257,7 @@ pub struct SetupMessageRequest<'a> {
 impl fmt::Debug for SetupMessageRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SetupMessageRequest")
+            .field("has_voice", &self.voice_name.is_some())
             .field("pipeline", &self.pipeline)
             .field("model_id", &self.model_id)
             .field("target_language_code", &self.target_language_code)
@@ -381,6 +394,7 @@ pub fn build_setup_message_with_options(
     source_opts: SourceLanguageSetupOptions<'_>,
 ) -> Value {
     build_setup_message_from_request(&SetupMessageRequest {
+        voice_name: None,
         pipeline: TranslationPipeline::LiveTranslate,
         model_id,
         target_language_code,
@@ -412,6 +426,12 @@ pub fn build_setup_message_from_request(req: &SetupMessageRequest<'_>) -> Value 
         .filter(|_| req.source_opts.include_transcription_language_codes)
     {
         setup["inputAudioTranscription"]["languageCodes"] = json!([src]);
+    }
+
+    if let Some(voice) = req.voice_name {
+        setup["generationConfig"]["speechConfig"] = json!({
+            "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice.0 } }
+        });
     }
 
     let instruction = match req.pipeline {
@@ -573,6 +593,8 @@ pub fn redact_server_message_for_debug(v: &Value) -> Value {
     redacted
 }
 
+pub(crate) const SERVICE_UNAVAILABLE: &str = "service unavailable";
+
 /// Parses one JSON server message into zero or more strongly-typed `TranslatorEvent`s.
 pub fn parse_server_message(
     raw_json: &str,
@@ -581,6 +603,27 @@ pub fn parse_server_message(
     current_turn_gen: u64,
 ) -> Result<Vec<TranslatorEvent>, serde_json::Error> {
     let v: Value = serde_json::from_str(raw_json)?;
+    if let Some(error) = v.get("error") {
+        let unavailable = error.get("status").and_then(Value::as_str) == Some("UNAVAILABLE")
+            && error
+                .get("code")
+                .is_none_or(|code| code.as_u64() == Some(503))
+            && error
+                .get("details")
+                .is_none_or(|details| details.as_array().is_some_and(Vec::is_empty))
+            && error.get("errors").is_none()
+            && error.get("reason").is_none()
+            && v.get("setupComplete").is_none();
+        let reason = if unavailable {
+            SERVICE_UNAVAILABLE
+        } else {
+            "service rejected request"
+        };
+        return Ok(vec![TranslatorEvent::Disconnected {
+            conn_gen,
+            reason: reason.into(),
+        }]);
+    }
     if tracing::enabled!(tracing::Level::DEBUG) {
         let redacted = redact_server_message_for_debug(&v);
         tracing::debug!(conn_gen, server_msg = %redacted, "sonlo-ai server message");
@@ -808,8 +851,59 @@ mod tests {
         }
     }
 
+    /// [TC-AI-044] Both pipelines preserve all setup fields except the explicit voice.
+    #[test]
+    fn gemini_voice_explicit_selection_only_adds_prebuilt_config() {
+        for invalid in [
+            "",
+            "kore",
+            "A1",
+            "KORE",
+            "Éva",
+            "A-b",
+            "Kore ",
+            "Kore\n",
+            &format!("A{}", "b".repeat(64)),
+        ] {
+            assert!(GeminiVoice::new(invalid).is_none());
+        }
+        for name in ["A", "Novel", &format!("A{}", "b".repeat(63))] {
+            let voice = GeminiVoice::new(name).expect("valid studio voice");
+            for pipeline in [
+                TranslationPipeline::LivePrompt,
+                TranslationPipeline::LiveTranslate,
+            ] {
+                let mut request = SetupMessageRequest {
+                    pipeline,
+                    ..prompt_request()
+                };
+                let mut expected = build_setup_message_from_request(&request);
+                let generation = &mut expected["setup"]["generationConfig"];
+                assert!(generation.get("speechConfig").is_none());
+                generation["speechConfig"] =
+                    json!({"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":name}}});
+                request.voice_name = Some(&voice);
+                assert_eq!(build_setup_message_from_request(&request), expected);
+            }
+        }
+    }
+
+    /// [TC-AI-045] Config diagnostics distinguish default and selected voices without disclosing names.
+    #[test]
+    fn gemini_voice_debug_reports_only_presence() {
+        let request = prompt_request();
+        let mut cfg =
+            crate::AiClientConfig::for_pipeline(request.pipeline, "en", request.endpointing_mode);
+        let default = format!("{cfg:?}");
+        cfg.voice_name = GeminiVoice::new("Novel");
+        let selected = format!("{cfg:?}");
+        assert_ne!(default, selected);
+        assert!(!selected.contains("Novel"));
+    }
+
     fn prompt_request() -> SetupMessageRequest<'static> {
         SetupMessageRequest {
+            voice_name: None,
             pipeline: TranslationPipeline::LivePrompt,
             model_id: "models/gemini-4-live",
             target_language_code: " EN-gb ",

@@ -30,6 +30,41 @@ struct AppModelStateTests {
         #expect(model.shouldShowHUD == false)
     }
 
+    /// [TC-MAC-606]
+    @MainActor
+    @Test func refresh_failedExchange_keepsSnapshotAndAllowsRetry() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "valid-gemini-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            engineClient: engine
+        )
+
+        await model.refreshDevices()
+        let previous = model.physicalMics
+        let success = engine.devicesResult
+        var messages = Set<String>()
+        for code in ["engine_incompatible", "engine_timeout", "engine_protocol_error"] {
+            engine.devicesResult = .failure(EngineTransportError.deviceQueryFailed(code))
+            await model.refreshDevices()
+            #expect(model.physicalMics == previous && !previous.isEmpty)
+            let message = try #require(model.lastErrorMessage)
+            #expect(containsChinese(message) && !message.contains(code))
+            messages.insert(message)
+        }
+        #expect(messages.count == 3)
+        engine.devicesResult = success
+        await model.refreshDevices()
+        #expect(model.lastErrorMessage == nil)
+    }
+
     @MainActor
     @Test func fullHoldToTalkSessionLifecycleAndLiveTranscript() async throws {
         let ephemeral = EphemeralUserDefaults()
@@ -702,7 +737,8 @@ struct AppModelStateTests {
         model.setMonitorSpeakers(false)
         #expect(model.needsSessionRestartForAudioChange == false)
 
-        model.setSelectedInputDevice("USB Studio Mic")
+        await model.refreshDevices()
+        model.selectMicrophone(uid: "mic-2")
         model.setMonitorSpeakers(true)
         #expect(model.needsSessionRestartForAudioChange == true)
 
@@ -718,7 +754,7 @@ struct AppModelStateTests {
         model.restartSessionIfRunning()
         #expect(engine.snapshotState().sessions.count == 2)
         let restartedConfig = try #require(engine.snapshotState().configs.last)
-        #expect(restartedConfig.inputDevice == "USB Studio Mic")
+        #expect(restartedConfig.inputDeviceUID == "mic-2")
         #expect(restartedConfig.monitorSpeakers == true)
         #expect(model.needsSessionRestartForAudioChange == false)
 
@@ -1127,5 +1163,164 @@ extension AppModelStateTests {
         model.resetHotkeyToDefault()
         #expect(model.hotkeyBinding == .fn && store.load().hotkeyBinding == .fn)
         #expect(hotkey.registeredBindings.last == .fn)
+    }
+}
+
+@Suite struct DeviceEvents {
+    @MainActor
+    @Test func interruptionKeepsPhysicalReleaseAndRefreshesDevices() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let permission = FakeModifierMonitoringPermissionProvider()
+        permission.authorized = true
+        hotkey.fnPermission = permission
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            modifierPermissionProvider: permission,
+            engineClient: engine
+        )
+        await model.refreshDevices()
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        hotkey.simulatePress()
+        #expect(model.isHotkeyHeld && model.isPTTPressed)
+        let initialQueries = engine.snapshotState().queryCount
+        for code in ["input_lost", "restored"] {
+            let json = #"{"DeviceStatusChanged":{"reason":"\#(code)","state":"Ready"}}"#
+            let message = try EngineProtocolCodec.decodeLine(Data(json.utf8))
+            session.emit(.message(message))
+            for _ in 0..<20 { await Task.yield() }
+            #expect(model.isHotkeyHeld)
+            #expect(!model.isPTTPressed)
+            #expect(model.lastNoticeMessage != nil)
+            model.setDefaultModel(.liveTranslate)
+            model.setTargetLanguage("ja")
+            model.selectMicrophone(uid: "mic-2")
+            #expect(model.defaultModel == .livePrompt)
+            #expect(model.targetLanguage == "en")
+            #expect(model.selectedInputDeviceName == "USB Studio Mic")
+            let saved = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults).load()
+            #expect(saved.selectedInputDeviceName == "USB Studio Mic")
+            #expect(model.needsSessionRestartForAudioChange)
+            model.restartSessionIfRunning()
+            let current = engine.snapshotState()
+            #expect(current.configs.count == 1)
+            #expect(current.configs.first?.inputDeviceUID == nil)
+            #expect(current.sessions.count == 1)
+            #expect(current.sessions.first === session)
+            hotkey.simulatePress()
+            #expect(session.commands() == [.down])
+        }
+        #expect(engine.snapshotState().queryCount > initialQueries)
+        hotkey.simulateRelease()
+        hotkey.simulatePress()
+        #expect(session.commands() == [.down, .up, .down])
+        #expect(model.isPTTPressed)
+        hotkey.simulateRelease()
+        let beforeLoss = session.commands()
+        #expect(beforeLoss == [.down, .up, .down, .up])
+        session.emit(.message(.event(.deviceStatusChanged(reason: .inputLost, state: .ready))))
+        for _ in 0..<20 { await Task.yield() }
+        hotkey.simulatePress()
+        #expect(model.isHotkeyHeld)
+        #expect(!model.isPTTPressed)
+        model.setTargetLanguage("ja")
+        #expect(model.targetLanguage == "en")
+        #expect(session.commands() == beforeLoss)
+        session.emit(.message(.event(.deviceStatusChanged(reason: .restored, state: .ready))))
+        for _ in 0..<20 { await Task.yield() }
+        hotkey.simulatePress()
+        #expect(!model.isPTTPressed)
+        #expect(session.commands() == beforeLoss)
+        hotkey.simulateRelease()
+        #expect(session.commands() == beforeLoss)
+        hotkey.simulatePress()
+        #expect(model.isPTTPressed)
+        #expect(session.commands() == beforeLoss + [.down])
+        model.stopSession()
+    }
+
+    @MainActor
+    @Test func deviceFeedbackSurvivesImmediateRecoveryUntilFreshPress() async throws {
+        let ephemeral = EphemeralUserDefaults()
+        defer { ephemeral.cleanup() }
+        let engine = FakeEngineClient()
+        let hotkey = FakeHotkeyController()
+        let permission = FakeModifierMonitoringPermissionProvider()
+        permission.authorized = true
+        hotkey.fnPermission = permission
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: ephemeral.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "test-key"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: hotkey,
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            modifierPermissionProvider: permission,
+            engineClient: engine
+        )
+        model.setHideHUDWhenIdle(true)
+        model.startSession()
+        let session = try #require(engine.snapshotState().sessions.first)
+        let pill = HUDCompactPillView(model: model)
+        let banner = InlineAlertBannerView(model: model)
+        func signal(_ reason: DeviceReason) {
+            session.emit(.message(.event(.deviceStatusChanged(reason: reason, state: .ready))))
+        }
+        for (reason, cause) in [(DeviceReason.inputLost, "输入"), (.writerLost, "虚拟麦克风"), (.loopback, "回环")] {
+            signal(reason)
+            for _ in 0..<20 { await Task.yield() }
+            let menu = MenuBarPresentation(model: model)
+            #expect(menu.statusHeaderTitle.contains(cause))
+            #expect(menu.statusToolTip.contains("静音"))
+            #expect(menu.statusSymbolName == "mic.slash.fill")
+            #expect(model.hudPresentationMode == .compactPill)
+            #expect(pill.compactTitle.contains(cause))
+            #expect(!pill.compactTitle.contains("按住"))
+            #expect(banner.activeBanner?.icon == "exclamationmark.triangle.fill")
+            #expect(banner.activeBanner?.dismissible == false)
+        }
+        signal(.restored)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(pill.compactTitle.contains("回环"))
+        #expect(pill.compactTitle.contains("已恢复"))
+        #expect(!pill.compactTitle.contains("松开"))
+        hotkey.simulatePress()
+        #expect(!pill.compactTitle.contains("已恢复"))
+        signal(.defaultChanged)
+        signal(.restored)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(model.hudPresentationMode == .compactPill)
+        #expect(pill.compactTitle.contains("默认输入"))
+        #expect(pill.compactTitle.contains("已恢复"))
+        #expect(pill.compactTitle.contains("松开"))
+        #expect(MenuBarPresentation(model: model).statusToolTip.contains(pill.compactTitle))
+        #expect(banner.activeBanner?.text == pill.compactTitle)
+        hotkey.simulateRelease()
+        #expect(!pill.compactTitle.contains("松开"))
+        hotkey.simulatePress()
+        #expect(model.hudPresentationMode == .liveCaption)
+        #expect(banner.activeBanner == nil)
+        session.emit(.message(.event(.connectionStatus(degraded: true, message: "connection_degraded"))))
+        session.emit(.message(.event(.error(message: "audio_error"))))
+        for _ in 0..<20 { await Task.yield() }
+        let error = try #require(model.lastErrorMessage)
+        signal(.inputLost)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(model.lastErrorMessage == error)
+        #expect(model.connectionDegradedMessage != nil)
+        #expect(banner.activeBanner?.text == error)
+        #expect(pill.compactTitle.contains("静音"))
+        model.clearBannerMessages()
+        #expect(banner.activeBanner?.icon == "wifi.exclamationmark")
+        model.stopSession()
+        #expect(model.hudPresentationMode == .hidden)
+        #expect(banner.activeBanner == nil)
+        #expect(!MenuBarPresentation(model: model).statusToolTip.contains("输入"))
     }
 }

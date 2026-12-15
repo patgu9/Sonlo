@@ -1,20 +1,7 @@
-# Sonlo Native Application Shells (`apps/`)
+# Sonlo desktop application
 
-This directory hosts thin, platform-native desktop shells for macOS and Windows. All shells are licensed under **GPL-3.0-only** and remain architecturally isolated from the out-of-process virtual audio drivers under `drivers/`.
+[macOS](./macos/) is the supported desktop shell. The SwiftUI and AppKit app manages the menu bar, push-to-talk hotkey, screen lock and sleep events, Keychain access, and transcripts.
 
-## Layered Architecture
+The app exchanges JSON Lines with the bundled `sonlo-engine` helper over standard input and output. The helper lives in [sonlo-ffi](../crates/sonlo-ffi/) and uses `NativeAppEngine` to control [sonlo-runtime](../crates/sonlo-runtime/). The [virtual microphone driver](../drivers/README.md) runs outside the application. These components use GPL-3.0-only.
 
-```text
-apps/macos (SwiftUI / AppKit)  ──┐
-                                  ├──> crates/sonlo-ffi ──> crates/sonlo-runtime
-apps/windows (WinUI 3 / C#)   ──┘                               │
-                                                                ├──> crates/sonlo-core
-                                                                ├──> crates/sonlo-audio
-                                                                └──> crates/sonlo-ai
-```
-
-## Responsibilities
-
-- **Native shells (`apps/macos/`, `apps/windows/`)**: System tray / menu bar UI, global push-to-talk hotkey registration, OS lock-screen / sleep hooks, native OS keychain / credential vault integration, and live transcript rendering.
-- **FFI boundary (`crates/sonlo-ffi`)**: Exposes `NativeAppEngine` (`Send + Sync`) and flat FFI-safe DTOs suitable for Swift via UniFFI and C# / WinUI 3 via UniFFI-cs or C-ABI.
-- **Session runtime (`crates/sonlo-runtime`)**: Owns the single-actor turn orchestrator, audio pipeline wiring, and safety-priority screen-lock shutdown.
+[Windows design notes](./windows/README.md) are documentation only. Windows is unsupported.

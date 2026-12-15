@@ -4,6 +4,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     case general
     case audio
     case apiKey
+    case voice
 
     public var id: String { rawValue }
 
@@ -15,6 +16,8 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
             return "音频"
         case .apiKey:
             return "模型"
+        case .voice:
+            return "音色选择"
         }
     }
 
@@ -26,6 +29,8 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
             return "waveform"
         case .apiKey:
             return "cube.fill"
+        case .voice:
+            return "person.wave.2.fill"
         }
     }
 }

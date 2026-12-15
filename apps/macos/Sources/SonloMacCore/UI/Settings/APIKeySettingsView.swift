@@ -10,17 +10,49 @@ struct APIKeySettingsView: View {
                 ForEach(TranslationModel.allCases, id: \.self) { option in
                     modelRow(option)
                 }
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Google API 密钥").fontWeight(.medium).settingsControlLabel("Google API 密钥")
+                        Text(model.hasAPIKey ? "已存入钥匙串" : "未配置")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu("管理") {
+                        Button(model.hasAPIKey ? "替换密钥…" : "添加密钥…") { openEditor(.livePrompt) }
+                        if model.hasAPIKey {
+                            Button("删除已存密钥", role: .destructive, action: model.deleteAPIKey)
+                        }
+                    }
+                    .fixedSize()
+                    .settingsControlLabel("管理 Google API 密钥")
+                }
             } header: {
                 Text("实时翻译")
             } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(
-                        model.hasAPIKey ? "Google API 密钥已存入钥匙串" : "未配置 Google API 密钥",
-                        systemImage: model.hasAPIKey ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
-                    )
-                    .foregroundStyle(model.hasAPIKey ? .green : .orange)
-                    Text("两个模型共用一个密钥。要关闭默认模型，请先启用另一个模型并将其设为默认。")
+                Text("两个模型共用一个密钥。关闭默认模型前，请先将另一个模型设为默认。")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                let candidates = TranslationModel.allCases.filter {
+                    model.enabledModels.contains($0) && $0 != model.defaultModel
                 }
+                Picker("备用模型", selection: Binding(
+                    get: { model.backupModel },
+                    set: { model.setBackupModel($0) }
+                )) {
+                    Text("关闭").tag(TranslationModel?.none)
+                    ForEach(candidates, id: \.self) { option in
+                        Text(option.title).tag(Optional(option))
+                    }
+                }
+                .settingsControlLabel("备用模型")
+                .disabled(candidates.isEmpty || model.isSessionRunning || model.isPTTPressed)
+            } footer: {
+                Text("停止会话后可选择已启用的另一模型。仅在首次连接失败、超时或服务暂不可用时尝试一次。就绪或按下说话键后不再切换。共用密钥和音色，可能产生额外费用。")
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("隐私与计费") {
@@ -36,42 +68,22 @@ struct APIKeySettingsView: View {
         let enabled = model.enabledModels.contains(option)
         let isDefault = model.defaultModel == option
         return HStack(spacing: 10) {
-            Path { path in
-                path.move(to: CGPoint(x: 14, y: 0))
-                for point in [CGPoint(x: 28, y: 14), CGPoint(x: 14, y: 28),
-                              CGPoint(x: 0, y: 14), CGPoint(x: 14, y: 0)] {
-                    path.addQuadCurve(to: point, control: CGPoint(x: 14, y: 14))
-                }
-            }
-            .fill(LinearGradient(colors: [.pink, .indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing))
-            .frame(width: 28, height: 28)
-            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(option.title).fontWeight(.medium)
+                Text(option.title).fontWeight(.medium).settingsControlLabel(option.title)
                 Text("Google").font(.footnote).foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: true, vertical: false)
             Spacer()
-            if isDefault {
-                Label("默认", systemImage: "checkmark").foregroundStyle(.secondary)
-            } else if enabled {
-                Button("设为默认") { model.setDefaultModel(option) }
-                    .disabled(model.isPTTPressed)
-                    .accessibilityLabel("将 \(option.title) 设为默认")
-            }
-            Menu {
-                Button(model.hasAPIKey ? "替换 Google API 密钥…" : "添加 Google API 密钥…") {
-                    openEditor(option)
+            Group {
+                if isDefault {
+                    Label("默认", systemImage: "checkmark").foregroundStyle(.secondary)
+                } else if enabled {
+                    Button("设为默认") { model.setDefaultModel(option) }
+                        .disabled(model.hotkeyHeld)
+                        .accessibilityLabel("将 \(option.title) 设为默认")
                 }
-                if model.hasAPIKey {
-                    Button("删除共享密钥", role: .destructive, action: model.deleteAPIKey)
-                }
-            } label: {
-                Image(systemName: "gearshape")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("\(option.title) 共享 Google API 密钥设置")
+            .frame(width: 90)
             Toggle("启用 \(option.title)", isOn: Binding(
                 get: { model.enabledModels.contains(option) },
                 set: { value in
@@ -83,7 +95,8 @@ struct APIKeySettingsView: View {
                 }
             ))
             .labelsHidden()
-            .disabled(isDefault)
+            .settingsControlLabel("启用 \(option.title)")
+            .disabled(isDefault || (model.backupModel == option && model.isSessionRunning))
         }
     }
 }

@@ -49,13 +49,16 @@ struct PackagingSmokeTests {
         let response = #"{"devices":{"platform":"mac_os","physical_mics":[],"virtual_mic_ready":false,"default_mic_loopback":false,"output_route":"built_in_speaker","aec_capability":"mac_os_voice_processing_io"}}"#
         #endif
 
-        while let line = readLine() {
-            let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
-            if message?["cmd"] as? String == "devices" {
-                print(response)
-                break
-            }
+        func expectRequest(_ expected: NSDictionary) throws {
+            guard let line = readLine(),
+                  let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? NSDictionary,
+                  request == expected else { exit(1) }
         }
+        try expectRequest(["id": 1, "req": ["cmd": "hello", "version": 1]])
+        print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices"]}}}"#)
+        fflush(stdout)
+        try expectRequest(["id": 2, "req": ["cmd": "devices"]])
+        print(#"{"id":2,"reply":"# + response + "}")
         """#
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("sonlo-helper-\(UUID().uuidString)")

@@ -5,11 +5,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod devices;
 pub mod diagnostics;
 pub mod session;
+mod timing;
+
+pub use timing::ptt_timing_enabled;
 
 pub use diagnostics::{capture_aec_report, format_aec_status_line, speaker_echo_advisory};
 pub use session::{
-    run_session, PttInputMode, RuntimeError, SessionCommand, SessionConfig, SessionEvent,
-    SessionInputSource, SessionReport, SessionStartupInfo,
+    run_session, run_session_with_devices, PttInputMode, RuntimeError, SessionCommand,
+    SessionConfig, SessionEvent, SessionInputSource, SessionReport, SessionStartupInfo,
 };
+
+mod voice_stage;
+pub use session::run_session_with_voice_stage;
+pub use voice_stage::{VoiceError, VoiceLimits, VoiceProcessor, VoiceStage};

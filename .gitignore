@@ -90,26 +90,12 @@ timeline.xctimeline
 playground.xcworkspace
 
 # =============================================================================
-# Windows Native Shell (apps/windows: WinUI 3 / C#) & FFI Binaries
-# =============================================================================
-apps/windows/bin/
-apps/windows/obj/
-apps/windows/AppPackages/
-*.dll
-*.lib
-*.exp
-*.msix
-*.msixbundle
-
-# =============================================================================
-# GPLv3 Virtual Microphone Driver (drivers/macos-blackhole) & Windows Driver
+# GPLv3 Virtual Microphone Driver (drivers/macos-blackhole)
 # Keep scripts, LICENSE, NOTICE, README.md, and generated/device-manifest.json
 # =============================================================================
 drivers/macos-blackhole/upstream/
 drivers/macos-blackhole/build/
 drivers/macos-blackhole/dist/
-drivers/windows-virtual-mic/build/
-drivers/windows-virtual-mic/dist/
 *.driver/
 
 # =============================================================================

@@ -11,6 +11,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var deviceRefreshTask: Task<Void, Never>?
     private var needsRebuildAfterMenuClose = false
 
+    private var configurationHeaderItem: NSMenuItem?
     private var statusHeaderItem: NSMenuItem?
     private var renderedTargetLanguage: String?
     private var microphoneMenuItem: NSMenuItem?
@@ -143,10 +144,12 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         withObservationTracking {
             _ = model.transportState
             _ = model.statusLabel
+            _ = model.deviceMessage
             _ = model.isSessionRunning
             _ = model.isPTTPressed
+            _ = model.hotkeyHeld
             _ = model.targetLanguage
-            _ = model.selectedInputDeviceName
+            _ = model.inputDeviceSelection
             _ = model.monitorSpeakers
             _ = model.hotkeyRegistered
             _ = model.enabledModels
@@ -156,7 +159,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             _ = model.deviceSnapshot
             _ = model.connectionDegradedMessage
             _ = model.lastErrorMessage
-            _ = model.needsSessionRestartForAudioChange
+            _ = model.needsSessionRestart
+            _ = model.confirmedSession
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -167,12 +171,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                     if self.statusHeaderItem?.title != presentation.statusHeaderTitle {
                         self.statusHeaderItem?.title = presentation.statusHeaderTitle
                     }
+                    if self.configurationHeaderItem?.title != presentation.configurationHeaderTitle {
+                        self.configurationHeaderItem?.title = presentation.configurationHeaderTitle
+                    }
                     if self.modelMenuItem?.title != presentation.modelRootTitle {
                         self.modelMenuItem?.title = presentation.modelRootTitle
                     }
                     self.updateLanguageSubmenuInPlace(using: presentation)
                     self.updateMicrophoneSubmenuInPlace(using: presentation)
                     self.updateModelSubmenu()
+                    self.updateSwitchAvailability()
                 } else {
                     self.rebuildMenu(using: presentation)
                 }
@@ -207,14 +215,22 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func updateMicrophoneSubmenuInPlace(using snapshot: MenuBarPresentation? = nil) {
         let presentation = snapshot ?? MenuBarPresentation.make(from: model)
-        if presentation.microphoneRootTitle == renderedMicrophoneRootTitle,
-           presentation.microphoneOptions == renderedMicrophoneOptions
-        {
+        if renderedMicrophoneRootTitle != presentation.microphoneRootTitle {
+            microphoneMenuItem?.title = presentation.microphoneRootTitle
+            renderedMicrophoneRootTitle = presentation.microphoneRootTitle
+        }
+        let options = presentation.microphoneOptions
+        guard let previous = renderedMicrophoneOptions, previous.count == options.count,
+              zip(previous, options).allSatisfy({ $0.id == $1.id && $0.selectable == $1.selectable }) else {
+            populateMicrophoneSubmenu(microphoneSubmenu, with: options)
             return
         }
-        microphoneMenuItem?.title = presentation.microphoneRootTitle
-        renderedMicrophoneRootTitle = presentation.microphoneRootTitle
-        populateMicrophoneSubmenu(microphoneSubmenu, with: presentation.microphoneOptions)
+        for (option, item) in zip(options, microphoneSubmenu.items) {
+            if item.title != option.title { item.title = option.title }
+            item.state = option.isSelected ? .on : .off
+            item.isEnabled = option.selectable && !model.isPTTPressed
+        }
+        renderedMicrophoneOptions = options
     }
 
     private func rebuildMenu(using snapshot: MenuBarPresentation? = nil) {
@@ -282,7 +298,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let configurationHeader = NSMenuItem.sectionHeader(title: "翻译配置")
+        let configurationHeader = NSMenuItem.sectionHeader(title: presentation.configurationHeaderTitle)
+        configurationHeaderItem = configurationHeader
         configurationHeader.identifier = MenuBarItemIdentifier.configurationHeader
         menu.addItem(configurationHeader)
 
@@ -295,6 +312,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(languageRootItem)
 
         updateModelSubmenu()
+        updateSwitchAvailability()
         let modelRoot = NSMenuItem(title: presentation.modelRootTitle, action: nil, keyEquivalent: "")
         modelRoot.image = menuSymbolImage("sparkles")
         modelRoot.identifier = MenuBarItemIdentifier.modelMenu
@@ -367,7 +385,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         for item in modelSubmenu.items {
             guard let option = item.representedObject as? TranslationModel else { continue }
             item.state = model.defaultModel == option ? .on : .off
-            item.isEnabled = !model.isPTTPressed
+        }
+    }
+
+    private func updateSwitchAvailability() {
+        for submenu in [modelSubmenu, languageSubmenu] {
+            for item in submenu.items where item.representedObject != nil {
+                item.isEnabled = !model.hotkeyHeld
+            }
         }
     }
 
@@ -384,39 +409,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         submenu.removeAllItems()
 
         for option in options {
-            switch option {
-            case let .systemDefault(isSelected):
-                let item = NSMenuItem(
-                    title: "跟随系统默认麦克风",
-                    action: #selector(handleSelectSystemDefaultMicrophone(_:)),
-                    keyEquivalent: ""
-                )
+            let item = NSMenuItem(title: option.title, action: nil, keyEquivalent: "")
+            item.state = option.isSelected ? .on : .off
+            item.isEnabled = option.selectable && !model.isPTTPressed
+            if option.selectable {
                 item.target = self
-                item.identifier = MenuBarItemIdentifier.microphoneSystemDefault
-                item.state = isSelected ? .on : .off
-                submenu.addItem(item)
-
-            case let .physical(name, isDefault, isSelected):
-                let item = NSMenuItem(
-                    title: isDefault ? "\(name)（默认）" : name,
-                    action: #selector(handleSelectPhysicalMicrophone(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = name
-                item.state = isSelected ? .on : .off
-                submenu.addItem(item)
-
-            case let .offline(name):
-                let item = NSMenuItem(
-                    title: "\(name)（离线）",
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                item.state = .on
-                item.isEnabled = false
-                submenu.addItem(item)
+                item.action = #selector(handleSelectMicrophone(_:))
+                item.representedObject = option.uid
+                if option.id.isEmpty { item.identifier = MenuBarItemIdentifier.microphoneSystemDefault }
             }
+            submenu.addItem(item)
         }
 
         submenu.addItem(.separator())
@@ -526,19 +528,13 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         handleOpenSettings(section: nil)
     }
 
-    @objc private func handleSelectSystemDefaultMicrophone(_ sender: Any?) {
-        model.setSelectedInputDevice(nil)
-        if isMenuOpen {
-            needsRebuildAfterMenuClose = true
-            updateMicrophoneSubmenuInPlace()
-        } else {
-            rebuildMenu()
+    @objc private func handleSelectMicrophone(_ sender: NSMenuItem) {
+        guard sender.isEnabled else { return }
+        if sender.identifier == MenuBarItemIdentifier.microphoneSystemDefault {
+            model.selectMicrophone(uid: nil)
+        } else if let uid = sender.representedObject as? String {
+            model.selectMicrophone(uid: uid)
         }
-    }
-
-    @objc private func handleSelectPhysicalMicrophone(_ sender: NSMenuItem) {
-        guard let deviceName = sender.representedObject as? String else { return }
-        model.setSelectedInputDevice(deviceName)
         if isMenuOpen {
             needsRebuildAfterMenuClose = true
             updateMicrophoneSubmenuInPlace()

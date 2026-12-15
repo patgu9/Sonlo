@@ -421,7 +421,7 @@ pub fn run_p0_4(
 }
 
 /// Tracks standby swaps after `goAway` during a long session and separately tests
-/// passthrough after an injected mid-turn disconnect.
+/// silence after an injected mid-turn disconnect.
 pub async fn run_p0_2(
     provider: AiProviderKind,
     target_lang: &str,
@@ -555,7 +555,9 @@ pub async fn run_p0_2(
         },
         Duration::from_secs(2),
     );
-    let mid_turn_hard_drop_passthrough = sm.state() == TransportState::PassthroughLive;
+    let mid_turn_hard_drop_muted = sm.state() == TransportState::OfflineMuted
+        && !sm.safety_gate().is_capture_open()
+        && sm.safety_gate().output_mode() == OutputGateMode::Silence;
 
     Ok(json!({
         "probe": "P0-2",
@@ -565,8 +567,8 @@ pub async fn run_p0_2(
         "resumption_handles_observed": resumption_handles_observed,
         "swaps_observed": swaps_observed,
         "disconnect_reasons": disconnect_reasons,
-        "mid_turn_hard_drop_passthrough": mid_turn_hard_drop_passthrough,
-        "passed": swaps_observed >= 1 && mid_turn_hard_drop_passthrough
+        "mid_turn_hard_drop_muted": mid_turn_hard_drop_muted,
+        "passed": swaps_observed >= 1 && mid_turn_hard_drop_muted
     }))
 }
 
@@ -988,7 +990,7 @@ pub async fn run_p0_6(mock_local: bool) -> Result<Value> {
         },
         Duration::from_millis(2005),
     );
-    let concurrent_lock_zero_leak = sm.state() == TransportState::PassthroughIdle
+    let concurrent_lock_zero_leak = sm.state() == TransportState::OfflineMuted
         && !sm.safety_gate().is_capture_open()
         && sm.safety_gate().output_mode() == OutputGateMode::Silence;
 

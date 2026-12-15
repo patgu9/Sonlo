@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import Observation
 import SwiftUI
@@ -8,6 +9,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var keyEditor: NSWindow?
 
     private let model: AppModel
+    private let sidebarFocusRequest = PassthroughSubject<SettingsSection?, Never>()
     private var requestedModel: TranslationModel = .livePrompt
     public let uiState = SettingsTransientState()
     private let activateApplication: @MainActor () -> Void
@@ -56,6 +58,11 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         activateApplication()
         targetWindow.makeKeyAndOrderFront(nil)
         targetWindow.orderFrontRegardless()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window?.isVisible == true else { return }
+            self.sidebarFocusRequest.send(self.model.selectedSection)
+        }
+        model.voicePage.setWindowVisible(true, model: model)
         return targetWindow
     }
 
@@ -102,7 +109,9 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             return existing
         }
 
-        let hostingView = NSHostingView(rootView: SettingsRootView(model: model) { [weak self] option in
+        let hostingView = NSHostingView(rootView: SettingsRootView(
+            model: model, sidebarFocusRequest: sidebarFocusRequest
+        ) { [weak self] option in
             self?.openAPIKeyWindow(for: option)
         })
         hostingView.safeAreaRegions = []
@@ -148,8 +157,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    public func windowDidMiniaturize(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        model.voicePage.setWindowVisible(false, model: model)
+    }
+
     public func windowDidDeminiaturize(_ notification: Notification) {
         guard let target = notification.object as? NSWindow, target === window else { return }
+        model.voicePage.setWindowVisible(true, model: model)
         model.refreshPermissionStatus()
         model.recheckAndRebindHotkey()
         scheduleDeviceRefresh()
@@ -159,6 +174,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let closing = notification.object as? NSWindow, closing === keyEditor {
             keyEditor = nil
         } else {
+            sidebarFocusRequest.send(nil)
+            model.voicePage.setWindowVisible(false, model: model)
             model.cancelHotkeyRecording()
             keyEditor?.close()
         }

@@ -104,6 +104,7 @@ pub enum DeviceQualificationError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualifiedDevices {
     pub physical_mics: Vec<AudioDeviceInfo>,
+    reliable_uids: HashSet<String>,
     pub default_input_error: Option<DeviceQualificationError>,
 }
 
@@ -145,12 +146,27 @@ fn contains_sonlo_recursive(
     false
 }
 
+impl QualifiedDevices {
+    pub fn uid_reliable(&self, uid: &str) -> bool {
+        self.reliable_uids.contains(uid)
+    }
+}
+
 /// Excludes Sonlo devices and any aggregate that contains one, even through nested aggregates.
 pub fn qualify_input_devices(
     devices: &[AudioDeviceInfo],
     manifest: &DeviceManifest,
 ) -> QualifiedDevices {
+    qualify_with_uid_support(devices, manifest, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn qualify_with_uid_support(
+    devices: &[AudioDeviceInfo],
+    manifest: &DeviceManifest,
+    stable_uids: bool,
+) -> QualifiedDevices {
     let mut physical_mics = Vec::new();
+    let mut reliable_uids = HashSet::new();
     let mut default_input_error = None;
 
     for dev in devices {
@@ -178,11 +194,18 @@ pub fn qualify_input_devices(
             }
         }
 
+        if stable_uids
+            && !dev.uid.trim().is_empty()
+            && devices.iter().filter(|other| other.uid == dev.uid).count() == 1
+        {
+            reliable_uids.insert(dev.uid.clone());
+        }
         physical_mics.push(dev.clone());
     }
 
     QualifiedDevices {
         physical_mics,
+        reliable_uids,
         default_input_error,
     }
 }

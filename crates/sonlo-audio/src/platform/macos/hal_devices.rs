@@ -83,7 +83,7 @@ fn get_cfstring_property(device_id: AudioDeviceID, selector: u32) -> Option<Stri
     result
 }
 
-fn get_device_uid(device_id: AudioDeviceID) -> Option<String> {
+pub(crate) fn get_device_uid(device_id: AudioDeviceID) -> Option<String> {
     get_cfstring_property(device_id, kAudioDevicePropertyDeviceUID)
 }
 
@@ -122,6 +122,15 @@ fn read_scalar_property<const N: usize>(
     (status == 0 && size as usize == N).then_some(value.0)
 }
 
+pub(super) fn is_alive(id: AudioDeviceID) -> bool {
+    read_scalar_property(
+        id,
+        coreaudio_sys::kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+    )
+    .is_some_and(|bytes| u32::from_ne_bytes(bytes) != 0)
+}
+
 fn get_default_device_id(selector: u32) -> Option<AudioDeviceID> {
     read_scalar_property(
         kAudioObjectSystemObject,
@@ -147,9 +156,7 @@ pub(crate) fn get_device_nominal_sample_rate(device_id: AudioDeviceID) -> Option
         kAudioDevicePropertyNominalSampleRate,
         kAudioObjectPropertyScopeGlobal,
     )?);
-    (8_000.0..=384_000.0)
-        .contains(&rate)
-        .then(|| rate.round() as u32)
+    ((8_000.0..=384_000.0).contains(&rate) && rate.fract() == 0.0).then_some(rate as u32)
 }
 
 pub(crate) fn translate_uid_to_audio_device_id(uid: &str) -> Option<AudioDeviceID> {
@@ -271,7 +278,7 @@ fn list_device_ids() -> Vec<AudioDeviceID> {
     ids
 }
 
-fn get_input_channel_count(device_id: AudioDeviceID) -> u32 {
+fn get_input_channel_count(device_id: AudioDeviceID) -> Option<u32> {
     const {
         assert!(std::mem::align_of::<AudioBufferList>() <= std::mem::align_of::<u64>());
     }
@@ -293,7 +300,7 @@ fn get_input_channel_count(device_id: AudioDeviceID) -> u32 {
         )
     };
     if status != 0 || (size as usize) < header_size {
-        return 0;
+        return None;
     }
     let alloc_bytes = (size as usize).max(std::mem::size_of::<AudioBufferList>());
     let words = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
@@ -313,15 +320,15 @@ fn get_input_channel_count(device_id: AudioDeviceID) -> u32 {
     };
     let returned = size as usize;
     if status != 0 || returned < header_size || returned > raw_bytes {
-        return 0;
+        return None;
     }
     let max_bufs = (returned - header_size) / std::mem::size_of::<AudioBuffer>();
     let abl_ptr = raw.as_ptr().cast::<AudioBufferList>();
     // SAFETY: `abl_ptr` is 8-byte aligned and points to `returned >= header_size` initialized
     // bytes; using raw pointer projection avoids creating `&AudioBufferList` over the flexible array.
     let num_bufs = unsafe { ptr::addr_of!((*abl_ptr).mNumberBuffers).read() } as usize;
-    if num_bufs == 0 || num_bufs > max_bufs {
-        return 0;
+    if num_bufs > max_bufs {
+        return None;
     }
     // SAFETY: `num_bufs <= max_bufs` guarantees `num_bufs` `AudioBuffer` elements lie strictly
     // inside the initialized `returned` byte range starting at `mBuffers`.
@@ -329,7 +336,9 @@ fn get_input_channel_count(device_id: AudioDeviceID) -> u32 {
         let bufs_ptr = ptr::addr_of!((*abl_ptr).mBuffers).cast::<AudioBuffer>();
         std::slice::from_raw_parts(bufs_ptr, num_bufs)
     };
-    buffers.iter().map(|b| b.mNumberChannels).sum()
+    buffers
+        .iter()
+        .try_fold(0u32, |sum, b| sum.checked_add(b.mNumberChannels))
 }
 
 fn is_aggregate_device(device_id: AudioDeviceID) -> bool {
@@ -425,33 +434,264 @@ fn get_aggregate_sub_device_uids(device_id: AudioDeviceID) -> Vec<String> {
     uids
 }
 
+fn push_input_device(
+    devices: &mut Vec<AudioDeviceInfo>,
+    uid: Option<String>,
+    name: String,
+    is_default_input: bool,
+    is_aggregate: bool,
+    sub_device_uids: Vec<String>,
+) {
+    devices.push(AudioDeviceInfo {
+        uid: uid.unwrap_or_default(),
+        name,
+        is_default_input,
+        is_aggregate,
+        sub_device_uids,
+    });
+}
+
 pub(crate) fn enumerate_input_devices() -> Vec<AudioDeviceInfo> {
     let default_input_id = get_default_device_id(kAudioHardwarePropertyDefaultInputDevice);
+    collect_inputs(
+        list_device_ids()
+            .into_iter()
+            .filter(|&id| is_alive(id))
+            .collect(),
+        default_input_id,
+        get_input_channel_count,
+        get_device_name,
+        get_device_uid,
+        |id| is_aggregate_device(id).then(|| get_aggregate_sub_device_uids(id)),
+    )
+}
+
+fn collect_inputs(
+    ids: Vec<AudioDeviceID>,
+    default_input_id: Option<AudioDeviceID>,
+    channels: impl Fn(AudioDeviceID) -> Option<u32>,
+    device_name: impl Fn(AudioDeviceID) -> Option<String>,
+    device_uid: impl Fn(AudioDeviceID) -> Option<String>,
+    aggregate_members: impl Fn(AudioDeviceID) -> Option<Vec<String>>,
+) -> Vec<AudioDeviceInfo> {
     let mut devices = Vec::new();
-
-    for dev_id in list_device_ids() {
-        if get_input_channel_count(dev_id) == 0 {
-            continue;
+    for dev_id in ids {
+        match channels(dev_id) {
+            None => return Vec::new(),
+            Some(0) => continue,
+            Some(_) => {}
         }
-        let Some(uid) = get_device_uid(dev_id) else {
-            continue;
+        let Some(name) = device_name(dev_id).filter(|name| !name.trim().is_empty()) else {
+            return Vec::new();
         };
-        let name = get_device_name(dev_id).unwrap_or_else(|| uid.clone());
+        let uid = device_uid(dev_id);
         let is_default_input = default_input_id == Some(dev_id);
-        let is_aggregate = is_aggregate_device(dev_id);
-        let sub_device_uids = if is_aggregate {
-            get_aggregate_sub_device_uids(dev_id)
-        } else {
-            Vec::new()
-        };
+        let members = aggregate_members(dev_id);
+        let is_aggregate = members.is_some();
+        let sub_device_uids = members.unwrap_or_default();
 
-        devices.push(AudioDeviceInfo {
+        push_input_device(
+            &mut devices,
             uid,
             name,
             is_default_input,
             is_aggregate,
             sub_device_uids,
-        });
+        );
     }
     devices
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct InputFormat {
+    pub(crate) rate: u32,
+    pub(crate) channels: u32,
+    flags: u32,
+    bits: u32,
+    bytes: u32,
+}
+
+impl InputFormat {
+    pub(crate) fn from_asbd(
+        asbd: &coreaudio_sys::AudioStreamBasicDescription,
+        nominal: u32,
+    ) -> Option<Self> {
+        use coreaudio_sys::{
+            kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM,
+        };
+        let channels = asbd.mChannelsPerFrame;
+        let flags = asbd.mFormatFlags;
+        let bits = asbd.mBitsPerChannel;
+        let bytes = asbd.mBytesPerFrame;
+        let packed_channels = if flags & kAudioFormatFlagIsNonInterleaved == 0 {
+            channels
+        } else {
+            1
+        };
+        if asbd.mFormatID != kAudioFormatLinearPCM
+            || !(8_000..=384_000).contains(&nominal)
+            || asbd.mSampleRate.to_bits() != f64::from(nominal).to_bits()
+            || channels == 0
+            || !(1..=64).contains(&bits)
+            || (flags & kAudioFormatFlagIsFloat != 0 && !matches!(bits, 32 | 64))
+            || bytes.checked_mul(8)? < bits.checked_mul(packed_channels)?
+            || asbd.mFramesPerPacket != 1
+            || asbd.mBytesPerPacket != bytes
+        {
+            return None;
+        }
+        Some(Self {
+            rate: nominal,
+            channels,
+            flags,
+            bits,
+            bytes,
+        })
+    }
+
+    pub(crate) fn matches_cpal(self, config: &cpal::SupportedStreamConfig) -> bool {
+        let float = self.flags & coreaudio_sys::kAudioFormatFlagIsFloat != 0;
+        self.rate == config.sample_rate().0
+            && self.channels == u32::from(config.channels())
+            && matches!(
+                (float, self.bits, config.sample_format()),
+                (true, 32, cpal::SampleFormat::F32) | (false, 16, cpal::SampleFormat::I16)
+            )
+    }
+}
+
+pub(crate) fn input_format(uid: &str) -> Option<InputFormat> {
+    let id = translate_uid_to_audio_device_id(uid)?;
+    let bytes = read_scalar_property::<
+        { std::mem::size_of::<coreaudio_sys::AudioStreamBasicDescription>() },
+    >(
+        id,
+        coreaudio_sys::kAudioDevicePropertyStreamFormat,
+        kAudioObjectPropertyScopeInput,
+    )?;
+    // SAFETY: HAL returned exactly one ASBD. Its fields are numeric and the byte array may be unaligned.
+    let asbd = unsafe {
+        bytes
+            .as_ptr()
+            .cast::<coreaudio_sys::AudioStreamBasicDescription>()
+            .read_unaligned()
+    };
+    InputFormat::from_asbd(&asbd, get_device_nominal_sample_rate(id)?)
+}
+
+#[cfg(test)]
+mod input_format_tests {
+    use super::*;
+    use coreaudio_sys::{
+        kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
+        AudioStreamBasicDescription,
+    };
+
+    /// [TC-AUD-080]
+    #[test]
+    fn input_format_hardware_layout_distinguishes_channels_and_representation() {
+        let mut desc = AudioStreamBasicDescription {
+            mSampleRate: 48_000.0,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mBytesPerFrame: 8,
+            mFramesPerPacket: 1,
+            mBytesPerPacket: 8,
+            mReserved: 0,
+        };
+        let stereo = InputFormat::from_asbd(&desc, 48_000).expect("valid stereo PCM");
+        assert_eq!(stereo.channels, 2);
+        assert!(InputFormat::from_asbd(&desc, 16_000).is_none());
+        desc.mChannelsPerFrame = 1;
+        desc.mBytesPerFrame = 4;
+        desc.mBytesPerPacket = 4;
+        let mono = InputFormat::from_asbd(&desc, 48_000).expect("valid mono");
+        assert_ne!(mono, stereo);
+        desc.mFormatFlags = kAudioFormatFlagIsPacked;
+        assert_ne!(
+            InputFormat::from_asbd(&desc, 48_000).expect("integer"),
+            mono
+        );
+        desc.mChannelsPerFrame = 0;
+        assert!(InputFormat::from_asbd(&desc, 48_000).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::qualify_input_devices;
+    use crate::manifest::load_device_manifest;
+
+    fn snapshot(channels: Option<u32>, name: Option<&str>) -> Vec<AudioDeviceInfo> {
+        collect_inputs(
+            vec![2, 1],
+            Some(2),
+            |id| if id == 1 { channels } else { Some(1) },
+            |id| if id == 1 { name } else { Some("USB") }.map(str::to_owned),
+            |id| Some(if id == 1 { "A" } else { "B" }.into()),
+            |_| None,
+        )
+    }
+
+    /// [TC-AUD-066] A missing stream configuration cannot establish name uniqueness.
+    #[test]
+    fn hal_uid_channel_failure_invalidates_snapshot_until_retry() {
+        assert!(snapshot(None, Some("USB")).is_empty());
+        let recovered = snapshot(Some(1), Some("USB"));
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().all(|mic| mic.name == "USB"));
+        let inputs = snapshot(Some(0), None);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].uid, "B");
+    }
+
+    /// [TC-AUD-066] An unreadable physical name must never become a migration candidate.
+    #[test]
+    fn hal_uid_name_failure_rejects_placeholder_and_surviving_peer() {
+        for name in [None, Some(""), Some("  ")] {
+            let inputs = snapshot(Some(1), name);
+            assert!(!inputs.iter().any(|mic| mic.name == "未命名麦克风"));
+            assert!(inputs.is_empty());
+        }
+        let recovered = snapshot(Some(1), Some(" USB "));
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[1].name, " USB ");
+    }
+
+    /// [TC-AUD-066] Missing identities must not hide namesakes or bypass loopback checks.
+    #[test]
+    fn hal_uid_missing_keeps_physical_namesakes_only() {
+        let manifest = load_device_manifest().expect("valid microphone fixture");
+        let mut raw = Vec::new();
+        for uid in [None, Some("B".to_owned())] {
+            push_input_device(&mut raw, uid, " USB ".into(), false, false, vec![]);
+        }
+        push_input_device(
+            &mut raw,
+            None,
+            manifest.visible_device_name.clone(),
+            false,
+            false,
+            vec![],
+        );
+        push_input_device(
+            &mut raw,
+            None,
+            "Loop".into(),
+            true,
+            true,
+            vec![manifest.main_device_uid.clone()],
+        );
+        let qualified = qualify_input_devices(&raw, &manifest);
+        let mics = &qualified.physical_mics;
+        assert_eq!(mics.len(), 2);
+        assert!(mics.iter().all(|mic| mic.name == " USB "));
+        assert!(mics[0].uid.is_empty() && !qualified.uid_reliable(&mics[0].uid));
+        assert!(mics[1].uid == "B" && qualified.uid_reliable(&mics[1].uid));
+        assert!(qualified.default_input_error.is_some());
+    }
 }

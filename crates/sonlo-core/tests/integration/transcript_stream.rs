@@ -11,7 +11,9 @@ use crate::common::{boot_to_ready, ready_model_config, ready_preflight};
 /// [TC-CORE-022]
 #[test]
 fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once() {
-    let mut sm = CoreStateMachine::new();
+    let mut sm = CoreStateMachine::with_offline_voice_policy(
+        sonlo_core::OfflineVoicePolicy::AllowOnFreshPress,
+    );
     let conn1 = boot_to_ready(&mut sm, Duration::from_secs(0));
 
     let _ = sm.on_ptt_down(Duration::from_secs(1)).unwrap();
@@ -100,6 +102,10 @@ fn clear_gen_watermark_blocks_resurrection_and_passthrough_marker_appends_once()
         },
         Duration::from_secs(2),
     );
+    assert_eq!(sm.state(), TransportState::PassthroughIdle);
+    assert!(sm.on_ptt_down(Duration::from_secs(2)).is_err());
+    sm.on_ptt_up(Duration::from_secs(2));
+    sm.on_ptt_down(Duration::from_secs(2)).unwrap();
     assert_eq!(sm.state(), TransportState::PassthroughLive);
     let _ = sm.handle_event(
         CoreEvent::PassthroughFirstNonZeroSample {

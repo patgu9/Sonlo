@@ -3,6 +3,9 @@ import Foundation
 
 @MainActor
 public final class AppCoordinator: NSObject, NSApplicationDelegate {
+    var meetingMonitor = MeetingCandidateMonitor()
+    private var meetingEntry: UInt64 = 0
+    private(set) var meetingPanel: NSPanel?
     public let model: AppModel
     public let settingsWindowController: SettingsWindowController
     public let menuBarController: MenuBarController
@@ -46,6 +49,47 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             activateApplication: activateApplication
         )
         super.init()
+        model.onMeetingPromptChange = { [weak self] id in
+            self?.showMeetingPrompt(id)
+        }
+    }
+
+    private func updateMeetingObservation(_ enabled: Bool) {
+        guard enabled else {
+            meetingMonitor.stop()
+            return
+        }
+        meetingMonitor.start { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .candidate:
+                meetingEntry += 1
+                model.handleMeetingEvent(.entered(meetingEntry))
+            case .inactive, .unknown:
+                model.handleMeetingEvent(.left(meetingEntry))
+            }
+        }
+    }
+
+    private func stopMeetingObservation() {
+        model.onMeetingPromptEnabledChange = nil
+        meetingMonitor.stop()
+    }
+
+    private func showMeetingPrompt(_ id: UInt64?) {
+        meetingPanel?.orderOut(nil)
+        meetingPanel = nil
+        guard let id else { return }
+        let panel = MeetingPromptPanel(
+            onIgnore: { [weak model] in model?.ignoreMeeting(id) },
+            onStart: { [weak self] in
+                guard let self, let section = model.confirmMeeting(id) else { return }
+                openSettings(section: section)
+            }
+        )
+        meetingPanel = panel
+        panel.center()
+        panel.orderFrontRegardless()
     }
 
     @discardableResult
@@ -158,6 +202,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleQuitMenuItem(_ sender: Any?) {
+        stopMeetingObservation()
         model.handleSystemSafetyEvent(.appWillTerminate)
         terminateApplication()
     }
@@ -168,7 +213,12 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         if installStatusItemOnLaunch {
             menuBarController.installStatusItem()
         }
+        model.onMeetingPromptEnabledChange = { [weak self] enabled in
+            self?.updateMeetingObservation(enabled)
+        }
+        updateMeetingObservation(model.meetingPromptEnabled)
         lifecycleMonitor.start { [weak self] event in
+            if event == .appWillTerminate { self?.stopMeetingObservation() }
             self?.model.handleSystemSafetyEvent(event)
         }
     }
@@ -179,6 +229,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        stopMeetingObservation()
         menuBarController.dismissMenu()
         model.handleSystemSafetyEvent(.appWillTerminate)
         lifecycleMonitor.stop()

@@ -5,7 +5,7 @@ import Testing
 @Suite("Settings Persistence & Secret Isolation")
 struct SettingsPersistenceTests {
     @MainActor
-    @Test func nonSecretSettingsPersistAcrossRestartsAndNeverStoreAPIKeyInDefaults() {
+    @Test func nonSecretSettingsPersistAcrossRestartsAndNeverStoreAPIKeyInDefaults() async {
         let ephemeral = EphemeralUserDefaults()
         defer { ephemeral.cleanup() }
 
@@ -31,7 +31,8 @@ struct SettingsPersistenceTests {
         #expect(first.hasAPIKey == false)
 
         first.setTargetLanguage("ja")
-        first.setSelectedInputDevice("USB Studio Mic")
+        await first.refreshDevices()
+        first.selectMicrophone(uid: "mic-2")
         first.setMonitorSpeakers(true)
         first.setHotkeyBinding(HotkeyBinding(keyCode: 49, carbonModifiers: 0x1000))
         first.saveAPIKey("AIzaSy-test-key-never-in-defaults")
@@ -64,24 +65,27 @@ struct SettingsPersistenceTests {
     }
 
     @MainActor
-    @Test func selectedInputDevicePreservesExactNameThroughReloadAndSessionStartAndClearsBlank() throws {
+    @Test func selectedInputDevicePreservesExactNameThroughReloadAndSessionStartAndResetsExplicitly() async throws {
         let ephemeral = EphemeralUserDefaults()
         defer { ephemeral.cleanup() }
 
         let settingsStore = UserDefaultsSettingsStore(userDefaults: ephemeral.defaults)
         let keychain = InMemoryKeychainStore(initialKey: "test-key")
         let mic = FakeMicrophonePermissionProvider(state: .authorized)
-
+        let engine = FakeEngineClient()
         let first = AppModel(
             settingsStore: settingsStore,
             keychainStore: keychain,
             microphonePermissionProvider: mic,
             hotkeyController: FakeHotkeyController(),
             hotkeyConflictChecker: FakeHotkeyConflictChecker(),
-            engineClient: FakeEngineClient()
+            engineClient: engine
         )
 
-        first.setSelectedInputDevice("USB Mic ")
+        let device = FfiAudioDevice(uid: " B ", name: "USB Mic ", isDefault: false, uidReliable: true)
+        engine.showInputs([device])
+        await first.refreshDevices()
+        first.selectMicrophone(uid: " B ")
         #expect(first.selectedInputDeviceName == "USB Mic ")
 
         let reloadedEngine = FakeEngineClient()
@@ -96,11 +100,17 @@ struct SettingsPersistenceTests {
 
         #expect(reloaded.selectedInputDeviceName == "USB Mic ")
         reloaded.startSession()
+        #expect(reloadedEngine.snapshotState().configs.isEmpty)
+        reloadedEngine.showInputs([device])
+        await reloaded.refreshDevices()
+        reloaded.startSession()
         let exactConfig = try #require(reloadedEngine.snapshotState().configs.last)
-        #expect(exactConfig.inputDevice == "USB Mic ")
+        #expect(exactConfig.inputDeviceUID == " B ")
         reloaded.stopSession()
 
-        reloaded.setSelectedInputDevice("   \t\n  ")
+        reloaded.selectMicrophone(uid: "   \t\n  ")
+        #expect(reloaded.selectedInputDeviceName == "USB Mic ")
+        reloaded.selectMicrophone(uid: nil)
         #expect(reloaded.selectedInputDeviceName == nil)
 
         let blankEngine = FakeEngineClient()
@@ -116,14 +126,114 @@ struct SettingsPersistenceTests {
         #expect(afterBlankReload.selectedInputDeviceName == nil)
         afterBlankReload.startSession()
         let defaultConfig = try #require(blankEngine.snapshotState().configs.last)
-        #expect(defaultConfig.inputDevice == nil)
+        #expect(defaultConfig.inputDeviceUID == nil)
         afterBlankReload.stopSession()
 
-        afterBlankReload.setSelectedInputDevice(" USB Mic ")
+        blankEngine.showInputs([FfiAudioDevice(uid: "C", name: " USB Mic ", isDefault: true, uidReliable: true)])
+        await afterBlankReload.refreshDevices()
+        afterBlankReload.selectMicrophone(uid: "C")
         #expect(afterBlankReload.selectedInputDeviceName == " USB Mic ")
-        afterBlankReload.setSelectedInputDevice("")
+        afterBlankReload.selectMicrophone(uid: nil)
         #expect(afterBlankReload.selectedInputDeviceName == nil)
         #expect(settingsStore.load().selectedInputDeviceName == nil)
+    }
+
+    @MainActor
+    @Test func microphoneUIDMigrationKeepsVoiceAndRequiresExplicitResolution() async throws {
+        let suite = EphemeralUserDefaults()
+        defer { suite.cleanup() }
+        let defaults = suite.defaults
+        let store = UserDefaultsSettingsStore(userDefaults: defaults)
+        let engine = FakeEngineClient()
+        let legacyKey = "sonlo.settings.selectedInputDeviceName"
+        let selectionKey = "sonlo.settings.inputDeviceSelection"
+        defaults.set(" USB ", forKey: legacyKey)
+        defaults.set(["live-prompt"], forKey: "sonlo.settings.enabledModels")
+        defaults.set("live-prompt", forKey: "sonlo.settings.defaultModel")
+        defaults.set(["live-prompt": "Kore"], forKey: "sonlo.settings.voices")
+        func launch() -> AppModel {
+            AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(initialKey: "test"),
+                     microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+                     hotkeyController: FakeHotkeyController(), hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+                     engineClient: engine)
+        }
+        let b = FfiAudioDevice(uid: " B ", name: " USB ", isDefault: false, uidReliable: true)
+        let a = FfiAudioDevice(uid: "A", name: " USB ", isDefault: true, uidReliable: true)
+        let model = launch()
+        #expect(model.geminiVoice?.name == "Kore")
+        engine.showInputs([FfiAudioDevice(uid: "A", name: "USB", isDefault: true, uidReliable: true)])
+        await model.refreshDevices()
+        #expect(store.load().inputDeviceSelection == .legacy(name: " USB "))
+        #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风： USB （离线）")
+        model.startSession()
+        #expect(engine.snapshotState().configs.isEmpty)
+        for invalid in [
+            FfiAudioDevice(uid: " B ", name: " USB ", isDefault: true),
+            FfiAudioDevice(uid: " ", name: " USB ", isDefault: true, uidReliable: true)
+        ] {
+            engine.showInputs([invalid])
+            await model.refreshDevices()
+            #expect(store.load().inputDeviceSelection == .legacy(name: " USB "))
+            #expect(MenuBarPresentation.make(from: model).microphoneRootTitle == "麦克风： USB （不可固定）")
+        }
+        engine.showInputs([b])
+        await model.refreshDevices()
+        #expect(store.load().inputDeviceSelection == .fixed(uid: " B ", name: " USB "))
+        #expect(store.load().geminiVoice?.name == "Kore")
+        model.startSession()
+        #expect(engine.snapshotState().configs.last?.inputDeviceUID == " B ")
+        model.stopSession()
+        model.setVoice(nil)
+        model.selectMicrophone(uid: nil)
+        #expect(defaults.string(forKey: legacyKey) == " USB ")
+        #expect(launch().inputDeviceSelection == .systemDefault)
+        #expect(launch().geminiVoice == nil)
+        #expect(defaults.dictionary(forKey: "sonlo.settings.voices")?["live-prompt"] as? String == "Kore")
+
+        defaults.removeObject(forKey: selectionKey)
+        let missing = FfiAudioDevice(uid: "", name: " USB ", isDefault: true, uidReliable: false)
+        let mixed = launch()
+        engine.showInputs([missing, b])
+        await mixed.refreshDevices()
+        #expect(store.load().inputDeviceSelection == .ambiguous(name: " USB "))
+        #expect(MenuBarPresentation.make(from: mixed).microphoneRootTitle == "麦克风： USB （请重新选择）")
+        #expect(MenuBarMicrophoneOption.rows(for: mixed).last?.title == " USB （请重新选择）")
+        mixed.startSession()
+        #expect(engine.snapshotState().configs.count == 1)
+        engine.showInputs([b])
+        let restored = launch()
+        await restored.refreshDevices()
+        #expect(restored.inputDeviceSelection == .ambiguous(name: " USB "))
+        #expect(MenuBarPresentation.make(from: restored).microphoneRootTitle == "麦克风： USB （请重新选择）")
+        restored.startSession()
+        #expect(engine.snapshotState().configs.count == 1)
+
+        defaults.removeObject(forKey: selectionKey)
+        let ambiguous = launch()
+        engine.showInputs([a, b])
+        await ambiguous.refreshDevices()
+        #expect(store.load().inputDeviceSelection == .ambiguous(name: " USB "))
+        engine.showInputs([b])
+        let reloaded = launch()
+        await reloaded.refreshDevices()
+        #expect(reloaded.inputDeviceSelection == .ambiguous(name: " USB "))
+        #expect(MenuBarPresentation.make(from: reloaded).microphoneRootTitle == "麦克风： USB （请重新选择）")
+        reloaded.startSession()
+        #expect(engine.snapshotState().configs.count == 1)
+        reloaded.selectMicrophone(uid: " B ")
+        reloaded.startSession()
+        #expect(engine.snapshotState().configs.count == 2)
+        reloaded.stopSession()
+        for data in [Data([0xff]), try JSONEncoder().encode(InputDeviceSelection.fixed(uid: " ", name: " USB "))] {
+            defaults.set(data, forKey: selectionKey)
+            let damaged = launch()
+            await damaged.refreshDevices()
+            #expect(damaged.inputDeviceSelection != .systemDefault)
+            damaged.startSession()
+            #expect(engine.snapshotState().configs.count == 2)
+            damaged.selectMicrophone(uid: nil)
+            #expect(launch().inputDeviceSelection == .systemDefault)
+        }
     }
 
     @MainActor

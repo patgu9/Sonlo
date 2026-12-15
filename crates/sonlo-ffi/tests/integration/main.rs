@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,12 @@ use sonlo_ffi::{
     FfiAppEvent, FfiError, FfiPlatform, FfiPreflightInput, FfiSessionConfig, NativeAppEngine,
     NativeEventSink,
 };
+use sonlo_ffi::{FfiDiagnostic, RuntimeCategory};
 
 struct RecordingSink {
+    turn: AtomicU64,
+    busy: AtomicBool,
+    diagnostics: Mutex<Vec<FfiDiagnostic>>,
     state: Mutex<Vec<FfiAppEvent>>,
     notify: Condvar,
 }
@@ -23,6 +27,9 @@ struct RecordingSink {
 impl RecordingSink {
     fn new() -> Self {
         Self {
+            turn: AtomicU64::new(0),
+            busy: AtomicBool::new(false),
+            diagnostics: Mutex::default(),
             state: Mutex::new(Vec::new()),
             notify: Condvar::new(),
         }
@@ -52,6 +59,26 @@ impl RecordingSink {
 }
 
 impl NativeEventSink for RecordingSink {
+    fn on_turn_started(&self, turn_gen: u64) {
+        self.turn.store(turn_gen, Ordering::Relaxed);
+    }
+
+    fn on_language_rejected(&self, busy: bool, reason: String) {
+        self.busy.store(busy, Ordering::Relaxed);
+        self.on_event(FfiAppEvent::Error { message: reason });
+    }
+
+    fn on_diagnostic(&self, diagnostic: FfiDiagnostic) {
+        assert!(!self
+            .events()
+            .iter()
+            .any(|event| matches!(event, FfiAppEvent::SessionStopped { .. })));
+        self.diagnostics
+            .lock()
+            .expect("sink mutex")
+            .push(diagnostic);
+    }
+
     fn on_event(&self, event: FfiAppEvent) {
         let mut guard = self.state.lock().expect("sink mutex");
         guard.push(event);
@@ -162,8 +189,6 @@ fn ffi_engine_evaluate_preflight_reports_missing_system_and_model_checks() {
     let engine = NativeAppEngine::new().expect("create NativeAppEngine");
     let expected_platform = if cfg!(target_os = "macos") {
         FfiPlatform::MacOs
-    } else if cfg!(target_os = "windows") {
-        FfiPlatform::Windows
     } else {
         FfiPlatform::Other
     };
@@ -201,7 +226,10 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
 
     let sink = Arc::new(RecordingSink::new());
     let cfg = FfiSessionConfig {
+        allow_offline_passthrough: false,
+        voice_name: None,
         pipeline: None,
+        backup_pipeline: None,
         system_prompt: None,
         terms_prompt: None,
         provider: "custom".into(),
@@ -209,6 +237,7 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         endpoint_url: Some(url),
         target_lang: "en".into(),
         source_lang: Some("zh-CN".into()),
+        input_device_uid: None,
         input_device: None,
         aec_mode: "auto".into(),
         monitor_speakers: false,
@@ -301,6 +330,14 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
         "timed out waiting for SessionStopped"
     );
 
+    assert!(matches!(
+        sink.diagnostics.lock().unwrap().as_slice(),
+        [FfiDiagnostic::AudioHealth {
+            dropped_frames: None,
+            render_errors: None,
+            ..
+        }]
+    ));
     let stopped = engine.state_snapshot();
     assert!(!stopped.is_running);
     assert_eq!(stopped.state, TransportState::Disconnected);
@@ -349,7 +386,10 @@ async fn spawn_rejecting_ws_server() -> String {
 
 fn mock_ffi_config(url: String) -> FfiSessionConfig {
     FfiSessionConfig {
+        allow_offline_passthrough: false,
+        voice_name: None,
         pipeline: None,
+        backup_pipeline: None,
         system_prompt: None,
         terms_prompt: None,
         provider: "custom".into(),
@@ -357,6 +397,7 @@ fn mock_ffi_config(url: String) -> FfiSessionConfig {
         endpoint_url: Some(url),
         target_lang: "en".into(),
         source_lang: Some("zh-CN".into()),
+        input_device_uid: None,
         input_device: None,
         aec_mode: "auto".into(),
         monitor_speakers: false,
@@ -412,6 +453,63 @@ async fn accept_ffi_setup(
     .await
     .expect("ready");
     (ws, payload["setup"].clone())
+}
+
+/// [TC-FFI-022] Live Translate preserves the voice and reports a busy turn without captions.
+#[tokio::test]
+async fn ffi_language_switch_preserves_voice_and_reports_busy_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let mut config = mock_ffi_config(format!(
+        "ws://{}/ws",
+        listener.local_addr().expect("address")
+    ));
+    config.pipeline = Some("live-translate".into());
+    config.model = None;
+    config.voice_name = Some("Novel".into());
+    let engine = NativeAppEngine::new().expect("engine");
+    let sink = Arc::new(RecordingSink::new());
+    engine
+        .start_session(config, Zeroizing::new("mock".into()), sink.clone())
+        .expect("start");
+    let (_first_ws, first) = accept_ffi_setup(&listener).await;
+    let timeout = Duration::from_secs(5);
+    assert!(sink.wait_for(timeout, |events| events
+        .iter()
+        .any(|e| matches!(e, FfiAppEvent::SessionReady { .. }))));
+    engine.set_target_language("ja").expect("switch");
+    let (_second_ws, second) = accept_ffi_setup(&listener).await;
+    assert!(sink.wait_for(timeout, |events| events.iter().any(
+        |e| matches!(e, FfiAppEvent::LanguageChanged { target_lang, ready: true } if target_lang == "ja")
+    )));
+    for setup in [&first, &second] {
+        assert_eq!(setup["model"], "models/gemini-4-live-translate");
+        assert_eq!(
+            setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+                ["voiceName"],
+            "Novel"
+        );
+    }
+    assert_eq!(
+        second["generationConfig"]["translationConfig"]["targetLanguageCode"],
+        "ja"
+    );
+    engine.ptt_down().expect("down");
+    assert!(
+        sink.wait_for(timeout, |events| events.iter().any(|e| matches!(
+            e,
+            FfiAppEvent::StateChanged {
+                state: TransportState::Translating,
+                ..
+            }
+        )))
+    );
+    engine.set_target_language("fr").expect("queue");
+    assert!(sink.wait_for(timeout, |events| events
+        .iter()
+        .any(|e| matches!(e, FfiAppEvent::Error { .. }))));
+    engine.stop_session().expect("stop");
+    assert!(sink.busy.load(Ordering::Relaxed));
+    assert_eq!(sink.turn.load(Ordering::Relaxed), 1);
 }
 
 /// [TC-FFI-010] Native language changes render the original custom prompt on a fresh socket.
@@ -498,6 +596,102 @@ async fn ffi_pipeline_explicit_options_reach_wire_setup() {
     );
 }
 
+/// [TC-FFI-019] Both model paths forward an explicit voice to the socket.
+#[tokio::test]
+async fn ffi_voice_selection_reaches_both_setups() {
+    for pipeline in ["live-prompt", "live-translate"] {
+        let mut expected = capture_ffi_setup(json!({"pipeline":pipeline})).await;
+        let generation = &mut expected["generationConfig"];
+        assert!(generation.get("speechConfig").is_none());
+        generation["speechConfig"] =
+            json!({"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Novel"}}});
+        let actual = capture_ffi_setup(json!({"pipeline":pipeline,"voice_name":"Novel"})).await;
+        assert_eq!(actual, expected);
+    }
+}
+
+/// [TC-FFI-020] Invalid voice names are rejected before creating a session.
+#[test]
+fn ffi_voice_invalid_selection_returns_invalid_config() {
+    let engine = NativeAppEngine::new().expect("engine");
+    for invalid in ["custom/token", "en-US-Kore", "", "kore"] {
+        let mut config = mock_ffi_config("ws://127.0.0.1:1/ws".into());
+        config.voice_name = Some(invalid.into());
+        let result = engine.start_session(
+            config,
+            Zeroizing::new("mock".into()),
+            Arc::new(RecordingSink::new()),
+        );
+        assert!(matches!(result, Err(FfiError::InvalidConfig(_))));
+    }
+}
+
+/// [TC-FFI-022] Reject ambiguous or cross-provider configurations synchronously.
+#[test]
+fn ffi_backup_invalid_selection_returns_invalid_config() {
+    for (provider, backup) in [
+        ("gemini", "live-prompt"),
+        ("gemini", ""),
+        ("gemini", "unknown"),
+        ("custom", "live-translate"),
+    ] {
+        let engine = NativeAppEngine::new().expect("engine");
+        let mut config = mock_ffi_config("ws://127.0.0.1:1/ws".into());
+        config.provider = provider.into();
+        config.backup_pipeline = Some(backup.into());
+        let result = engine.start_session(
+            config,
+            Zeroizing::new("mock".into()),
+            Arc::new(RecordingSink::new()),
+        );
+        assert!(matches!(result, Err(FfiError::InvalidConfig(_))));
+    }
+}
+
+/// [TC-FFI-023] Exercise the native thread through both setup requests.
+#[tokio::test]
+async fn ffi_backup_unavailable_switches_on_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let mut config = mock_ffi_config(format!("ws://{}/ws", listener.local_addr().expect("addr")));
+    config.provider = "gemini".into();
+    config.model = None;
+    config.voice_name = Some("Novel".into());
+    config.backup_pipeline = Some("live-translate".into());
+    let engine = NativeAppEngine::new().expect("engine");
+    let sink = Arc::new(RecordingSink::new());
+    engine
+        .start_session(config, Zeroizing::new("mock".into()), sink.clone())
+        .expect("start");
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("deadline")
+        .expect("first");
+    let mut ws = tokio_tungstenite::accept_async(stream)
+        .await
+        .expect("upgrade");
+    let msg = ws.next().await.expect("setup").expect("frame");
+    let first: Value = serde_json::from_str(msg.to_text().expect("text")).expect("json");
+    assert_eq!(first["setup"]["model"], "models/gemini-4-live");
+    ws.send(Message::Text(
+        json!({"error":{"status":"UNAVAILABLE","code":503}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("reject");
+    let (_second, setup) = accept_ffi_setup(&listener).await;
+    assert_eq!(setup["model"], "models/gemini-4-live-translate");
+    assert_eq!(
+        setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+            ["voiceName"],
+        "Novel"
+    );
+    assert!(sink.wait_for(Duration::from_secs(5), |events| events
+        .iter()
+        .any(|ev| matches!(ev, FfiAppEvent::SessionReady { .. }))));
+    engine.stop_session().expect("stop");
+}
+
 /// [TC-FFI-009] Reject invalid pipeline names before starting a session thread.
 #[test]
 fn ffi_pipeline_invalid_name_returns_invalid_config() {
@@ -523,6 +717,10 @@ struct RestartOnErrorStopSink {
 }
 
 impl NativeEventSink for RestartOnErrorStopSink {
+    fn on_diagnostic(&self, diagnostic: FfiDiagnostic) {
+        self.recording.on_diagnostic(diagnostic);
+    }
+
     fn on_event(&self, event: FfiAppEvent) {
         let is_stopped = matches!(event, FfiAppEvent::SessionStopped { .. });
         if is_stopped && !self.restarted.swap(true, Ordering::AcqRel) {
@@ -625,6 +823,10 @@ async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
         "timed out waiting for natural error exit events"
     );
 
+    assert_eq!(
+        *err_recording.diagnostics.lock().unwrap(),
+        [FfiDiagnostic::RuntimeError(RuntimeCategory::Ai)]
+    );
     let snap_on_stop = err_sink
         .snapshot_on_stop
         .lock()
@@ -735,7 +937,10 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
 #[test]
 fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {
+        allow_offline_passthrough: false,
+        voice_name: None,
         pipeline: None,
+        backup_pipeline: None,
         system_prompt: None,
         terms_prompt: None,
         provider: "custom".into(),
@@ -743,6 +948,7 @@ fn ffi_session_config_debug_redacts_endpoint_url_secret() {
         endpoint_url: Some("wss://proxy.example.invalid/ws?api_key=super-secret-token-9876".into()),
         target_lang: "en".into(),
         source_lang: Some("zh-CN".into()),
+        input_device_uid: None,
         input_device: None,
         aec_mode: "auto".into(),
         monitor_speakers: false,
@@ -771,4 +977,215 @@ fn ffi_session_config_debug_redacts_endpoint_url_secret() {
         rendered_none.contains("endpoint_url: None"),
         "FfiSessionConfig Debug should show None when endpoint_url is absent: {rendered_none}"
     );
+}
+
+/// [TC-FFI-020]
+#[test]
+fn offline_legacy_config_mutes_and_rejects_coercion() {
+    let mut wire = serde_json::to_value(mock_ffi_config("ws://127.0.0.1".into())).unwrap();
+    wire.as_object_mut()
+        .unwrap()
+        .remove("allow_offline_passthrough");
+    let cfg: FfiSessionConfig = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(cfg).unwrap()["allow_offline_passthrough"],
+        json!(false)
+    );
+    for value in [
+        json!(null),
+        json!("true"),
+        json!(1),
+        json!(true),
+        json!(false),
+    ] {
+        wire["allow_offline_passthrough"] = value.clone();
+        assert_eq!(
+            serde_json::from_value::<FfiSessionConfig>(wire.clone()).is_ok(),
+            value.is_boolean()
+        );
+    }
+}
+
+/// [TC-FFI-019]
+#[test]
+fn diagnostics_untrusted_report_selects_only_unsigned_counts() {
+    use sonlo_runtime::RuntimeError;
+
+    let aec = json!({"runtime_stats":{"dropped_frames":3,"render_errors":0,"text":"CANARY"}});
+    assert_eq!(
+        serde_json::to_value(FfiDiagnostic::audio_health(&aec, 2)).unwrap(),
+        json!({"audio_health":{"dropped_frames":3,"render_errors":0,"output_underruns":2}})
+    );
+    let invalid = json!({"runtime_stats":{"dropped_frames":-1,"render_errors":"4"}});
+    assert_eq!(
+        serde_json::to_value(FfiDiagnostic::audio_health(&invalid, 0)).unwrap(),
+        json!({"audio_health":{"dropped_frames":null,"render_errors":null,"output_underruns":0}})
+    );
+    for (err, expected) in [
+        (RuntimeError::Audio("CANARY".into()), "audio"),
+        (RuntimeError::Io(std::io::Error::other("CANARY")), "io"),
+        (RuntimeError::Config("CANARY".into()), "config"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(FfiDiagnostic::RuntimeError((&err).into())).unwrap(),
+            json!({"runtime_error":expected})
+        );
+    }
+}
+
+/// [TC-FFI-020]
+#[test]
+fn diagnostics_debug_omits_untrusted_fields() {
+    let mut config = mock_ffi_config("CANARY".into());
+    config.input_device = Some("CANARY".into());
+    config.voice_name = Some("CANARY".into());
+    config.model = Some("CANARY".into());
+    let error = FfiError::Audio("CANARY".into());
+    let event = FfiAppEvent::ConnectionStatus {
+        degraded: true,
+        message: "CANARY".into(),
+    };
+    assert!(!format!("{config:?}{error:?}{event:?}").contains("CANARY"));
+}
+
+/// [TC-FFI-025]
+#[test]
+fn ffi_uid_selection_rejects_conflicting_modes() {
+    use sonlo_audio::capture::MicSelector;
+    let mut config = mock_ffi_config("ws://localhost".into());
+    assert_eq!(
+        config.mic_selector().expect("valid microphone fixture"),
+        MicSelector::SystemDefault
+    );
+    config.input_device = Some(" USB ".into());
+    assert_eq!(
+        config.mic_selector().expect("valid microphone fixture"),
+        MicSelector::ExactName(" USB ".into())
+    );
+    let engine = NativeAppEngine::new().expect("valid microphone fixture");
+    for (uid, name) in [("B", Some("USB")), ("  ", None)] {
+        config.input_device_uid = Some(uid.into());
+        config.input_device = name.map(String::from);
+        assert!(matches!(
+            engine.start_session(
+                config.clone(),
+                Zeroizing::new("test".into()),
+                Arc::new(RecordingSink::new())
+            ),
+            Err(FfiError::InvalidConfig(_))
+        ));
+    }
+    config.input_device_uid = Some(" B ".into());
+    assert_eq!(
+        config.mic_selector().expect("valid microphone fixture"),
+        MicSelector::ExactUid(" B ".into())
+    );
+}
+
+/// [TC-FFI-021] Polling and native events agree across launches and stops.
+#[tokio::test]
+async fn ffi_session_ready_reports_only_applied_configuration() {
+    let engine = NativeAppEngine::new().expect("engine");
+    for (pipeline, voice, expected_pipeline, model) in [
+        (None, None, "live-prompt", "models/gemini-4-live"),
+        (
+            Some("live-translate"),
+            Some("Kore"),
+            "live-translate",
+            "models/gemini-4-live-translate",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let mut cfg = mock_ffi_config(format!(
+            "ws://{}/ws",
+            listener.local_addr().expect("address")
+        ));
+        cfg.pipeline = pipeline.map(String::from);
+        cfg.voice_name = voice.map(String::from);
+        cfg.input_device = Some(" ignored selector ".into());
+        cfg.model = None;
+        let sink = Arc::new(RecordingSink::new());
+        engine
+            .start_session(cfg, Zeroizing::new("mock".into()), sink.clone())
+            .expect("start");
+        let (_socket, _) = accept_ffi_setup(&listener).await;
+        assert!(sink.wait_for(Duration::from_secs(5), |events| events
+            .iter()
+            .any(|ev| matches!(ev, FfiAppEvent::SessionReady { .. }))));
+        let event = sink
+            .events()
+            .into_iter()
+            .find(|ev| matches!(ev, FfiAppEvent::SessionReady { .. }))
+            .expect("ready");
+        let expected = json!({"pipeline": expected_pipeline, "model_id":model, "input_device":null, "monitor_speakers":false, "voice_name":voice});
+        let snap = engine.state_snapshot();
+        assert!(!format!("{event:?}{snap:?}").contains("Kore"));
+        assert_eq!(
+            serde_json::to_value(event).expect("event")["SessionReady"]["confirmed"],
+            expected
+        );
+        let poll = serde_json::to_value(snap).expect("snapshot");
+        assert_eq!(poll["confirmed"], expected);
+        assert_eq!(poll["degraded"], false);
+        engine.stop_session().expect("stop");
+        let stopped = serde_json::to_value(engine.state_snapshot()).expect("stopped");
+        assert_eq!(stopped.get("confirmed"), Some(&Value::Null));
+        assert_eq!(stopped["degraded"], false);
+    }
+}
+
+fn device_snapshot_json(platform: &str, aec: &str) -> Value {
+    json!({
+        "platform": platform,
+        "physical_mics": [],
+        "virtual_mic_ready": false,
+        "default_mic_loopback": false,
+        "output_route": "unknown",
+        "aec_capability": aec,
+    })
+}
+
+/// [TC-FFI-021]
+#[test]
+fn device_snapshot_platform_values_round_trip() {
+    use sonlo_audio::platform::PlatformAecCapability;
+
+    for (platform, aec, expected_platform, expected_aec) in [
+        (
+            "mac_os",
+            "mac_os_voice_processing_io",
+            FfiPlatform::MacOs,
+            PlatformAecCapability::MacOsVoiceProcessingIo,
+        ),
+        (
+            "other",
+            "none",
+            FfiPlatform::Other,
+            PlatformAecCapability::None,
+        ),
+    ] {
+        let value = device_snapshot_json(platform, aec);
+        let snapshot: sonlo_ffi::FfiDeviceSnapshot =
+            serde_json::from_value(value.clone()).expect("valid snapshot");
+        assert_eq!(snapshot.platform, expected_platform);
+        assert_eq!(snapshot.aec_capability, expected_aec);
+        assert_eq!(
+            serde_json::to_value(snapshot).expect("serialize snapshot"),
+            value
+        );
+    }
+}
+
+/// [TC-FFI-022]
+#[test]
+fn device_snapshot_platform_rejects_unknown_host() {
+    let value = device_snapshot_json("future_host", "none");
+    assert!(serde_json::from_value::<sonlo_ffi::FfiDeviceSnapshot>(value).is_err());
+}
+
+/// [TC-FFI-023]
+#[test]
+fn device_snapshot_platform_rejects_unknown_aec() {
+    let value = device_snapshot_json("other", "future_aec");
+    assert!(serde_json::from_value::<sonlo_ffi::FfiDeviceSnapshot>(value).is_err());
 }

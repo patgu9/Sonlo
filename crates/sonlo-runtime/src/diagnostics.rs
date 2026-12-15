@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use sonlo_audio::capture::{AecConfig, CaptureTelemetry, PhysicalMicCapture};
+use sonlo_audio::capture::{AecConfig, CaptureRuntimeStats, CaptureTelemetry, PhysicalMicCapture};
 use sonlo_audio::devices::{inspect_default_output_device, OutputRouteKind};
 
 /// Formats a human-readable AEC status line for startup diagnostics.
@@ -41,9 +41,16 @@ pub fn format_aec_status_line(
         };
         format!("Apple VoiceProcessingIO 硬件 AEC 已开启，AGC {agc}，{ducking}，支持外放免耳机")
     } else if let Some(reason) = &telemetry.fallback_reason {
-        format!("VoiceProcessingIO 已回退到 cpal：{reason}")
+        format!(
+            "VoiceProcessingIO 已回退到 {}：{reason}",
+            telemetry.active_backend.as_str()
+        )
     } else {
-        format!("cpal（{}）", telemetry.plan_reason)
+        format!(
+            "{}（{}）",
+            telemetry.active_backend.as_str(),
+            telemetry.plan_reason
+        )
     }
 }
 
@@ -63,8 +70,14 @@ pub fn speaker_echo_advisory(
 
 /// Captures structured AEC diagnostics for session completion reports.
 pub fn capture_aec_report(capture: Option<&PhysicalMicCapture>, config: AecConfig) -> Value {
-    if let Some(capture) = capture {
-        let telemetry = capture.telemetry();
+    capture_report(capture.map(|c| (c.telemetry(), c.stats())), config)
+}
+
+pub(crate) fn capture_report(
+    capture: Option<(&CaptureTelemetry, CaptureRuntimeStats)>,
+    config: AecConfig,
+) -> Value {
+    if let Some((telemetry, stats)) = capture {
         return json!({
             "requested_mode": telemetry.requested_mode,
             "active_backend": telemetry.active_backend,
@@ -77,7 +90,7 @@ pub fn capture_aec_report(capture: Option<&PhysicalMicCapture>, config: AecConfi
             "output_route": telemetry.output_route,
             "plan_reason": telemetry.plan_reason,
             "fallback_reason": telemetry.fallback_reason,
-            "runtime_stats": capture.stats(),
+            "runtime_stats": stats,
         });
     }
 
@@ -123,6 +136,19 @@ mod tests {
             plan_reason: "AEC enabled".into(),
             fallback_reason: None,
             bluetooth_mic_warning: false,
+        }
+    }
+
+    /// [TC-RT-L0-060]
+    #[test]
+    fn capture_uid_diagnostics_report_actual_backend() {
+        let mut telemetry = vpio_telemetry(OutputRouteKind::Headphones);
+        telemetry.active_backend = CaptureBackendKind::AuHal;
+        telemetry.aec_enabled = false;
+        for reason in [None, Some("missing".into())] {
+            telemetry.fallback_reason = reason;
+            let line = format_aec_status_line(AecConfig::default(), Some(&telemetry), false, false);
+            assert!(line.contains("au_hal") && !line.contains("cpal"));
         }
     }
 

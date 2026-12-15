@@ -32,17 +32,25 @@ struct UILifecycleTests {
         }
         focusWindow()
 
+        let rows = SettingsSection.allCases.enumerated().map { index, section in
+            (section, NSPoint(x: 65, y: host.bounds.height - 70 - CGFloat(index) * 40))
+        }
         func focusedFrame() throws -> NSRect {
-            let focused = try #require(window.firstResponder as? NSView)
+            let focused = try #require(window.firstResponder as? NSView,
+                                       "Expected a sidebar responder. Check SettingsWindowController.openSettings and SettingsRootView.")
             return focused.convert(focused.bounds, to: nil)
         }
+        func focusedRows(_ frame: NSRect) -> [SettingsSection] {
+            rows.filter { frame.contains($0.1) }.map { $0.0 }
+        }
+        func requireFocus(_ section: SettingsSection) throws {
+            let actual = focusedRows(try focusedFrame())
+            try #require(actual == [section],
+                         "Expected focus only on \(section). Check SettingsWindowController.openSettings and SettingsRootView.")
+        }
+        try requireFocus(.general)
 
-        let general = NSPoint(x: 65, y: host.bounds.height - 70)
-        let audio = NSPoint(x: general.x, y: general.y - 40)
-        let apiKey = NSPoint(x: audio.x, y: audio.y - 40)
-        try #require(try focusedFrame().contains(general))
-
-        for (section, point) in [(SettingsSection.audio, audio), (.apiKey, apiKey)] {
+        for (section, point) in rows where section == .audio || section == .apiKey {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 let event = try #require(NSEvent.mouseEvent(
                     with: type, location: point, modifierFlags: [],
@@ -55,17 +63,18 @@ struct UILifecycleTests {
             await Task.yield()
             window.display()
             #expect(model.selectedSection == section)
-            let frame = try focusedFrame()
-            #expect(frame.contains(point))
+            try requireFocus(section)
         }
 
         window.selectPreviousKeyView(nil)
         window.display()
         let previous = try focusedFrame()
         if #available(macOS 26.0, *) {
-            #expect(previous.contains(audio))
+            try requireFocus(.audio)
         } else {
-            #expect(!previous.contains(apiKey))
+            let traversed = focusedRows(previous)
+            #expect(traversed.count <= 1 && !traversed.contains(.apiKey),
+                    "Expected reverse Tab to leave API Key without focusing a parent. Check SettingsRootView.")
         }
         #expect(model.selectedSection == .apiKey)
         await model.refreshDevices()
@@ -73,17 +82,17 @@ struct UILifecycleTests {
         #expect(try focusedFrame() == previous)
         #expect(controller.openSettings() === window)
         await layout(window)
-        #expect(try focusedFrame().contains(apiKey))
+        try requireFocus(.apiKey)
 
         let voice = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
         controller.openSettings(section: voice)
         await layout(window)
-        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
+        try requireFocus(voice)
         window.close()
         #expect(controller.openSettings() === window)
         await layout(window)
         #expect(model.selectedSection == voice)
-        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
+        try requireFocus(voice)
     }
 
     @MainActor

@@ -9,7 +9,7 @@
 | --- | --- |
 | Pass Rust formatting, host Clippy (`-D warnings`, default & `--no-default-features`), rustdoc, shell/Python lint (including `apps/macos/build.sh`), macOS Swift build with `-warnings-as-errors`, GPL-3.0-only license compliance, and architecture checks. | `./scripts/lint.sh` |
 | Pass locked workspace tests (`L0`–`L2`, excluding `#[ignore]` live tests) with default features and with `--no-default-features`. | `cargo test --workspace --locked`, `cargo test --workspace --no-default-features --locked` |
-| Pass offline macOS tests and verify the packaged app. | `swift test --package-path apps/macos --scratch-path target/swift-macos`, `./apps/macos/build.sh --smoke-only` |
+| Pass offline macOS tests and verify the packaged app. | `swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel`, `./apps/macos/build.sh --smoke-only` |
 | Keep workspace crates unified under `GPL-3.0-only` with GPLv3-compatible dependencies and keep drivers isolated under `drivers/macos-blackhole/`. | `./scripts/verify-licenses.sh`, `python3 scripts/check-architecture.py --check metadata` |
 | Keep 6-crate dependencies strictly one-way (`sonlo-core` → `sonlo-audio`/`sonlo-ai` → `sonlo-runtime` → `sonlo-ffi`/`sonlo-cli`), inherit `[lints] workspace = true`, and `#![forbid(unsafe_code)]` in `sonlo-core`, `sonlo-ai`, `sonlo-runtime`, and `sonlo-ffi`. | `python3 scripts/check-architecture.py --check metadata` |
 | Define `AudioBackend` and `RealtimeTranslator` only in `crates/sonlo-core/src/traits.rs`, emit `"speechConfig"` only for an explicit prebuilt voice on Gemini Live or Gemini Live Translate, pass API keys as `Zeroizing<String>`/`&str`, and enforce synchronous `SessionCommand::ScreenLock` release & mute before teardown in `crates/sonlo-runtime/src/session.rs`. | `python3 scripts/check-architecture.py --check traits` |
@@ -22,4 +22,6 @@
 | Use the bundled helper, staged and signed packaging, silent launch and permission checks, safe menu updates and macOS 14 SwiftUI APIs. | `python3 scripts/check-architecture.py --check macos_safety` |
 | Follow test pyramid hygiene (`/// [TC-...]`, behavioral `<subject>_<scenario>_<outcome>` names, `#[ignore]` only on `e2e_live`, `Drop` temp-dir guards, scoped tracing subscribers). | `python3 scripts/check-architecture.py --check test_hygiene` |
 | Inspect audio helpers, cross-thread FFI lifecycles (`NativeAppEngine`), and non-struct secret holders for indirect violations that static checks cannot detect. | judgment call |
-| Check live windows for `NSWindow.minSize` after first layout, sidebar focus sync, open-submenu item identity and wrapping at the 700 pt minimum width. | judgment call |
+| Preserve minimum sizes after layout, unique sidebar focus and open microphone submenu item identity. | `settingsWindowKeepsSizesAfterLayoutAcrossSections`, `settingsSidebarClickMovesFocusFromGeneral`, `menuBarOpenPreservesMicrophoneSubmenuItemIdentityOnUnrelatedStateChanges` |
+| At 700 pt, keep the Fn hint on one line, model controls aligned and meeting preferences usable. | `fnPermissionHintKeepsRecorderAlignedAtMinimumWidth`, `sharedVoiceModelLayoutAndKeyReplacement`, `MeetingPreferenceEntryAtMinimumWidth` |
+| Inspect wrapping at 700 pt for labels outside these tests. | judgment call |

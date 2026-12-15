@@ -46,6 +46,30 @@ jobs:
         run: cargo test --workspace --no-default-features --locked
 
       - name: Run macOS Swift offline test suite
+        timeout-minutes: 4
         run: |
           defaults write NSGlobalDomain AppleKeyboardUIMode -int 2
-          swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel
+          export SWIFT_STATUS="$RUNNER_TEMP/swift-test.status"
+          echo 1 > "$SWIFT_STATUS"
+          script -q /dev/null bash -c '
+            swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel
+            echo $? > "$SWIFT_STATUS"
+          ' &
+          runner=$!
+          for ((i = 0; i < 120; i++)); do
+            if ! kill -0 "$runner" 2>/dev/null; then
+              wait "$runner"
+              exit "$(cat "$SWIFT_STATUS")"
+            fi
+            sleep 1
+          done
+
+          echo "::error::Swift tests exceeded 120 seconds"
+          if pid=$(pgrep -nf '[s]wiftpm-testing'); then
+            report="$RUNNER_TEMP/swift-test.sample"
+            perl -e 'alarm 20; exec @ARGV' sample "$pid" 3 -file "$report" || true
+            sed -n '/Call graph:/,$p' "$report" | head -150 || true
+            kill "$pid" || true
+          fi
+          kill "$runner" || true
+          exit 1

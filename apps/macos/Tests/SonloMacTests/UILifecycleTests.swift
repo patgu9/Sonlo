@@ -2546,6 +2546,75 @@ extension UILifecycleTests {
         #expect(reload().defaultModel == .livePrompt)
     }
 
+    @MainActor private static var clickNumber = 0
+
+    @MainActor
+    private static func takeRelease(for down: NSEvent, until deadline: Date) -> NSEvent? {
+        guard let up = NSApp.nextEvent(
+            matching: .leftMouseUp, until: deadline, inMode: .eventTracking, dequeue: false
+        ), up.windowNumber == down.windowNumber, up.eventNumber == down.eventNumber else { return nil }
+        return NSApp.nextEvent(
+            matching: .leftMouseUp, until: .distantPast, inMode: .eventTracking, dequeue: true
+        )
+    }
+
+    @MainActor
+    private func clickControl(in window: NSWindow, frame: NSRect) throws {
+        let root = try #require(window.contentView)
+        let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
+        try #require(root.bounds.contains(point))
+        Self.clickNumber += 1
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                eventNumber: Self.clickNumber, clickCount: 1, pressure: 1
+            ))
+        }
+        let down = try event(.leftMouseDown)
+        // Native controls can track the mouse synchronously inside sendEvent.
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        window.sendEvent(down)
+        if let up = Self.takeRelease(for: down, until: .distantPast) {
+            window.sendEvent(up)
+        }
+    }
+
+    @MainActor
+    @Test func clickMakesReleaseAvailableDuringMouseDown() throws {
+        final class Receiver: NSView {
+            var trackedRelease = false
+            var deliveredReleases = 0
+
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+            override func mouseDown(with event: NSEvent) {
+                guard !trackedRelease else { return }
+                trackedRelease = UILifecycleTests.takeRelease(
+                    for: event, until: Date(timeIntervalSinceNow: 0.1)
+                ) != nil
+            }
+
+            override func mouseUp(with event: NSEvent) { deliveredReleases += 1 }
+        }
+
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 80, height: 40),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let root = try #require(window.contentView)
+        let receiver = Receiver(frame: root.bounds)
+        root.addSubview(receiver)
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        try clickControl(in: window, frame: receiver.frame)
+        #expect(receiver.trackedRelease)
+        #expect(receiver.deliveredReleases == 0)
+        try clickControl(in: window, frame: receiver.frame)
+        #expect(receiver.deliveredReleases == 1)
+    }
+
     @MainActor
     @Test func MeetingPreferenceEntryAtMinimumWidth() async throws {
         let (model, suite, engine, _, _) = makeIsolatedModel()
@@ -2562,17 +2631,7 @@ extension UILifecycleTests {
         func click(_ name: String) throws {
             let frame = try #require(measured.bounds[name])
             #expect(root.bounds.contains(frame) && frame.width > 0)
-            let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
-            try #require(root.bounds.contains(point))
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try #require(NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil,
-                    eventNumber: 1, clickCount: 1, pressure: 1
-                ))
-                window.sendEvent(event)
-            }
+            try clickControl(in: window, frame: frame)
         }
         try click("会议偏好")
         await layout(window)
@@ -2623,17 +2682,7 @@ extension UILifecycleTests {
         try #require(bottom > top)
         func click(_ name: String) throws {
             let frame = try #require(measured.bounds[name])
-            let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
-            try #require(root.bounds.contains(point))
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try #require(NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil,
-                    eventNumber: 1, clickCount: 1, pressure: 1
-                ))
-                window.sendEvent(event)
-            }
+            try clickControl(in: window, frame: frame)
         }
         try click("试听 Zephyr")
         await layout(window)

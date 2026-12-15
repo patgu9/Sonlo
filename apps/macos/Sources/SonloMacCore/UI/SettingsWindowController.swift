@@ -58,7 +58,10 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         activateApplication()
         targetWindow.makeKeyAndOrderFront(nil)
         targetWindow.orderFrontRegardless()
-        sidebarFocusRequest.send(model.selectedSection)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window?.isVisible == true else { return }
+            self.sidebarFocusRequest.send(self.model.selectedSection)
+        }
         model.voicePage.setWindowVisible(true, model: model)
         return targetWindow
     }

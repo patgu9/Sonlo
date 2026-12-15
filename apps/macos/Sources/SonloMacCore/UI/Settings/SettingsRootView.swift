@@ -1,7 +1,9 @@
+import Combine
 import SwiftUI
 
 struct SettingsRootView: View {
     let model: AppModel
+    var sidebarFocusRequest = PassthroughSubject<SettingsSection?, Never>()
     let openAPIKeyWindow: (TranslationModel) -> Void
     @FocusState private var focusedSection: SettingsSection?
 
@@ -83,6 +85,9 @@ struct SettingsRootView: View {
         .padding(.bottom, 10)
         .frame(width: SonloDesignTokens.sidebarWidth)
         .background(.regularMaterial)
+        .onReceive(sidebarFocusRequest) { section in
+            focusedSection = section
+        }
         .onChange(of: model.selectedSection, initial: true) { _, section in
             focusedSection = section
         }

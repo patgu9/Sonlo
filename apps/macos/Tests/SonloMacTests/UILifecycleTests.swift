@@ -576,22 +576,9 @@ struct UILifecycleTests {
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = host
 
-        var visited = Set<ObjectIdentifier>()
-        var frames = [String: NSRect]()
-        func collectText(in element: any NSAccessibilityProtocol) {
-            guard visited.insert(ObjectIdentifier(element)).inserted else { return }
-            if let text = element.accessibilityValue() as? String ?? element.accessibilityLabel()
-                ?? element.accessibilityTitle() {
-                frames[text] = element.accessibilityFrame()
-            }
-            for child in (element as? NSView)?.subviews ?? [] { collectText(in: child) }
-            for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
-                collectText(in: child)
-            }
-        }
-
         let guidance = "会议麦克风未知。请在会议应用的音频设置中核对麦克风。发送译音请选择「Sonlo Virtual Mic」。"
-        for (ready, status) in [(nil, "待检测"), (false, "未就绪"), (true, "已就绪")] as [(Bool?, String)] {
+        let states: [(Bool?, String)] = [(nil, "待检测"), (false, "未就绪"), (true, "已就绪")]
+        for (ready, status) in states {
             if let ready {
                 engine.devicesResult = .success(FfiDeviceSnapshot(
                     platform: .macOs, physicalMics: [], virtualMicReady: ready, defaultMicLoopback: false,
@@ -599,13 +586,19 @@ struct UILifecycleTests {
                 ))
                 await model.refreshDevices()
             }
-            window.display()
+            await layout(window)
             try #require(host.bounds.width == 700)
-            visited.removeAll()
-            frames.removeAll()
-            collectText(in: host)
+            var frames = controls(window)
+            for (label, frame) in frames where label.hasPrefix("Sonlo Virtual Mic") {
+                let fields = label.components(separatedBy: CharacterSet(charactersIn: ",，:：\n"))
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                guard fields.first == "Sonlo Virtual Mic" else { continue }
+                for (_, text) in states where fields.contains(text) {
+                    frames[text] = frame
+                }
+            }
             #expect(frames[status] != nil, "缺少虚拟麦克风状态「\(status)」")
-            for other in ["待检测", "未就绪", "已就绪"] where other != status {
+            for (_, other) in states where other != status {
                 #expect(frames[other] == nil)
             }
             let hint = frames[guidance] ?? .zero
@@ -2134,15 +2127,15 @@ extension UILifecycleTests {
     }
 
     @MainActor
-    private func controls(_ window: NSWindow, _ measured: ControlFrames) -> [String: NSRect] {
-        var frames = measured.bounds
+    private func controls(_ window: NSWindow, _ measured: ControlFrames? = nil) -> [String: NSRect] {
+        var frames = measured?.bounds ?? [:]
         var visited = Set<ObjectIdentifier>()
         func collect(_ element: any NSAccessibilityProtocol) {
             guard visited.insert(ObjectIdentifier(element)).inserted else { return }
             let frame = element.accessibilityFrame()
             if frame.width > 0 {
                 for name in [element.accessibilityLabel(), element.accessibilityTitle(),
-                             element.accessibilityValue() as? String].compactMap({ $0 }) {
+                             element.accessibilityValue() as? String].compactMap({ $0 }) where !name.isEmpty {
                     if frames[name] == nil { frames[name] = frame }
                 }
             }

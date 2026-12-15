@@ -145,10 +145,13 @@ struct AudioSettingsView: View {
                                 : "exclamationmark.triangle.fill"
                         )
                         .foregroundStyle(model.virtualMicReady ? .green : .orange)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(virtualMicStatusText))
 
                         Button("刷新检测", action: refreshDevices)
                             .disabled(model.isRefreshingDevices)
                     }
+                    .accessibilityElement(children: .contain)
                 }
 
                 Text("会议麦克风未知。请在会议应用的音频设置中核对麦克风。发送译音请选择「Sonlo Virtual Mic」。")

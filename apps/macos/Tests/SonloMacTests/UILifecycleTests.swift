@@ -17,6 +17,11 @@ struct UILifecycleTests {
     }
 
     @MainActor
+    private final class SidebarFocus {
+        var rows: [SettingsSection] = []
+    }
+
+    @MainActor
     @Test func settingsSidebarClickMovesFocusFromGeneral() async throws {
         let (model, ephemeral, _, _, _) = makeIsolatedModel()
         model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data("{}".utf8) })
@@ -24,66 +29,75 @@ struct UILifecycleTests {
         let controller = SettingsWindowController(model: model, activateApplication: {})
         let window = controller.openSettings(section: .general)
         defer { window.close() }
-        let host = try #require(window.contentView)
-        func focusWindow() {
-            window.makeKeyAndOrderFront(nil)
-            window.display()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        let original = try #require(window.contentView as? NSHostingView<SettingsRootView>)
+        let focus = SidebarFocus()
+        let content = original.rootView.overlayPreferenceValue(SettingsFocusedRows.self) { rows in
+            Color.clear.allowsHitTesting(false)
+                .onChange(of: rows, initial: true) { _, value in focus.rows = value }
         }
-        focusWindow()
+        let host = NSHostingView(rootView: content)
+        host.safeAreaRegions = original.safeAreaRegions
+        host.sizingOptions = original.sizingOptions
+        window.orderOut(nil)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        await layout(window)
 
-        func focusedFrame() throws -> NSRect {
-            let focused = try #require(window.firstResponder as? NSView)
+        let rows = SettingsSection.allCases.enumerated().map { index, section in
+            (section, NSPoint(x: 65, y: host.bounds.height - 70 - CGFloat(index) * 40))
+        }
+        func focusedFrame() -> NSRect? {
+            guard let focused = window.firstResponder as? NSView else { return nil }
             return focused.convert(focused.bounds, to: nil)
         }
+        func matchesFocus(_ frame: NSRect) -> Bool {
+            let covered = rows.filter { frame.contains($0.1) }.map { $0.0 }
+            if #available(macOS 26.0, *) { return covered == focus.rows }
+            guard covered.count > 1 else { return covered == focus.rows }
+            return focus.rows.count == 1 && covered.contains(focus.rows[0])
+        }
+        func requireFocus(_ section: SettingsSection) async throws {
+            await layout(window) { focus.rows == [section] && focusedFrame().map(matchesFocus) == true }
+            try #require(focus.rows == [section])
+            let frame = try #require(focusedFrame())
+            try #require(matchesFocus(frame), "Responder \(frame) disagrees with SwiftUI focus \(focus.rows)")
+        }
+        try await requireFocus(.general)
 
-        let general = NSPoint(x: 65, y: host.bounds.height - 70)
-        let audio = NSPoint(x: general.x, y: general.y - 40)
-        let apiKey = NSPoint(x: audio.x, y: audio.y - 40)
-        try #require(try focusedFrame().contains(general))
-
-        for (section, point) in [(SettingsSection.audio, audio), (.apiKey, apiKey)] {
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try #require(NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil,
-                    eventNumber: 1, clickCount: 1, pressure: 1
-                ))
-                window.sendEvent(event)
-            }
-            await Task.yield()
-            window.display()
+        for (section, point) in rows where section == .audio || section == .apiKey {
+            try clickControl(in: window, point: point)
+            try await requireFocus(section)
             #expect(model.selectedSection == section)
-            let frame = try focusedFrame()
-            #expect(frame.contains(point))
         }
 
         window.selectPreviousKeyView(nil)
-        window.display()
-        let previous = try focusedFrame()
         if #available(macOS 26.0, *) {
-            #expect(previous.contains(audio))
+            try await requireFocus(.audio)
         } else {
-            #expect(!previous.contains(apiKey))
+            await layout(window) {
+                !focus.rows.contains(.apiKey) && focusedFrame().map(matchesFocus) == true
+            }
+            let frame = try #require(focusedFrame())
+            try #require(!focus.rows.contains(.apiKey) && matchesFocus(frame))
         }
+        let previous = try #require(focusedFrame())
+        let previousRows = focus.rows
         #expect(model.selectedSection == .apiKey)
         await model.refreshDevices()
         await layout(window)
-        #expect(try focusedFrame() == previous)
+        #expect(focusedFrame() == previous)
+        #expect(focus.rows == previousRows)
+        #expect(model.selectedSection == .apiKey)
         #expect(controller.openSettings() === window)
-        await layout(window)
-        #expect(try focusedFrame().contains(apiKey))
+        try await requireFocus(.apiKey)
 
         let voice = try #require(SettingsSection.allCases.first { $0.title == "音色选择" })
         controller.openSettings(section: voice)
-        await layout(window)
-        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
+        try await requireFocus(voice)
         window.close()
         #expect(controller.openSettings() === window)
-        await layout(window)
+        try await requireFocus(voice)
         #expect(model.selectedSection == voice)
-        #expect(try focusedFrame().contains(NSPoint(x: apiKey.x, y: apiKey.y - 40)))
     }
 
     @MainActor
@@ -2149,6 +2163,14 @@ extension UILifecycleTests {
     }
 
     @MainActor
+    private func layout(_ window: NSWindow, until ready: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(1)
+        repeat {
+            await layout(window)
+        } while !ready() && ContinuousClock.now < deadline
+    }
+
+    @MainActor
     private func layout(_ window: NSWindow) async {
         window.layoutIfNeeded()
         window.displayIfNeeded()
@@ -2553,6 +2575,11 @@ extension UILifecycleTests {
         let root = try #require(window.contentView)
         let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
         try #require(root.bounds.contains(point))
+        try clickControl(in: window, point: point)
+    }
+
+    @MainActor
+    private func clickControl(in window: NSWindow, point: NSPoint) throws {
         Self.clickNumber += 1
         func event(_ type: NSEvent.EventType) throws -> NSEvent {
             try #require(NSEvent.mouseEvent(
@@ -2628,7 +2655,7 @@ extension UILifecycleTests {
         defer { window.close() }
         let measured = try ControlFrames(window)
         window.setContentSize(NSSize(width: 700, height: 460))
-        await layout(window)
+        await layout(window) { measured.bounds["会议偏好"] != nil }
         let root = try #require(window.contentView)
         func click(_ name: String) throws {
             let frame = try #require(measured.bounds[name])
@@ -2636,16 +2663,17 @@ extension UILifecycleTests {
             try clickControl(in: window, frame: frame)
         }
         try click("会议偏好")
-        await layout(window)
+        await layout(window) { measured.bounds["下次使用 org.call"] != nil }
         #expect(window.minSize == NSSize(width: 700, height: 460))
         try click("下次使用 org.call")
-        await layout(window)
+        await layout(window) { measured.bounds["取消选择 org.call"] != nil }
         #expect(model.pendingMeetingAppID == "org.call")
         try click("取消选择 org.call")
-        await layout(window)
+        await layout(window) { measured.bounds["下次使用 org.call"] != nil && measured.bounds["编辑 org.call"] != nil }
+        try #require(measured.bounds["下次使用 org.call"] != nil)
         #expect(model.pendingMeetingAppID == nil)
         try click("编辑 org.call")
-        await layout(window)
+        await layout(window) { measured.bounds["保存会议偏好"] != nil }
         #expect(measured.bounds["保存会议偏好"] != nil)
         #expect(engine.snapshotState().configs.isEmpty && model.geminiVoice == nil)
     }
@@ -2665,8 +2693,7 @@ extension UILifecycleTests {
         defer { window.close() }
         let measured = try ControlFrames(window)
         window.setContentSize(NSSize(width: 700, height: 460))
-        await waitForCondition { model.voicePage.entries.count == names.count }
-        await layout(window)
+        await layout(window) { model.voicePage.entries.count == names.count }
         func scrollView(in view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView { return scroll }
             for child in view.subviews {
@@ -2687,11 +2714,14 @@ extension UILifecycleTests {
             try clickControl(in: window, frame: frame)
         }
         try click("试听 Zephyr")
-        await layout(window)
+        await layout(window) { measured.bounds["停止试听 Zephyr"] != nil }
         #expect(preview.active?.name == "Zephyr")
         #expect(model.geminiVoice == nil && scroll.documentVisibleRect.minY == bottom)
         try click("Zephyr")
-        await layout(window)
+        await layout(window) {
+            guard let selected = measured.bounds["Zephyr"], let next = measured.bounds["Voicea"] else { return false }
+            return abs(scroll.documentVisibleRect.minY - top) <= 1 && selected.midY < next.midY
+        }
         #expect(preview.active == nil && model.geminiVoice?.name == "Zephyr")
         #expect(abs(scroll.documentVisibleRect.minY - top) <= 1, "top \(top), current \(scroll.documentVisibleRect.minY), bottom \(bottom)")
         let first = try #require(measured.bounds["默认音色"])
@@ -2699,7 +2729,7 @@ extension UILifecycleTests {
         let third = try #require(measured.bounds["Voicea"])
         #expect(first.midY < second.midY && second.midY < third.midY)
         try click("默认音色")
-        await layout(window)
+        await layout(window) { measured.bounds["Voicea"]?.midY == second.midY }
         #expect(model.geminiVoice == nil)
         #expect(try #require(measured.bounds["Voicea"]).midY == second.midY)
     }

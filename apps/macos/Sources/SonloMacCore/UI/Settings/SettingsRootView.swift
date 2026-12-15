@@ -69,6 +69,7 @@ struct SettingsRootView: View {
                     .frame(height: 36)
                     .background(.primary.opacity(selected ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 10))
                     .contentShape(Rectangle())
+                    .modifier(SidebarRowFocus(section: section))
                 }
                 .buttonStyle(.plain)
                 .focused($focusedSection, equals: section)
@@ -100,6 +101,23 @@ struct SettingsRootView: View {
         case .apiKey: .indigo
         case .voice: .purple
         }
+    }
+}
+
+private struct SidebarRowFocus: ViewModifier {
+    @Environment(\.isFocused) private var isFocused
+    let section: SettingsSection
+
+    func body(content: Content) -> some View {
+        content.preference(key: SettingsFocusedRows.self, value: isFocused ? [section] : [])
+    }
+}
+
+struct SettingsFocusedRows: PreferenceKey {
+    static var defaultValue: [SettingsSection] { [] }
+
+    static func reduce(value: inout [SettingsSection], nextValue: () -> [SettingsSection]) {
+        value.append(contentsOf: nextValue())
     }
 }
 

@@ -1340,6 +1340,43 @@ def check_menu_callbacks(rel: str, code: str, errors: list[str]) -> None:
             )
 
 
+def check_xcode16_compatibility(rel: str, code: str, errors: list[str]) -> None:
+    for binding, body in delimited_bodies(code, r"\bBinding\s*(?:<[^(){}]*>)?\s*\("):
+        for start, end in comma_separated_items(body, 0, len(body)):
+            setter = re.fullmatch(
+                r"\s*set\s*:\s*([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*(setDefaultModel|setBackupModel)\s*",
+                body[start:end],
+            )
+            if setter:
+                line = code.count("\n", 0, binding.end() + start + setter.start(2)) + 1
+                errors.append(f"{rel}:{line}: for Xcode 16 use set: {{ {setter[1]}.{setter[2]}($0) }} in Binding.")
+
+    guards: list[bool] = []
+    for token in re.finditer(r"(?m)^[ \t]*#(if|elseif|else|endif)\b(.*)|\.\s*glassEffect\s*\(", code):
+        if token[1] is None:
+            if not any(guards):
+                line = code.count("\n", 0, token.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: guard .glassEffect with #if compiler(>=6.2) and provide a fallback "
+                    "for Xcode 16. See FloatingSurfaceModifier.swift."
+                )
+            continue
+        if token[1] != "if" and guards:
+            guards.pop()
+        if token[1] != "endif":
+            condition = token[2]
+            guards.append(False)
+            while "||" not in condition:
+                end = find_top_level_token(condition, 0, len(condition), "&&")
+                version = re.fullmatch(r"\s*compiler\s*\(\s*>=\s*(\d+)\.(\d+)(?:\.\d+)?\s*\)\s*", condition[:end])
+                if version and (int(version[1]), int(version[2])) >= (6, 2):
+                    guards[-1] = True
+                    break
+                if end is None:
+                    break
+                condition = condition[end + 2 :]
+
+
 def check_macos_safety(root: Path, errors: list[str]) -> None:
     check_macos_packaging(root, errors)
     helper = f"{MAC_CORE}/Engine/EngineProcessClient.swift"
@@ -1363,6 +1400,7 @@ def check_macos_safety(root: Path, errors: list[str]) -> None:
                 "(silent AXIsProcessTrusted() || CGPreflightListenEventAccess()) and openSystemSettings()."
             )
         check_menu_callbacks(rel, code, errors)
+        check_xcode16_compatibility(rel, code, errors)
         legacy = re.findall(
             r"\bObservableObject\b|@\s*(?:Published|StateObject|ObservedObject)\b|\.\s*(?:foregroundColor|cornerRadius)(?=\s*\()",
             code,

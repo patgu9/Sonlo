@@ -2,113 +2,441 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sonlo · 音色选择设计稿</title>
+<title>Sonlo · 音色选择 IA 与内置 X-VC 安装设计稿</title>
 <style>
-:root {color-scheme:light dark;--ink:light-dark(#222328,#f4f4f5);--dim:light-dark(#63636b,#bcbcc4);--pane:light-dark(#f6f6f7,#232326);--side:light-dark(#e7e8eb,#303034);--box:light-dark(#fff,#303034);--line:light-dark(#dedee2,#46464b);--blue:light-dark(#0067d9,#65afff);--soft:light-dark(#eaf3ff,#183854);--warn:light-dark(#924701,#ffbc6b)}
-*{box-sizing:border-box}body{margin:0;font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:var(--ink)}
-main{max-width:820px;margin:auto}nav{display:flex;gap:3px;flex-wrap:wrap;margin:3px 0 12px}
-button,.btn{font:inherit;color:inherit;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:var(--box);white-space:nowrap}
-button{padding:3px 8px;cursor:pointer;color:var(--dim);font-size:12px}button[aria-pressed=true],.primary{color:white;background:#076adc;border-color:#076adc}
-.window{display:grid;grid-template-columns:198px 1fr;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--pane);position:relative;isolation:isolate}
-aside{background:var(--side);border-right:1px solid var(--line);padding:0 10px 12px;display:flex;flex-direction:column;gap:4px}
-.lights{height:48px;display:flex;gap:8px;align-items:center;padding-left:8px}.lights i{display:block;border-radius:50%;width:12px;height:12px;background:#ff6059}.lights i+i{background:#ffbd44}.lights i:last-child{background:#28c840}
-.side{display:flex;align-items:center;gap:9px;height:36px;padding-left:7px;border-radius:9px}.chosen{background:light-dark(#d1d3d9,#494951);font-weight:500}
-svg{width:22px;height:22px;padding:3px;border-radius:6px;color:white;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
-.brand{margin-top:auto;color:var(--dim);padding:12px 8px 0;display:flex;align-items:center;gap:6px;font-weight:600}.brand svg{background:#83838b;border-radius:50%}
-article{padding:0 20px 18px;min-width:0;min-height:598px;max-height:598px;overflow-y:auto}h1{font-size:15px;margin:0;line-height:52px}h2{font-size:13px;margin:0;font-weight:600}
-.heading,.row,.actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.row{min-height:38px;padding:7px 0}.box+.box{margin-top:10px}.row+.row,.inner{border-top:1px solid var(--line)}
-.heading{margin:16px 1px 6px}.end{margin-left:auto}.blue,.check{color:var(--blue)}.check{width:14px;text-align:center;font-size:15px;font-weight:650}
-.box{border:1px solid var(--line);border-radius:10px;background:var(--box);padding:0 12px}
-small,.hint,footer{font-size:12px;color:var(--dim);line-height:1.55}.hint{margin:6px 1px 10px}.inner{padding:10px 0}.soft{background:var(--soft);padding:10px 12px;border-radius:9px;margin-bottom:10px}.soft div+div{margin-top:4px}
-.actions{margin:10px 0 2px}.alert{color:var(--warn);font-weight:550}.play{font-size:10px;margin-right:4px}.btn{padding:2px 9px;box-shadow:0 1px 2px #0000000a;font-size:12px}
-.mask{position:absolute;inset:0;background:#12172738;display:grid;place-items:center;padding:12px}.sheet{background:var(--box);width:min(440px,100%);padding:22px;border-radius:14px;box-shadow:0 12px 44px #10132238}.sheet h2{font-size:16px}
-.script{padding:12px;background:var(--pane);border-radius:8px;line-height:1.8;margin:14px 0}.meter{background:var(--line);height:5px;border-radius:5px;margin:7px 0 14px;position:relative}.meter:after{content:"";position:absolute;left:66.667%;top:-3px;height:11px;width:1px;background:var(--dim)}.meter div{background:#137bfc;height:100%;border-radius:5px;width:74%}
-.wave{height:37px;display:flex;align-items:center;gap:3px;margin:8px 0}.wave i{flex:1;background:var(--blue);border-radius:4px}.wave i:nth-last-child(-n+17){background:var(--line)}
-.field{flex:1;min-width:0;padding:4px 8px;background:var(--pane);border:1px solid var(--line);border-radius:5px;box-shadow:0 0 0 2px var(--blue);margin:2px 2px 2px 4px}
-.field.invalid{box-shadow:0 0 0 2px var(--warn)}.disabled{opacity:.5}.danger{background:#cf3535;color:white;border-color:#cf3535}
-footer{padding:10px 1px 3px}strong{font-weight:600}code{font-size:11px;overflow-wrap:anywhere} .dots{font-weight:700;letter-spacing:1px;color:var(--dim)}
-@media(max-width:685px){aside{display:none}.window{grid-template-columns:1fr}article{padding:0 12px 16px;min-height:598px}.row,.actions{gap:7px}.sheet{padding:14px}}
+:root {
+  color-scheme: light dark;
+  --fg: var(--foreground, light-dark(#1f2024, #f2f2f5));
+  --dim: var(--muted-foreground, light-dark(#63646c, #a5a6b0));
+  --pane: var(--secondary, light-dark(#f5f5f7, #1e1f23));
+  --side: var(--muted, light-dark(#e8e9ed, #27282d));
+  --card-bg: var(--card, light-dark(#ffffff, #2b2c32));
+  --line: var(--border, light-dark(#dcdde2, #3e3f47));
+  --accent-c: var(--primary, light-dark(#0066d6, #58a6ff));
+  --accent-soft: var(--accent-surface, light-dark(#eaf3ff, #19314d));
+  --ok: var(--success, light-dark(#157f3d, #4ade80));
+  --warn-c: var(--warning, light-dark(#9a4c00, #fbbf24));
+  --warn-soft: var(--warning-surface, light-dark(#fff5e6, #3b2a10));
+  --err: var(--destructive, light-dark(#cc2e2e, #f87171));
+  --r: var(--radius, 10px);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; font: 13px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif); color: var(--fg); }
+nav { display: flex; gap: 5px; flex-wrap: wrap; margin: 0 0 10px; }
+nav button {
+  font: inherit; font-size: 12px; padding: 4px 9px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--card-bg); color: var(--dim); cursor: pointer;
+}
+nav button[aria-pressed="true"] { background: var(--accent-c); border-color: var(--accent-c); color: #fff; font-weight: 500; }
+.window {
+  display: grid; grid-template-columns: 168px 1fr; border: 1px solid var(--line);
+  border-radius: 13px; overflow: hidden; background: var(--pane); position: relative; min-height: 460px;
+}
+aside {
+  background: var(--side); border-right: 1px solid var(--line); padding: 0 8px 10px;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.lights { height: 42px; display: flex; gap: 7px; align-items: center; padding-left: 8px; }
+.lights i { width: 11px; height: 11px; border-radius: 50%; display: block; background: #ff5f57; }
+.lights i:nth-child(2) { background: #febc2e; }
+.lights i:nth-child(3) { background: #28c840; }
+.side-item { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px; border-radius: 8px; font-size: 12.5px; }
+.side-item.active { background: light-dark(rgba(0,0,0,.08), rgba(255,255,255,.11)); font-weight: 600; }
+.ico {
+  width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center;
+  color: #fff; font-size: 11px; font-weight: 700; flex-shrink: 0;
+}
+.brand { margin-top: auto; padding: 10px 8px 2px; color: var(--dim); font-size: 12px; font-weight: 600; }
+.content { padding: 14px 16px 16px; min-width: 0; }
+.page-title { font-size: 15px; font-weight: 650; margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; }
+.card {
+  background: var(--card-bg); border: 1px solid var(--line); border-radius: var(--r);
+  padding: 0 12px; margin-bottom: 10px;
+}
+.card.highlight { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent-c) 30%, var(--line)); }
+.card.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn-c) 35%, var(--line)); }
+.row { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 8px 0; }
+.row + .row { border-top: 1px solid var(--line); }
+.col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.end { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.muted { color: var(--dim); font-size: 12px; }
+.sec-head { display: flex; align-items: center; justify-content: space-between; margin: 12px 2px 6px; font-size: 12px; font-weight: 600; color: var(--dim); }
+.seg {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;
+  background: var(--side); padding: 3px; border-radius: 9px; border: 1px solid var(--line); margin-bottom: 10px;
+}
+.seg span {
+  text-align: center; padding: 5px 6px; border-radius: 7px; font-size: 12.5px; color: var(--dim);
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+}
+.seg span.on {
+  background: light-dark(#ffffff, #3d3f48); color: var(--fg); font-weight: 600;
+  border: 1px solid light-dark(rgba(0,0,0,.08), rgba(255,255,255,.12));
+  box-shadow: 0 1px 2px rgba(0,0,0,.14);
+}
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-c); display: inline-block; }
+.pill {
+  font-size: 11px; padding: 1px 7px; border-radius: 999px; font-weight: 550;
+  background: var(--side); color: var(--dim); white-space: nowrap;
+}
+.pill.ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.pill.blue { background: color-mix(in srgb, var(--accent-c) 16%, transparent); color: var(--accent-c); }
+.pill.warn { background: color-mix(in srgb, var(--warn-c) 18%, transparent); color: var(--warn-c); }
+.pill.err { background: color-mix(in srgb, var(--err) 16%, transparent); color: var(--err); }
+.btn {
+  font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--card-bg); color: var(--fg); white-space: nowrap;
+}
+.btn.primary { background: var(--accent-c); border-color: var(--accent-c); color: #fff; font-weight: 500; }
+.btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--line)); }
+.link { color: var(--accent-c); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.check { width: 15px; text-align: center; color: var(--accent-c); font-weight: 700; flex-shrink: 0; }
+.search {
+  width: 100%; padding: 6px 10px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--pane); color: var(--dim); font-size: 12px; margin: 8px 0;
+}
+.bar { height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; margin: 6px 0; }
+.bar > i { display: block; height: 100%; background: var(--accent-c); border-radius: 99px; }
+.mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--dim); }
+.mask {
+  position: absolute; inset: 0; background: rgba(12,15,24,.44); display: grid; place-items: center; padding: 14px;
+}
+.sheet {
+  background: var(--card-bg); border: 1px solid var(--line); border-radius: 13px;
+  width: min(440px, 100%); padding: 18px; box-shadow: 0 14px 40px rgba(0,0,0,.28);
+}
+.sheet h3 { margin: 0 0 6px; font-size: 15px; }
+.kv { display: flex; justify-content: space-between; font-size: 12px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.kv:last-of-type { border-bottom: none; }
+.radio-row {
+  display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 8px; margin-top: 6px; background: var(--pane);
+}
+.radio-row.sel { border-color: var(--accent-c); background: var(--accent-soft); }
+.actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+footer { margin-top: 8px; font-size: 12px; color: var(--dim); }
+@media (max-width: 600px) {
+  .window { grid-template-columns: 1fr; }
+  aside { display: none; }
+}
 </style>
-<main>
-<nav aria-label="查看设计状态"></nav>
+<nav id="nav" aria-label="切换设计场景"></nav>
 <div class="window">
-<aside>
-<div class="lights"><i></i><i></i><i></i></div>
-<div class="side"><svg viewBox="0 0 20 20" style="background:#898a90"><circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2.5"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M4 4l1 1m10 10 1 1M4 16l1-1M15 5l1-1"/></svg>通用</div>
-<div class="side"><svg viewBox="0 0 20 20" style="background:#1b91fe"><path d="M2 8v4m4-7v10M10 2v16m4-12v8m4-6v4"/></svg>音频</div>
-<div class="side"><svg viewBox="0 0 20 20" style="background:#6260dc"><path d="m10 1 8 4v10l-8 4-8-4V5zM2 5l8 5 8-5m-8 5v9"/></svg>模型</div>
-<div class="side chosen"><svg viewBox="0 0 20 20" style="background:#a04ad8"><circle cx="7" cy="6" r="3" fill="white"/><path d="M1 17c0-7 12-7 12 0z" fill="white"/><path d="M13 6q3 3 0 6m3-9q5 6 0 12"/></svg>音色选择</div>
-<div class="brand"><svg viewBox="0 0 20 20"><path d="M2 8v4m4-7v10M10 2v16m4-12v8m4-6v4"/></svg>Sonlo</div>
-</aside>
-<article id="page"></article>
+  <aside id="aside"></aside>
+  <div class="content" id="content"></div>
+  <div id="overlay"></div>
 </div>
-<footer aria-live="polite"></footer>
-</main>
+<footer id="foot"></footer>
 <script>
-const labels=['首次使用','录制中','对比试听','已选择','会议中','会议偏好','缺少组件','转换过载','准备中','无密钥','仅保存','重命名','名称重复','删除确认'];
-const notes=[
-'未录制时隐藏档位。没有 Google 密钥也可以录制和试听，翻译会话仍需配置密钥。',
-'确认授权后才开始计时。20 秒后可以结束，30 秒自动结束。竖线标出最短时长。',
-'音色名称可以直接修改。仅保存会保留 Kore 的勾选，使用此音色才会切换。',
-'选择后才显示转换档位。只有使用个人音色的会话会采用 Gemini Live，默认模型设置保持原值。',
-'勾选代表已保存的选择。本次会话继续用 Kore，松开说话键后可改下次的选择。',
-'指定应用的预设只覆盖下一场。取消本次偏好后，全局选择继续生效。',
-'点录制后才检查组件。未安装时不请求麦克风权限，其他音色仍能用。',
-'只中止受影响的这句话。保存稳态档不会中断当前会话，也不会自动重播。',
-'准备期间不能说话。停止后丢弃迟到的结果。只有收到就绪确认才显示已就绪。',
-'本地音色仍可管理，只有在线翻译和预设目录需要 Google 密钥。',
-'已保存「工作会议」，原来选中的 Kore 仍保留勾选。',
-'从音色行的更多菜单选择重命名。改名不影响勾选或正在进行的会话。',
-'与另一条个人音色重名时，保留输入并提示修改。取消后仍使用原名。',
-'删除前显示完整名称和对下次会话的影响。取消会保留音色和勾选。'
+const SCENES = [
+  {
+    id: 'personal-uninstalled',
+    label: '1. 我的音色·未装 X-VC',
+    tab: 'voice',
+    note: '顶部状态卡锚定当前生效音色（Kore），切到「我的音色」浏览不改变选择。下方独立出「本地转换引擎（X-VC）」卡，直接给出体积与一键安装/本地导入入口。'
+  },
+  {
+    id: 'install-sheet',
+    label: '2. X-VC 安装确认弹窗',
+    tab: 'voice',
+    note: '安装前做 Apple Silicon 与可用空间预检（拟默认 >= 12 GB），展示官方源/国内镜像选择、体积与开源权重声明，用户一键开始。'
+  },
+  {
+    id: 'installing',
+    label: '3. X-VC 安装中',
+    tab: 'voice',
+    note: '在暂存目录分阶段下载与组装，实时显示阶段、字节进度与来源；支持随时取消（默认保留断点缓存便于重试续传）。'
+  },
+  {
+    id: 'personal-ready',
+    label: '4. 我的音色·已就绪',
+    tab: 'voice',
+    note: '本机音色库只管录制/选用/对比/重命名/删除；下方独立的 X-VC 引擎卡收纳状态、转换档位、重新校验与卸载释放空间，职责不再混杂。'
+  },
+  {
+    id: 'gemini-presets',
+    label: '5. Gemini 预设·搜索与就地勾选',
+    tab: 'voice',
+    note: '30 个预设稳定排序、支持关键词搜索，选中项就地高亮打勾，不再被抽离到页顶，也不再被「我的音色」拦腰截断。'
+  },
+  {
+    id: 'live-override',
+    label: '6. 会话中·本次与下次',
+    tab: 'voice',
+    note: '会话中改选或存在一次性会议覆盖时，全部收敛在顶部「当前生效」状态卡内并列呈现，页内不再散落多个横幅。'
+  },
+  {
+    id: 'install-failed',
+    label: '7. 安装失败与续传',
+    tab: 'voice',
+    note: '网络中断或校验失败绝不污染已有目录，保留已下缓存，支持一键重试续传、切换镜像源或清理缓存。'
+  },
+  {
+    id: 'general-meeting',
+    label: '8. 通用页·会议偏好迁入',
+    tab: 'general',
+    note: '「会议偏好（按应用覆盖语言与音色）」迁入「通用」页，与「翻译语言」和「会议开始时提示开启翻译」相邻。'
+  }
 ];
-const nav=document.querySelector('nav');
-[0,1,2,10,3,11,12,13,8,4,5,6,7,9].forEach(i=>{const s=labels[i];const b=document.createElement('button');b.textContent=s;b.dataset.scene=i;b.onclick=()=>show(i);nav.appendChild(b)});
-const button=(s,primary=false)=>'<span class="btn '+(primary?'primary':'')+'">'+s+'</span>';
-const play='<span class="play">▶</span>';
-const voice=(name,on,action='')=>'<div class="row"><span class="check">'+(on?'✓':'')+'</span>'+name+'<span class="end blue">'+action+'</span></div>';
-const nameField=(name,invalid=false)=>'<div class="row">音色名称<span class="field'+(invalid?' invalid':'')+'">'+name+'</span></div>';
-const recording='<div class="mask"><div class="sheet"><h2>录制我的音色</h2><div class="hint">请独自在安静的地方自然朗读。音色在本机加密保存，处理结束后删除原始录音。</div><div class="script">早上好，今天我们先看看上周的进展，再聊聊接下来的安排。周三下午，我会把新的设计发给大家。请你们先试一试，记下使用中遇到的问题。周五开会时，我们一起讨论，看看哪些地方还能再改进。</div><div class="row"><strong>录制中　22.2 秒</strong><small class="end">30 秒自动结束</small></div><div class="meter"><div></div></div><small>☑　我已确认这是本人的声音，或已获得明确授权。</small><div class="actions">'+button('取消')+'<span class="end"></span>'+button('完成录制',true)+'</div></div></div>';
-function show(i){
-[...nav.children].forEach(b=>b.setAttribute('aria-pressed',Number(b.dataset.scene)===i));
-const first=i<=2, compare=i===2, missing=i===6, live=i===4||i===7||i===8, personal=i>=3&&!missing&&i!==10, meeting=i===5;
-const kore=compare||i===1||i===10;
-const model=personal||kore?'Gemini Live Translate':'Gemini Live';
-let html='<h1>音色选择</h1>';
-if(i===8)html+='<div class="soft"><strong>正在准备「工作会议」…</strong><div>就绪后按住说话键即可发言。　'+button('停止会话')+'</div></div>';
-else if(live) html+='<div class="soft"><div><strong>本次会话　</strong>'+(i===4?'Kore · Gemini Live Translate · 已就绪':'工作会议 · Gemini Live · 低延迟')+'</div>'+(i===4?'<div><strong>下次启动　</strong>工作会议 · Gemini Live · 低延迟</div>':'')+'</div>';
-if(i===7)html+='<div class="box"><div class="row alert">这句话的转换已中断，请分段重说。</div><div class="inner">切换档位或音色后，下次启动会话时生效。<div class="actions">'+button('切换至 200 ms 稳态档')+button('改用默认音色')+'</div></div></div>';
-html+='<div class="box"><div class="row">默认翻译模型<span class="end">'+(i===9?button('前往模型'):button(model+'　⌄'))+'</span></div><div class="row">›　会议偏好<span class="end">'+(meeting?'us.zoom.xos · 日语 · Kore':'')+'</span></div></div>';
-if(meeting)html+='<div class="soft" style="margin-top:10px">下次启动使用 us.zoom.xos 的 Kore，仅此一次。<div class="blue">取消本次偏好</div></div>';
-else if(personal||compare||i===10)html+='<div class="hint">使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。</div>';
-else html+='<div class="hint">选择音色后，下次启动会话时生效。</div>';
-html+='<div class="box">'+voice('默认音色',!personal&&!kore)+(kore?voice('Kore',true,play+'试听'):'')+'</div>';
-html+='<div class="heading"><h2>我的音色</h2>'+(!first&&!missing&&!live?'<span class="end blue">＋ 录制新音色</span>':'')+'</div><div class="box">';
-if(first)html+='<div class="row"><div>让译文听起来像你本人。<br><small>录制 20–30 秒单人语音，仅在本机处理。</small></div><span class="end">'+button('录制我的音色',true)+'</span></div>';
-else if(missing)html+='<div class="row alert">未找到本地 X-VC 组件</div><div class="inner">请将完整组件放到以下目录，再重新检查。<br><code>~/Library/Application Support/Sonlo/xvc/</code><div class="actions">'+button('复制路径')+button('重新检查',true)+'</div></div>';
-else{
-const actions=(live?'':'对比试听　')+'<span class="dots">•••</span>';
-html+=voice('工作会议',personal,actions);
-if(i!==10)html+=voice('日常聊天',false,actions);
-if(personal)html+='<div class="row">转换档位<span class="end">'+button('低延迟 · 160 ms　⌄')+'</span></div>';
+
+const SIDEBAR = [
+  { id: 'general', title: '通用', bg: '#86878e', ch: '⚙' },
+  { id: 'audio', title: '音频', bg: '#1a8cff', ch: '≋' },
+  { id: 'model', title: '模型', bg: '#625ee0', ch: '◈' },
+  { id: 'voice', title: '音色选择', bg: '#9e47d9', ch: '◉' }
+];
+
+function renderSidebar(activeTab) {
+  document.getElementById('aside').innerHTML =
+    '<div class="lights"><i></i><i></i><i></i></div>' +
+    SIDEBAR.map(s => `<div class="side-item ${s.id===activeTab?'active':''}"><span class="ico" style="background:${s.bg}">${s.ch}</span>${s.title}</div>`).join('') +
+    '<div class="brand">Sonlo</div>';
 }
-html+='</div>';
-if(live)html+='<div class="hint">停止会话后可录制或试听我的音色。</div>';
-if(i===9)html+='<div class="heading"><h2>Gemini 预设</h2></div><div class="box"><div class="row">添加 Google 密钥后可载入预设并开始翻译。</div></div>';
-else html+='<div class="heading"><h2>Gemini 预设</h2></div><div class="box">'+(!kore?voice('Kore',false,play+'试听'):'')+voice('Puck',false,play+'试听')+voice('Zephyr',false,play+'试听')+'</div>';
-if(i===1)html+=recording;
-if(compare)html+='<div class="mask"><div class="sheet"><h2>听听你的译音</h2><div class="hint">已在本机保存新音色。当前选择仍是 Kore。</div>'+nameField('工作会议')+'<div class="inner"><div class="actions" style="margin-top:0">'+button('英语　⌄')+button(play+'转换前')+button('■　转换后')+'</div><div class="wave" aria-hidden="true">'+Array.from({length:68},(_,k)=>'<i style="height:'+Math.round(4+28*Math.abs(Math.sin(k*.23)*Math.cos(k*2.2)))+'px"></i>').join('')+'</div><small>同一句内置样音，仅在耳机或扬声器播放。实际译音可能不同。</small><div class="hint">使用此音色时，翻译由 Gemini Live 完成，备用模型暂停使用。</div><div class="actions">'+button('仅保存')+'<span class="end">'+button('使用此音色',true)+'</span></div></div></div></div>';
-if(i===11||i===12){
-const invalid=i===12;
-html+='<div class="mask"><div class="sheet"><h2>重命名个人音色</h2><p>为「工作会议」设置新名称。</p>'+nameField(invalid?'日常聊天':'客户演示',invalid);
-if(invalid)html+='<div class="hint alert">已有名为「日常聊天」的个人音色，请换一个名称。</div>';
-html+='<div class="actions">'+button('取消')+'<span class="end'+(invalid?' disabled':'')+'">'+button('保存',true)+'</span></div></div></div>';
+
+function segBar(activeIdx, dotIdx) {
+  const names = ['默认音色', '我的音色', 'Gemini 预设'];
+  return '<div class="seg">' + names.map((n, i) =>
+    `<span class="${i===activeIdx?'on':''}">${n}${i===dotIdx?'<i class="dot" title="当前生效来源"></i>':''}</span>`
+  ).join('') + '</div>';
 }
-if(i===13)html+='<div class="mask"><div class="sheet"><h2>删除「工作会议」？</h2><p>删除后需要重新录制。下次启动会话时将使用默认音色。</p><div class="actions">'+button('取消')+'<span class="end btn danger">删除</span></div></div></div>';
-document.querySelector('#page').innerHTML=html;
-document.querySelector('#page').scrollTop=0;
-document.querySelector('footer').textContent=notes[i]+'　·　静态示意，顶部可切换场景。';
+
+function show(idx) {
+  const s = SCENES[idx];
+  [...document.querySelectorAll('#nav button')].forEach((b, i) => b.setAttribute('aria-pressed', i === idx));
+  renderSidebar(s.tab);
+  const content = document.getElementById('content');
+  const overlay = document.getElementById('overlay');
+  overlay.innerHTML = '';
+
+  if (s.id === 'general-meeting') {
+    content.innerHTML = `
+      <div class="page-title">通用</div>
+      <div class="sec-head"><span>翻译语言</span></div>
+      <div class="card">
+        <div class="row"><span>目标翻译语言</span><span class="end"><span class="muted">英语 (en-US)</span><span class="btn">选择语言…</span></span></div>
+      </div>
+      <div class="sec-head"><span>会议场景</span></div>
+      <div class="card">
+        <div class="row"><span>会议开始时提示开启翻译</span><span class="end"><span class="pill ok">已开启</span></span></div>
+        <div class="row">
+          <div class="col"><span>⌄ 会议偏好</span><span class="muted">按应用临时覆盖下次会议的目标语言与音色</span></div>
+          <span class="end"><span class="pill blue">下次：us.zoom.xos</span></span>
+        </div>
+        <div class="row">
+          <div class="col"><strong>us.zoom.xos</strong><span class="muted">日语 · Kore</span></div>
+          <span class="end"><span class="btn">取消选择</span><span class="btn">编辑</span><span class="btn danger">删除</span></span>
+        </div>
+        <div class="row"><span class="btn">添加应用</span><span class="end"><span class="btn danger">全部清除</span></span></div>
+      </div>`;
+  } else if (s.id === 'personal-uninstalled' || s.id === 'install-sheet') {
+    content.innerHTML = `
+      <div class="page-title">音色选择</div>
+      <div class="card highlight">
+        <div class="row">
+          <div class="col">
+            <div><strong>当前生效：Kore</strong> <span class="pill blue">Gemini 预设</span></div>
+            <span class="muted">模型：Gemini Live Translate · 下次启动会话时生效</span>
+          </div>
+          <span class="end"><span class="link">前往模型 ›</span></span>
+        </div>
+      </div>
+      ${segBar(1, 2)}
+      <div class="sec-head"><span>本机音色库</span><span class="muted">仅在本机加密处理，无需 Google 密钥</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="col">
+            <strong>用自己的声音说外语</strong>
+            <span class="muted">录制 20–30 秒单人语音，生成仅存本机的加密个人音色。</span>
+          </div>
+          <span class="end"><span class="btn primary">安装后录制…</span></span>
+        </div>
+      </div>
+      <div class="sec-head"><span>本地转换引擎（X-VC）</span><span class="pill warn">未安装</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="col">
+            <strong>需要安装本地 X-VC 语音转换组件</strong>
+            <span class="muted">约 7–9 GB（含独立 Python 环境与开源模型权重），安装于应用外部目录，随时可卸载。</span>
+          </div>
+        </div>
+        <div class="row">
+          <span class="btn primary">一键安装 X-VC…</span>
+          <span class="btn">导入本地目录…</span>
+          <span class="end"><span class="link">重新校验</span></span>
+        </div>
+      </div>`;
+    if (s.id === 'install-sheet') {
+      overlay.innerHTML = `
+        <div class="mask"><div class="sheet">
+          <h3>安装本地 X-VC 组件</h3>
+          <div class="muted" style="margin-bottom:10px">下载并组装本地实时语音转换引擎，不会增大 Sonlo.app 体积。</div>
+          <div class="kv"><span class="muted">运行设备</span><strong>Apple Silicon (arm64) · 支持</strong></div>
+          <div class="kv"><span class="muted">预估占用 / 可用空间</span><strong>约 8 GB / 当前可用 64.2 GB ✓</strong></div>
+          <div class="kv"><span class="muted">安装目录</span><span class="mono">~/Library/Application Support/Sonlo/xvc/</span></div>
+          <div style="margin-top:10px;font-weight:600;font-size:12px">选择下载源</div>
+          <div class="radio-row sel"><span>◉</span><div class="col"><strong>官方源（推荐海外网络）</strong><span class="muted">Hugging Face + GitHub + PyPI，全程 SHA-256 校验</span></div></div>
+          <div class="radio-row"><span>○</span><div class="col"><strong>国内加速镜像</strong><span class="muted">HF-Mirror + 国内 PyPI 镜像，适合中国大陆网络</span></div></div>
+          <div class="muted" style="margin-top:8px">包含 MIT 协议的 Jerrister/X-VC 与预训练权重（GLM-4-Voice-Tokenizer、ERes2Net），均受各自开源条款约束。</div>
+          <div class="actions">
+            <span class="btn">取消</span>
+            <span class="end"><span class="btn">导入本地目录…</span><span class="btn primary">开始安装</span></span>
+          </div>
+        </div></div>`;
+    }
+  } else if (s.id === 'installing') {
+    content.innerHTML = `
+      <div class="page-title">音色选择</div>
+      <div class="card highlight">
+        <div class="row">
+          <div class="col">
+            <div><strong>当前生效：Kore</strong> <span class="pill blue">Gemini 预设</span></div>
+            <span class="muted">模型：Gemini Live Translate · 安装期间仍可正常使用当前音色</span>
+          </div>
+          <span class="end"><span class="link">前往模型 ›</span></span>
+        </div>
+      </div>
+      ${segBar(1, 2)}
+      <div class="sec-head"><span>本机音色库</span></div>
+      <div class="card">
+        <div class="row"><span class="muted">X-VC 组件安装完成后即可录制和对比试听我的音色。</span></div>
+      </div>
+      <div class="sec-head"><span>本地转换引擎（X-VC）</span><span class="pill blue">安装中 3/4</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="col" style="width:100%">
+            <div style="display:flex;justify-content:space-between"><strong>正在下载模型权重：xvc.pt</strong><span class="muted">3.12 / 5.00 GB · 62%</span></div>
+            <div class="bar"><i style="width:62%"></i></div>
+            <div style="display:flex;justify-content:space-between"><span class="muted">来源：国内加速镜像 · 暂存目录原子安装</span><span class="muted">18.4 MB/s</span></div>
+          </div>
+        </div>
+        <div class="row">
+          <span class="muted">取消时保留已下载缓存，下次可继续断点续传。</span>
+          <span class="end"><span class="btn danger">取消安装</span></span>
+        </div>
+      </div>`;
+  } else if (s.id === 'personal-ready') {
+    content.innerHTML = `
+      <div class="page-title">音色选择</div>
+      <div class="card highlight">
+        <div class="row">
+          <div class="col">
+            <div><strong>当前生效：工作会议</strong> <span class="pill blue">我的音色</span></div>
+            <span class="muted">模型：Gemini Live（使用个人音色时暂停备用模型）· 低延迟 160 ms</span>
+          </div>
+          <span class="end"><span class="link">前往模型 ›</span></span>
+        </div>
+      </div>
+      ${segBar(1, 1)}
+      <div class="sec-head"><span>本机音色库</span><span class="link">＋ 录制新音色</span></div>
+      <div class="card">
+        <div class="row">
+          <span class="check">✓</span><strong>工作会议</strong>
+          <span class="end"><span class="btn">对比试听</span><span class="btn">•••</span></span>
+        </div>
+        <div class="row">
+          <span class="check"></span><span>日常聊天</span>
+          <span class="end"><span class="btn">对比试听</span><span class="btn">•••</span></span>
+        </div>
+      </div>
+      <div class="sec-head"><span>本地转换引擎（X-VC）</span><span class="pill ok">已就绪 · 7.8 GB</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="col"><span>转换档位</span><span class="muted">步长越低延迟越小，高负载时可改用 200 ms 稳态</span></div>
+          <span class="end"><span class="btn">低延迟 · 160 ms ⌄</span></span>
+        </div>
+        <div class="row">
+          <span class="muted">组件校验通过（SHA-256）</span>
+          <span class="end"><span class="btn">重新校验</span><span class="btn">打开目录</span><span class="btn danger">卸载…</span></span>
+        </div>
+      </div>`;
+  } else if (s.id === 'gemini-presets') {
+    content.innerHTML = `
+      <div class="page-title">音色选择</div>
+      <div class="card highlight">
+        <div class="row">
+          <div class="col">
+            <div><strong>当前生效：Kore</strong> <span class="pill blue">Gemini 预设</span></div>
+            <span class="muted">模型：Gemini Live Translate · 下次启动会话时生效</span>
+          </div>
+          <span class="end"><span class="link">前往模型 ›</span></span>
+        </div>
+      </div>
+      ${segBar(2, 2)}
+      <div class="sec-head"><span>Gemini 预设（共 30 个）</span><span class="muted">选中后保持原位不跳动</span></div>
+      <div class="card">
+        <div class="search">🔍 搜索音色名称或风格（例如 Kore、温暖）…</div>
+        <div class="row"><span class="check"></span><span>Aoede</span><span class="muted">轻快自然</span><span class="end"><span class="btn">▶ 试听</span></span></div>
+        <div class="row"><span class="check"></span><span>Charon</span><span class="muted">沉稳低沉</span><span class="end"><span class="btn">▶ 试听</span></span></div>
+        <div class="row"><span class="check">✓</span><strong>Kore</strong><span class="muted">清晰干练</span><span class="end"><span class="btn">■ 停止</span></span></div>
+        <div class="row"><span class="check"></span><span>Puck</span><span class="muted">明快活泼</span><span class="end"><span class="btn">▶ 试听</span></span></div>
+      </div>`;
+  } else if (s.id === 'live-override') {
+    content.innerHTML = `
+      <div class="page-title">音色选择</div>
+      <div class="card highlight">
+        <div class="row">
+          <div class="col">
+            <div><strong>本次会话：Kore</strong> <span class="pill ok">已就绪</span></div>
+            <span class="muted">Gemini Live Translate · 正在运行</span>
+          </div>
+          <span class="end"><span class="btn">停止会话</span></span>
+        </div>
+        <div class="row">
+          <div class="col">
+            <div><strong>下次启动：工作会议</strong> <span class="pill blue">我的音色</span></div>
+            <span class="muted">Gemini Live · 低延迟 160 ms（松开说话键后可改选）</span>
+          </div>
+        </div>
+        <div class="row">
+          <span class="muted">单次会议覆盖：us.zoom.xos 的 Kore（仅下次生效）</span>
+          <span class="end"><span class="link">取消本次偏好</span></span>
+        </div>
+      </div>
+      ${segBar(1, 1)}
+      <div class="sec-head"><span>本机音色库</span><span class="muted">停止会话后可录制或试听</span></div>
+      <div class="card">
+        <div class="row"><span class="check">✓</span><strong>工作会议</strong><span class="end"><span class="btn">•••</span></span></div>
+        <div class="row"><span class="check"></span><span>日常聊天</span><span class="end"><span class="btn">•••</span></span></div>
+      </div>`;
+  } else if (s.id === 'install-failed') {
+    content.innerHTML = `
+      <div class="page-title">音色选择</div>
+      <div class="card highlight">
+        <div class="row">
+          <div class="col">
+            <div><strong>当前生效：默认音色</strong> <span class="pill">默认</span></div>
+            <span class="muted">模型：Gemini Live · 下次启动会话时生效</span>
+          </div>
+          <span class="end"><span class="link">前往模型 ›</span></span>
+        </div>
+      </div>
+      ${segBar(1, 0)}
+      <div class="sec-head"><span>本地转换引擎（X-VC）</span><span class="pill err">安装未完成</span></div>
+      <div class="card warn">
+        <div class="row">
+          <div class="col">
+            <strong>下载 xvc.pt 时连接中断（已保留 3.12 GB 断点缓存）</strong>
+            <span class="muted">未改动已有运行环境。可重试续传、切换下载源，或清理缓存释放暂存空间。</span>
+          </div>
+        </div>
+        <div class="row">
+          <span class="btn primary">重试（续传）</span>
+          <span class="btn">切换为国内镜像</span>
+          <span class="btn">导入本地目录…</span>
+          <span class="end"><span class="btn danger">清理缓存</span></span>
+        </div>
+      </div>`;
+  }
+  document.getElementById('foot').textContent = s.note;
 }
-show(2);
+
+const nav = document.getElementById('nav');
+SCENES.forEach((s, i) => {
+  const b = document.createElement('button');
+  b.textContent = s.label;
+  b.onclick = () => show(i);
+  nav.appendChild(b);
+});
+show(0);
 </script>
 </html>

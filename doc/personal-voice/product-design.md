@@ -1,11 +1,11 @@
 # Product design: Local personal voice conversion (X-VC)
 
-- Status: Agreed
+- Status: Draft
 - Mode: Builder
-- Date: 2026-12-16
-- Phase: Stage 3 of 3, macOS UI revision
+- Date: 2026-12-17
+- Phase: Voice IA & X-VC Installer (Phase 1 of 2: Voice IA; Phase 2 of 2: Built-in X-VC Installer)
 
-本次确认更新了 F5 和 SC6 的界面验收。F1 至 F4、SC1 至 SC5 仍以 `ccadeeb` 的已确认约定为准。[查看音色选择界面稿](voice-settings.html)。
+本次修订更新 F5 与 SC6（重构**音色选择**信息架构并迁移**会议偏好**），并新增 F6 与 SC7（内置 X-VC 本地组件安装与全生命周期管理）。F1 至 F4、SC1 至 SC5 仍以已确认约定为准。[查看新版音色选择与 X-VC 安装界面稿](voice-settings.html)。
 
 ## Glossary
 
@@ -21,9 +21,12 @@
 
 ### Problem statement
 
-假设用户平时用 Kore 开会，今天想先听听自己的日语译音。在 `634d5fc`，录制成功会直接改掉下次会话的选择。用户要先换回 Kore，才能保留原来的选择。若会议偏好另选了预设，全局勾选也不能说明下一场实际会用哪个声音。
+在 `f88ad86`，macOS **设置 → 音色选择**存在两类明显的使用障碍。
 
-**Evidence.** [现有录制与会话测试](../../apps/macos/Tests/SonloMacTests/PersonalVoiceTests.swift)覆盖录完即选、个人音色使用 Gemini Live，以及指定会议预设的一次性覆盖。[现有面板](../../apps/macos/Sources/SonloMacCore/UI/Settings/PersonalVoiceSection.swift)用编号和版本区分录音，试听对象取记住的档案或第一条。用户已选定先试听再决定是否使用的方向。Inference: 用户可能误以为刚试听的声音就是会议里别人会听到的声音，尚无用户实测。
+1. **音色页信息架构混乱。** 打开**音色选择**后，首屏先出现跨页的**默认翻译模型**和折叠的**会议偏好**，用户无法一眼确认当前生效音色。三类音色被拆成三段：无标题卡片里放**默认音色**和被抽离置顶的已选 Gemini 预设，中间插入**我的音色**，底部平铺全部其余 Gemini 预设，点击预设还会跳回页顶。**我的音色**单卡同时混塞运行状态、X-VC 缺失路径、录制入口、模型限制说明、音色列表与转换档位。
+2. **X-VC 上手门槛过高。** 未安装本地组件时，页面仅显示目录路径 `~/Library/Application Support/Sonlo/xvc/` 与**复制路径**、**重新检查**。由于 `manifest.rs` 要求完整 `manifest.json`、全量 SHA-256 校验且禁止路径中出现符号链接，普通用户无法自行完成 Python 推理环境与约 7 至 9 GB 模型权重的装配。
+
+**Evidence.** 直接审阅 [VoiceSettingsView.swift](../../apps/macos/Sources/SonloMacCore/UI/Settings/VoiceSettingsView.swift)、[PersonalVoiceSection.swift](../../apps/macos/Sources/SonloMacCore/UI/Settings/PersonalVoiceSection.swift)、[MeetingPreferencesSection.swift](../../apps/macos/Sources/SonloMacCore/UI/Settings/MeetingPreferencesSection.swift) 与 [manifest.rs](../../crates/sonlo-runtime/src/xvc/manifest.rs)（基线 `f88ad86`）确认上述布局结构与校验规则。用户实测 `f88ad86` 测试包后明确反馈音色页信息架构存在明显问题，并要求软件内置 X-VC 安装能力。Inference: 将三类音色收束为统一来源切换并把 X-VC 装配自动化后，用户无需查阅终端文档即可完成首次录制与试听。
 
 #### Original streaming constraints
 
@@ -45,7 +48,12 @@ Compared with using Gemini preset voices alone, local personal voice conversion 
 
 ### Recommendation
 
-在原有**音色选择**页保留一个全局勾选。录制成功后，在同一弹窗内为音色命名，对比转换前后的样音。点**仅保存**保留原勾选，点**使用此音色**改选新音色。两者都返回列表。会话中改选时，页面同时显示本次实际声音和下次启动的声音。代价是首次录制后要多点一次。
+采用分两阶段连续落地的标准方案，保持 `Sonlo.app` 轻量与 `GPL-3.0-only` 边界不变。
+
+1. **阶段 1（音色页信息架构重构）。** **音色选择**改为「顶部当前生效音色状态卡 + 中部三选一音色来源切换（**默认音色** / **我的音色** / **Gemini 预设**）」。移除页内重复的**默认翻译模型**选择器（统一归回侧栏**模型**页，顶部状态卡只读显示当前生效模型并提供**前往模型**入口）；将**会议偏好**迁移至**通用**页，与**翻译语言**和**会议开始时提示开启翻译**相邻。**Gemini 预设**改为稳定顺序就地勾选并支持搜索，不再抽离置顶或自动滚回页顶。**我的音色**拆分为「本机音色库」和「本地转换引擎（X-VC）」两个独立分组。
+2. **阶段 2（内置 X-VC 安装与全生命周期管理）。** 在**我的音色 → 本地转换引擎（X-VC）**中内置一键在线安装器（固定上游版本与 SHA-256 校验，提供官方源与国内镜像切换，支持断点续传、取消与原子切换）以及次级**导入本地目录**兜底，并提供**重新校验**与**卸载并释放空间**。所有运行时与权重仍安装在外部目录 `~/Library/Application Support/Sonlo/xvc/`，不打入 `Sonlo.app`。
+
+Tradeoff: 移除音色页模型选择器和迁移会议偏好，使习惯在音色页顺手切换模型或配置应用覆盖的用户多点一次侧栏，但消除了概念打架与双入口重复；在线组装依赖上游公开仓库和本地磁盘空间，通过断点续传、镜像源切换与本地目录导入降低网络失败风险。
 
 #### Original integration stages
 
@@ -67,29 +75,43 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 ### Scope
 
-本次仅调整 macOS **音色选择**页和录制弹窗。保留设置侧栏、共享的默认模型、会议偏好及菜单栏当前配置。移除录完即选、未选个人音色时的档位选择器、列表中的技术版本和直接删除按钮。沿用全部验收编号。支持新音色命名和已有音色重命名。暂不做导入录音、按应用绑定某个个人档案或下载组件。
+本次修订包含两阶段，覆盖 macOS 设置界面与本地 X-VC 安装管理：
 
+- **阶段 1（音色页 IA 重构）。** 重构**设置 → 音色选择**（`F5`、`SC6`），移除页内**默认翻译模型**选择器，将**会议偏好**迁至**设置 → 通用**。保留录制、命名、对比试听、重命名、确认删除、安全音频路由与 PTT 锁定规则。
+- **阶段 2（内置 X-VC 安装器）。** 新增 `F6` 与 `SC7`，提供在线一键组装（固定版本与 SHA-256、官方源/国内镜像切换、磁盘预检、进度、取消、断点续传）、导入本地目录兜底、重新校验与卸载释放空间。
 - **Audience.** macOS Sonlo users (and developers testing via `sonlo-cli`) on Apple Silicon Macs who want translated meeting speech rendered in their own voice.
 - **Smallest usable outcome (Stage 1, M1).** Decoupled streaming conversion stage, manifest-verified out-of-process X-VC worker, `160 ms` and `200 ms` step tiers, zero-drift short-turn and tail draining, single-turn fault isolation, screen-lock synchronous muting, and passing replay plus live `LivePrompt` meeting verification via `sonlo-cli`.
 - **Included features by stage.**
   - Stage 1 (M1): `F1` (Local X-VC runtime discovery and verification) and `F2` (Real-time streaming personal voice conversion and fault isolation).
   - Stage 2 (M2): `F3` (Local encrypted voice profile lifecycle) and `F4` (Engine capability negotiation and async session preparation).
-  - Stage 3 (M3): `F5` (macOS personal voice selection, safe preview, and recovery UI).
-- **Relationship to existing contracts.** Supersedes only the local voice conversion deferral item in `doc/macos-ui-redesign/product-design.md` once Stage 3 lands. Preserves all other rules in `doc/macos-ui-redesign/product-design.md`, `doc/offline-voice/product-design.md`, and `doc/engine-ipc/product-design.md`.
+  - Stage 3 (M3) & IA revision (Phase 1): `F5` (macOS voice settings IA, personal voice selection, safe preview, and recovery UI).
+  - Installer expansion (Phase 2): `F6` (Built-in X-VC runtime installation and lifecycle management).
+- **Relationship to existing contracts.**
+  - Supersedes the Voice-page model switcher (`F5-AC1`) in `doc/macos-ui-redesign/product-design.md`; default translation model switching stays on **模型** and the menu bar.
+  - Relocates the entry point of `doc/meeting-prefs/product-design.md` from **音色选择** to **通用**, while preserving all storage, single-session override, fallback, and PTT lock rules.
+  - Supersedes the in-app X-VC downloader deferral previously listed in this contract, while preserving all `F1`–`F4`, `doc/offline-voice/product-design.md`, and `doc/engine-ipc/product-design.md` rules.
 - **Deferred items and non-goals.**
-  - Defer in-app model-pack downloader UI (download progress, resume, mirror management) until after Stage 3.
-  - Do not bundle PyTorch or model weights inside `Sonlo.app`.
-  - Do not support personal voice conversion on the `live-translate` pipeline (prior live evaluation showed high misrecognition).
-  - Do not perform cloud voice cloning or upload reference recordings to external services.
+  - Do not bundle PyTorch, Python, `.py` scripts, or model weights inside `Sonlo.app`.
+  - Do not support personal voice conversion on the `live-translate` pipeline or on Intel Macs.
+  - Do not perform cloud voice cloning, upload reference recordings, or import external audio files as voice recordings.
   - Do not run in-process Rust or CoreML neural inference in v1.
   - Do not auto-switch voices mid-sentence or auto-enable raw microphone passthrough on conversion failure.
+  - Do not support per-app binding to a specific personal voice profile in Meeting Preferences.
+  - Do not host a Sonlo-managed monolithic 7–8 GB prebuilt binary archive in v1.
 
 ### Assumptions and limits
 
-- 已确认的界面方向为重排现有页、三类音色共用一个勾选、在录制弹窗内对比，再选**仅保存**或**使用此音色**，并区分本次和下次会话。
-- 用户确认用自定义名称区分个人音色。重命名和删除位于更多菜单。最大的不确定性是用户能否区分已保存的选择和单次会议覆盖。按 F5-E10 与 F5-E11，让用户在启动前说出下一场和再下一场的声音，核对实际配置。
-
-- 为新音色和旧版无名音色预填可修改的“我的音色 1”等名称。去掉首尾空白后，名称不能为空，也不能与其他个人音色完全相同。允许沿用预填名称，避免强制命名打断试听。结果页按 Esc 保留已生成的音色和预填名称，放弃未提交的改名。
+- **本次已确认方向（2026-12-17）。**
+  - 采用清晰标准方案，同一产品契约下分两阶段连续落地：阶段 1 完成音色页 IA 重构与会议偏好迁移，阶段 2 完成内置 X-VC 安装器与全生命周期管理。
+  - 从**音色选择**移除**默认翻译模型**选择器（统一归回**模型**页，音色页顶部摘要只读显示当前生效模型并提供**前往模型**链接）；将**会议偏好**迁至**通用**页。
+  - 内置 X-VC 安装器采用在线一键组装（固定版本与 SHA-256 校验，提供官方源与国内镜像切换）并保留次级**导入本地目录**兜底。
+- **待确认默认策略（Proposed defaults）。**
+  - Proposed default (TBD): 安装前检查目标卷可用磁盘空间 `>= 12 GB`（约 7 至 9 GB 运行时与权重外预留解压与暂存余量）；空间不足时阻止开始并显示当前可用与所需空间。
+  - Proposed default (TBD): 安装取消或失败时默认保留暂存目录中已下载的权重缓存，方便点**重试**续传避免重下约 5 GB 的 `xvc.pt`，并提供**清理缓存**按钮；安装校验通过并原子切换成功后自动删除暂存目录。
+  - Proposed default (TBD): 卸载 X-VC 仅删除 `~/Library/Application Support/Sonlo/xvc/` 与安装缓存以释放磁盘空间，保留 `voice-profiles/` 中已加密的个人音色档案（重装后无需重录）；若当前选中了个人音色，则自动改回**默认音色**并在确认框明确告知。
+  - Proposed default (TBD): 任意翻译会话处于准备中或运行中，或按住说话键时，禁止发起安装、导入、修复或卸载（避免下载与磁盘写入干扰会议）；安装进行中阻止录制、试听、启动个人音色会话与卸载，但允许随时取消。
+- 已确认的既有个人音色交互原则：录制弹窗内命名与对比，选**仅保存**或**使用此音色**；重命名和删除位于更多菜单；新建与旧版无名档案从“我的音色 1”起分配最小可用正整数；去首尾空白后拒绝空名和重复个人音色名。
+- **Riskiest assumption and validation plan (Phase 2).** 在 macOS Apple Silicon 上，独立 Python 运行时 + PyTorch (MPS) + `soxr` + `Jerrister/X-VC` 依赖树体积大且易含符号链接，需与 `manifest.rs` 的无符号链接校验契约兼容，同时国内与海外网络下载约 6.5 GB 权重易中断。在阶段 2 架构阶段用零变更探针验证独立无符号链接 Python 装配路径，并用离线 mock HTTP 断流/篡改/空间不足测试 + 真实本机端到端安装校验验证。
 
 - **Confirmed user decisions.**
   - Delivery plan: unified three-stage contract, implement and verify Stage 1 (M1) first, report Stage 1 results, then proceed to Stage 2 (M2) and Stage 3 (M3).
@@ -112,7 +134,8 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | SC3 | Pre-ship | Screen lock and session stop release PTT and mute audio synchronously before asynchronous worker teardown, and late worker frames cannot play. A wedged or crashed worker is terminated within its teardown bound and cancels only dependent unfinished turns. | Automated runtime state-machine, fault-injection, and subprocess kill tests. |
 | SC4 | Pre-ship | Voice profiles are encrypted at rest with a Keychain-stored key, plain settings hold only profile ID and version, temporary recordings follow the confirmed retention rule, and active-session exclusivity blocks concurrent extraction or preview. | Automated storage, secret-redaction, Keychain mock, and concurrency integration tests plus `scripts/check-architecture.py`. |
 | SC5 | Pre-ship | Engine `hello` handshake rejects incompatible engines before sending secrets, session startup enters non-blocking `Preparing` state until warm-up converges, and `speechConfig` stays unset when personal voice is active. | Automated `sonlo-ffi` and `sonlo-engine` IPC integration tests plus `scripts/check-architecture.py`. |
-| SC6 | Pre-ship | macOS **音色选择** manages local personal voices without an API key, routes preview audio strictly to headphones or speakers (never `Sonlo Virtual Mic`), honors PTT-hold locks and minimum `700x460 pt` layout, preserves custom names across relaunch and the previous choice until explicit selection, shows the effective voice for each launch, and passes a 30-minute live meeting validation with screen sharing. | Automated `swift test`, `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and live macOS meeting validation report. |
+| SC6 | Pre-ship | macOS **音色选择**以「当前生效状态卡 + 三选一音色来源切换」呈现，不再包含默认翻译模型选择器或会议偏好（**会议偏好**位于**通用**页并保持 `700x460 pt` 可用性）；Gemini 预设稳定排序、就地勾选且支持搜索；**我的音色**分离音色库与 X-VC 本地引擎区，支持无 Google 密钥管理、安全试听路由（永不进入 `Sonlo Virtual Mic`）、自定义命名、PTT 锁定与 Light/Dark `700x460 pt` 布局。 | Automated `swift test`, `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and live macOS UI verification. |
+| SC7 | Pre-ship | 在 Apple Silicon macOS 上，内置 X-VC 安装器可在外部目录完成磁盘预检、官方源/镜像源一键组装（或本地目录导入）、SHA-256 校验与原子切换，安装结果直接通过 `verify_runtime_dir` 且 `Sonlo.app` 仍不含 `.py`/权重/Python；取消、断网重试、校验篡改与卸载均符合原子性与缓存/档案保留约定。 | Automated Rust + Swift offline installer tests (mock HTTP resume/tamper/cancel/ENOSPC/import/uninstall), `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and real local install verification. |
 
 ## Requirements
 
@@ -279,26 +302,28 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 #### How it works
 
-1. 打开**设置 → 音色选择**。先看默认翻译模型和折叠的会议偏好。列表首行始终是**默认音色**。如已选 Gemini 预设，将它移到第二行。接着是**我的音色**和其余 **Gemini 预设**。全页只有一个勾。见 F5-AC1、SC6。
-2. 点**录制我的音色**。先检查本地组件。通过后再进入授权和录制。没有 Google 密钥也能完成这些步骤。见 F5-AC2、F5-AC6、SC6。
-3. 录完后，弹窗从录制切到**听听你的译音**。在**音色名称**里输入“工作会议”。选英语、日语或中文，对比同一句内置样音的**转换前**与**转换后**。点**仅保存**或**使用此音色**后回到列表。见 F5-AC3、F5-AC7、F5-AC11、SC6。
-4. 启动前核对会议偏好。实际使用个人音色时，Sonlo 用 Gemini Live 翻译，再在本机转换音色。等到**已就绪**再按住说话键。见 F5-AC8、SC5、SC6。
-5. 如果一句话转换中断，按提示分段重说。切换档位或音色时，先确认下次启动将使用的配置。见 F5-AC4、F5-AC9、SC6。
+1. 打开**设置 → 音色选择**。顶部「当前生效」状态卡直接显示下次启动将使用的音色、来源标签和生效翻译模型（右侧提供**前往模型**入口）。若会话正在准备或运行，或**通用 → 会议偏好**已指定一次性应用覆盖，在同一顶部卡片内并列呈现**本次会话**、**下次启动**及取消/停止/故障恢复操作。见 F5-AC1、F5-AC8、F5-AC13、SC6。
+2. 中部使用三选一来源分段切换浏览**默认音色**、**我的音色**或**Gemini 预设**。切换分段只切换浏览内容，不自动改动已保存的全局选择；当前生效来源在分段上保持标记。见 F5-AC1、F5-AC13、SC6。
+3. 在**默认音色**面板可一键选用默认音色。在**Gemini 预设**面板可搜索并就地勾选预设或试听，列表顺序保持稳定不跳动、不滚回页顶；未配置 Google 密钥时该面板显示**前往模型**引导，不影响本地个人音色。见 F5-AC1、F5-AC2、F5-AC13、SC6。
+4. 在**我的音色**面板，上方为**本机音色库**（录制、选择、对比试听、重命名与删除），下方为独立的**本地转换引擎（X-VC）**卡片（未安装时引导一键安装或本地导入；已安装时收纳引擎状态、转换档位、重新校验与卸载）。见 F5-AC2、F5-AC4、F5-AC6、F5-AC13、F6、SC6、SC7。
+5. 录制与对比沿用弹窗流程：点**录制我的音色**前先检查本地组件（未装时直接打开 X-VC 安装引导，不弹麦克风授权）；组件就绪后确认声音授权并录满 20 至 30 秒，在原弹窗内命名并对比内置样音的**转换前**与**转换后**，点**仅保存**或**使用此音色**返回列表。见 F5-AC3、F5-AC7、F5-AC11、F5-AC12、SC6。
+6. **会议偏好**统一放在**设置 → 通用**（紧邻**翻译语言**与**会议开始时提示开启翻译**），保存应用的目标语言和音色并手动指定单次覆盖。见 F5-AC13、SC6。
 
 #### Rules
 
-- **F5-AC1.** On **音色选择**, the user picks exactly one voice across **默认音色**, Gemini preset voices, and **我的音色**. Internally, Sonlo preserves the selected Gemini preset separately from the selected personal voice profile ID and version. Switching voice while PTT is held is blocked; switching voice during an active idle session saves immediately and takes effect at the next session start.
-- **F5-AC2.** **我的音色** appears as an independent local section on **音色选择** that lets the user create, preview, select, or delete local profiles even when no Google API key is configured.
-- **F5-AC3.** Built-in multilingual sample comparison (original translated voice vs personal-voice converted output) routes audio strictly to the user's headphones or system speakers and never writes to `Sonlo Virtual Mic`. Preview is blocked while PTT is held or while a translation session is active, and stops immediately on page exit, window close, voice switch, PTT press, or safety events (`ScreenLock`, sleep, quit).
-- **F5-AC4.** **音色选择** displays clear step-tier selection (`160 ms` 低延迟 default, `200 ms` 稳态), distinguishes **已选择**, **准备中**, **已就绪**, and **故障** states, and provides direct recovery actions when the local X-VC runtime is missing, warm-up fails, or GPU overload occurs (**重试**, **切换至 200 ms 稳态档**, **改用默认音色**).
-- **F5-AC5.** All new controls fit cleanly without clipping or horizontal overflow at both default (`820x600 pt`) and minimum (`700x460 pt`) Settings window sizes and expose descriptive Chinese accessibility labels for VoiceOver.
-- **F5-AC6.** 仅浏览默认或预设音色时，不启动 X-VC 检查。主动使用个人音色工具只授权本次本地操作，不改变会议选择。读取本地档案列表与检查组件分开。用户主动录制、对比、选用个人音色或重新检查时，才检查所需组件。组件缺失或校验失败时，在**我的音色**内给出原因、实际目录、**复制路径**和**重新检查**。禁止开始录制或转换，也不弹麦克风授权。已有档案和全局勾选保持不变。启动会话仍按 F1 独立校验。
-- **F5-AC7.** 按 F3 授权和录制。提供可选朗读稿、计时和 20 秒标记。录满 20 秒可点**完成录制**，到 30 秒自动结束。提取成功后保存档案，保留原勾选。在原弹窗内切到对比页。首次试听和返回列表遵循下表。已有档案可从对应行重新对比，点名称即可选用。选中后在个人区显示档位。档位数值表示处理步长，不承诺端到端延迟。
-- **F5-AC8.** 将模型选择器标为**默认翻译模型**，保留主动改模型的原有重启规则。选用个人音色前说明“使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。”不改写默认或备用模型。下次已指定应用且其预设有效时，明确显示应用、预设和**取消本次偏好**。该预设仅覆盖这一次启动。跟随我的音色时沿用全局个人档案。会话期间只用已确认的运行配置显示**本次会话**。音色、模型或档位有差异时再显示**下次启动**。个人音色显示对应档案的名称。准备中禁止说话，停止后不补发按键。
-- **F5-AC9.** 故障提示说明受影响的是录制、试听、单句还是整个会话。试听失败可重新试听，准备失败可重试启动。单句过载不自动重启。160 ms 过载时可选稳态或默认音色，200 ms 过载时不再推荐同一档。更改只影响下次启动。会话中若恢复操作会重启，按钮明确写**重启会话**。按住说话键时禁止改选、切档、删除和重启，松开后不补执行。
+- **F5-AC1.** On **音色选择**, the user maintains exactly one saved global voice across **默认音色**, **我的音色**, and **Gemini 预设**. Switching the three-way source tab changes only the visible panel and never mutates the saved global choice. Internally, Sonlo preserves the selected Gemini preset separately from the selected personal voice profile ID and version. Switching voice while PTT is held is blocked; switching voice during an active idle session saves immediately and takes effect at the next session start.
+- **F5-AC2.** **我的音色** appears as a dedicated source tab on **音色选择** that lets the user install X-VC, create, preview, select, rename, or delete local profiles even when no Google API key is configured.
+- **F5-AC3.** Built-in multilingual sample comparison (original translated voice vs personal-voice converted output) routes audio strictly to the user's headphones or system speakers and never writes to `Sonlo Virtual Mic`. Preview is blocked while PTT is held, while X-VC installation is running, or while a translation session is active, and stops immediately on page exit, window close, voice switch, PTT press, or safety events (`ScreenLock`, sleep, quit).
+- **F5-AC4.** **我的音色** isolates X-VC runtime status (**未安装**, **安装中**, **已就绪**, **校验失败**), step-tier selection (`160 ms` 低延迟 default, `200 ms` 稳态), and engine management inside the **本地转换引擎（X-VC）** card; active session states (**准备中**, **已就绪**, **故障**) and session recovery actions (**重试**, **切换至 200 ms 稳态档**, **改用默认音色**, **停止会话**) appear in the top current-voice summary card.
+- **F5-AC5.** All controls on **音色选择** and relocated **会议偏好** on **通用** fit cleanly without clipping or horizontal overflow at both default (`820x600 pt`) and minimum (`700x460 pt`) Settings window sizes and expose descriptive Chinese accessibility labels for VoiceOver.
+- **F5-AC6.** 仅浏览**默认音色**或**Gemini 预设**时，不启动 X-VC 检查。打开**音色选择**只读取本地档案列表，不触发重量级 SHA-256 校验。用户主动点**录制我的音色**、**对比试听**、选用个人音色或**重新校验**时，才检查所需组件。组件缺失或校验失败时，在**本地转换引擎（X-VC）**卡片内给出原因、实际目录、**一键安装 X-VC…**（或**修复安装…**）、**导入本地目录…**与**重新校验**。禁止开始录制或转换，也不弹麦克风授权。已有档案和全局勾选保持不变。启动会话仍按 F1 独立校验。
+- **F5-AC7.** 按 F3 授权和录制。提供可选朗读稿、计时和 20 秒标记。录满 20 秒可点**完成录制**，到 30 秒自动结束。提取成功后保存档案，保留原勾选。在原弹窗内切到对比页。首次试听和返回列表遵循下表。已有档案可从对应行重新对比，点名称即可选用。转换档位位于**本地转换引擎（X-VC）**卡片内（仅在组件已就绪时显示）。档位数值表示处理步长，不承诺端到端延迟。
+- **F5-AC8.** **音色选择**页不再提供默认翻译模型选择器，顶部状态卡只读显示当前生效模型并提供**前往模型**链接；默认模型与备用模型继续在**模型**页与菜单栏管理，保持原有重启规则。选用个人音色时，**我的音色**分组提示“使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。”不改写默认或备用模型。下次已指定应用且其预设有效时，在顶部状态卡明确显示应用、预设和**取消本次偏好**。该预设仅覆盖这一次启动。跟随我的音色时沿用全局个人档案。会话期间只用已确认的运行配置显示**本次会话**。音色、模型或档位有差异时再显示**下次启动**。个人音色显示对应档案的名称。准备中禁止说话，停止后不补发按键。
+- **F5-AC9.** 故障提示说明受影响的是录制、试听、安装、单句还是整个会话。试听失败可重新试听，准备失败可重试启动。单句过载不自动重启。160 ms 过载时可选稳态或默认音色，200 ms 过载时不再推荐同一档。更改只影响下次启动。会话中若恢复操作会重启，按钮明确写**重启会话**。按住说话键时禁止改选、切档、删除、安装、卸载和重启，松开后不补执行。
 - **F5-AC10.** 在档案的**更多**菜单内提供**删除**。确认框标明完整音色名称、删除后需重录，以及删除已选音色时将改用默认音色。取消或失败保留原选择。按 F3 保护本次会话正在使用的档案。删除成功后停止该档案的试听，按 F3-AC5 清理选择。已记住的预设不自动启用。
-- **F5-AC11.** 在录制弹窗的对比页提供**音色名称**输入框。切换样音、语种或重试试听时保留输入。点**仅保存**或**使用此音色**都保存名称。已有音色可从对应行的**更多 → 重命名**修改。名称只在本机加密保存，随档案删除。改名无需重新录制、重新提取或配置 Google 密钥。改名成功后，列表、试听、准备提示、本次会话、下次启动、删除确认和 VoiceOver 都使用新名称。宽度不足时允许截断，悬停及 VoiceOver 可读完整名称。改名不改变勾选、档位或会话。改名失败保留原名和输入，允许重试。
+- **F5-AC11.** 在录制弹窗的对比页提供**音色名称**输入框。切换样音、语种或重试试听时保留输入。点**仅保存**或**使用此音色**都保存名称。已有音色可从对应行的**更多 → 重命名**修改。名称只在本机加密保存，随档案删除。改名无需重新录制、重新提取或配置 Google 密钥。改名成功后，顶部状态卡、列表、试听、准备提示、本次会话、下次启动、删除确认和 VoiceOver 都使用新名称。宽度不足时允许截断，悬停及 VoiceOver 可读完整名称。改名不改变勾选、档位或会话。改名失败保留原名和输入，允许重试。
 - **F5-AC12.** 对新建和旧版无名档案，从“我的音色 1”开始取未占用的最小正整数，补名后保持稳定。去掉首尾空白后，拒绝空名称和与其他个人音色完全相同的名称。保留输入并在输入框下说明原因，修正后才可提交。取消重命名保留原名。新建结果页按 Esc 保留预填名称，放弃未提交的改名。名称与预设相同时，在同一处可能混淆的提示中标明“个人音色”或“Gemini 预设”。
+- **F5-AC13.** **音色选择**采用「顶部当前生效状态卡 + 中部三选一来源切换（**默认音色** / **我的音色** / **Gemini 预设**）」。打开**音色选择**默认定位到当前生效音色所属的来源分段。**Gemini 预设**按目录稳定顺序展示并就地高亮已选项，提供按名称或风格关键词的即时搜索（不区分大小写，无匹配时显示清空搜索提示），点击预设不改变列表顺序、不强制滚动页顶。**会议偏好**从**音色选择**迁至**设置 → 通用**，位于**翻译语言**与**会议开始时提示开启翻译**区域，保留全部应用增删改与单次覆盖能力。
 
 #### Recording sheet and comparison
 
@@ -351,3 +376,56 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | F5-E19 | F5-AC8, F5-AC10, F5-AC11 | 本次使用“工作会议”，下次选择“日常聊天” | 将“工作会议”改名为“客户演示” | 本次名称更新，未重启。下次仍为“日常聊天”。停止后打开删除确认，显示“客户演示”。 |
 | F5-E20 | F5-AC11, F5-AC12 | 已有“日常聊天” | 将另一条改为空格或“ 日常聊天 ”，再改为“ 客户演示 ” | 前两次无法提交，保留输入。最后保存为“客户演示”。写入失败可重试，取消则保留原名。 |
 | F5-E21 | F5-AC12 | 已有“我的音色 1”和一条旧版无名音色 | 升级后重开，再录制一条并在结果页输入新名称后按 Esc | 旧音色稳定显示“我的音色 2”，无需重录。新音色保留“我的音色 3”。原勾选不变。 |
+| F5-E22: 来源切换不改选 | F5-AC1, F5-AC13 | 当前生效为 Gemini 预设 `Kore` | 打开**音色选择**，切到**我的音色**查看组件，再切回**Gemini 预设** | 打开时默认停在**Gemini 预设**；切到**我的音色**后顶部状态卡仍为 `Kore`，全局选择不变；切回**Gemini 预设**时 `Kore` 仍在原位置就地打勾。 |
+| F5-E23: 预设搜索与无跳动选择 | F5-AC13 | 已载入 30 个 Gemini 预设，当前选中 `Aoede` | 搜索“kor”并点击 `Kore`，再清空搜索 | 搜索仅显示匹配项；点 `Kore` 后顶部状态卡更新为 `Kore`，列表顺序不变、不跳回页顶；清空搜索后 `Kore` 在原序位置打勾。 |
+| F5-E24: 会议偏好迁至通用页 | F5-AC5, F5-AC8, F5-AC13 | 在 `700x460 pt` 下打开**通用**与**音色选择** | 在**通用 → 会议偏好**添加 `us.zoom.xos`（日语 + `Kore`）并点**下次使用**，再切到**音色选择** | **音色选择**无模型选择器也无会议偏好编辑表单，但顶部状态卡清晰显示一次性 `us.zoom.xos · Kore` 覆盖及**取消本次偏好**。 |
+
+---
+
+### Feature 6: Built-in X-VC runtime installation and lifecycle management
+
+#### User story
+
+> To start using my own voice in Sonlo without manually configuring Python environments, PyTorch, or model weights,
+> as a macOS Sonlo user on Apple Silicon,
+> I want Sonlo to install, verify, repair, import, and uninstall the external X-VC runtime from Settings with clear progress and safe recovery.
+
+- **Related success criteria.** `SC1`, `SC6`, `SC7`
+- **Boundaries and dependencies.** Phase 2. Installs strictly into external directory `~/Library/Application Support/Sonlo/xvc/` (zero `.py`, Python, or weights bundled inside `Sonlo.app`). Installed output must pass `F1-AC2` (`verify_runtime_dir` with full SHA-256 and zero symlinks). Requires Apple Silicon (`arm64`) macOS.
+
+#### Rules
+
+- **F6-AC1.** Before starting an online installation, Sonlo checks hardware architecture (`arm64` Apple Silicon required), active-session/PTT lock (`Proposed default (TBD):` reject start while any translation session is preparing or running, or while PTT is held), and target volume free disk space (`Proposed default (TBD): >= 12 GB` required; `< 12 GB` blocks start and reports available vs required GB). The confirmation sheet displays estimated footprint, target path, third-party model/license notice (`Jerrister/X-VC`, `GLM-4-Voice-Tokenizer`, `ERes2Net`), and a download source selector (**官方源** default, or **国内镜像**).
+- **F6-AC2.** Online installation assembles the runtime inside an isolated staging directory outside `xvc/` using pinned upstream commits/package versions and pinned SHA-256 digests: standalone non-symlink Python runtime + pinned inference dependencies (`torch`, `soxr`, etc.), pinned `Jerrister/X-VC` inference code, model checkpoints (`xvc.pt`, `glm-4-voice-tokenizer`, `ERes2Net`), Sonlo's `workers/xvc/` bridge scripts, locally patched `configs/xvc.yaml`, and generated `manifest.json`. Sonlo runs full `verify_runtime_dir` verification on the staged directory before atomically activating it into `~/Library/Application Support/Sonlo/xvc/`. Any checksum mismatch, symlink violation, or verification failure aborts activation and leaves any previously installed runtime untouched.
+- **F6-AC3.** During installation, the UI shows the current stage (`检查环境` / `准备 Python 环境` / `下载模型权重` / `组装与校验`), byte-level download progress for model files, and a **取消安装** control. Cancelling terminates active transfers and installer subprocesses within `<= 3 s` and leaves any existing `xvc/` runtime intact. `Proposed default (TBD):` Downloaded artifact caches in the staging directory are preserved on cancel or failure so **重试** resumes via HTTP Range without re-downloading completed files, and a **清理缓存** action removes partial downloads on demand; on successful activation, temporary staging files are removed automatically.
+- **F6-AC4.** Sonlo passes zero Google API keys and zero Keychain profile encryption keys to any installer subprocess or network request, and redacts any sensitive environment values from installer logs and errors.
+- **F6-AC5.** As a secondary fallback, **导入本地目录…** lets the user select a local directory containing a complete X-VC runtime. Sonlo validates required files, zero-symlink constraint, and `manifest.json` + SHA-256 integrity (`verify_runtime_dir`) before copying atomically into `~/Library/Application Support/Sonlo/xvc/`. Invalid or tampered directories are rejected with a specific reason without altering the existing runtime or source folder.
+- **F6-AC6.** Once installed, the **本地转换引擎（X-VC）** card displays ready state and disk usage, exposes **重新校验** (running full `verify_runtime_dir` on demand and offering **修复安装…** if damaged), **打开目录**, and **卸载并释放空间…**. Uninstallation requires explicit confirmation naming the freed space and profile impact, deletes `~/Library/Application Support/Sonlo/xvc/` and installer staging cache, and `Proposed default (TBD):` preserves encrypted `voice-profiles/` while reverting an active personal-voice selection to **默认音色**.
+- **F6-AC7.** While installation, import, or uninstallation is running, personal-voice recording, preview, profile extraction, and personal-voice session launch are blocked with an in-progress notice; starting a non-personal-voice session remains unaffected (or once a session starts, new install/import/uninstall actions stay blocked until stopped per F6-AC1).
+
+#### Installer state transitions
+
+| Current state | Trigger event | Guard condition | Next state | Observable outcome |
+| ------------- | ------------- | --------------- | ---------- | ------------------ |
+| `NotInstalled` | User clicks **一键安装 X-VC…** and confirms | Apple Silicon, no active session, free space `>= 12 GB` | `Installing` | Enters staged assembly with progress; existing selection unchanged. |
+| `NotInstalled` or `Damaged` | User clicks **一键安装 X-VC…** | Intel Mac or free space `< 12 GB` or session active | Unchanged | Blocked before download with concrete hardware, space, or session reason. |
+| `NotInstalled` or `Damaged` | User selects folder via **导入本地目录…** | Directory passes full verification | `Ready` | Copied atomically to `xvc/`; card updates to **已就绪** with disk size. |
+| `Installing` | All artifacts verified & `verify_runtime_dir` passes | Staging valid | `Ready` | Atomically activates `xvc/`; staging cleaned; user can immediately record. |
+| `Installing` | Network drop, HTTP error, or checksum mismatch | Staging fails | `Failed` | Existing `xvc/` untouched; error shows stage, **重试（续传）**, **切换下载源**, **清理缓存**. |
+| `Installing` | User clicks **取消安装** or app quits | Active transfer/process | `NotInstalled` (or prior `Ready`) | Subprocesses stop `<= 3 s`; existing runtime intact; partial cache kept per policy. |
+| `Ready` | User clicks **重新校验** and tamper detected | `verify_runtime_dir` fails | `Damaged` | Reports exact failure reason; offers **修复安装…** and **卸载并释放空间…**. |
+| `Ready` or `Damaged` | User confirms **卸载并释放空间…** | No active session and PTT not held | `NotInstalled` | Deletes `xvc/` and staging cache; preserves encrypted profiles; reverts selected personal voice to **默认音色**. |
+
+#### Key examples
+
+| Example | Related rule | Given: context and input | When: action or event | Then: expected outcome |
+| ------- | ------------ | ------------------------ | --------------------- | ---------------------- |
+| F6-E1: Disk space boundary accepted and rejected | F6-AC1 | Target volume has `11.9 GB` free vs `12.0 GB` free (`Proposed default (TBD)`) | User starts online install | `11.9 GB` blocks before downloading and shows required vs available GB; `12.0 GB` proceeds to installation. |
+| F6-E2: Unsupported architecture blocked | F6-AC1 | App runs on Intel (`x86_64`) Mac | User opens **一键安装 X-VC…** | Blocked upfront with an Apple Silicon requirement notice; zero bytes downloaded. |
+| F6-E3: Staged online install activates cleanly | F6-AC2, F6-AC4 | Apple Silicon, `>= 12 GB` free, valid upstream/mirror responses | User runs **一键安装 X-VC…** | Staging downloads, verifies SHA-256, assembles non-symlink runtime, passes `verify_runtime_dir`, atomically activates `xvc/`, clears staging, and sends zero API or profile keys. |
+| F6-E4: Tampered artifact rejected atomically | F6-AC2 | Existing valid `xvc/` (or empty dir); mock server returns 1-byte tampered `xvc.pt` | User runs install/repair | Checksum mismatch aborts activation; previous `xvc/` remains valid (or stays uninstalled) with zero partial files inside `xvc/`. |
+| F6-E5: Cancel & resume preserves download progress | F6-AC3 | Download reaches 60% of `xvc.pt` | User cancels, then clicks **重试** (or switches to **国内镜像** and retries) | Cancel stops transfer within `<= 3 s`; retry sends Range request from cached offset instead of restarting from 0 bytes; **清理缓存** deletes cached partials. |
+| F6-E6: Local directory import valid vs tampered | F6-AC5 | Local folder A has valid `manifest.json` + hashes; folder B has a symlink or missing weight | User imports A vs B via **导入本地目录…** | B is rejected with concrete reason and leaves `xvc/` unchanged; A is copied atomically to `xvc/`, passes `verify_runtime_dir`, and reaches **已就绪**. |
+| F6-E7: Uninstall frees runtime and preserves profiles | F6-AC6 | X-VC is **已就绪**; personal voice “工作会议” is saved and selected; no session running | User confirms **卸载并释放空间…** | `xvc/` and staging cache are deleted; encrypted “工作会议” profile stays intact; global voice reverts to **默认音色**. |
+| F6-E8: Session active blocks install and uninstall | F6-AC1, F6-AC7 | Translation session is running or PTT is held | User attempts install, import, or uninstall | Action is blocked with an active-session notice; live meeting audio is unaffected. |
+| F6-E9: Packaging stays clean | F6-AC2, SC7 | Built `Sonlo.app` after Phase 2 | Run `./apps/macos/build.sh --smoke-only` | `Sonlo.app` passes strict signing and contains zero `.py`, `.pt`, `.pth`, `.safetensors`, `.onnx`, or `python3` files. |

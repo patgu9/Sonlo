@@ -161,7 +161,7 @@ Swift 的 `PersonalVoiceClient` actor 提供 `catalog() async throws -> VoiceCat
 
 ### 事件提交顺序
 
-1. 进入录制前检查会话、PTT 和组件。20 秒起允许完成，30 秒自动结束。最终以 WAV 样本计数和既有质量检查为准。提取返回具体档案，移除提取路径中的 `selectPersonalVoice`。原弹窗进入 comparing，默认不播放，旧勾选不变。
+1. 进入录制前检查会话、PTT 和组件。20 秒起允许完成，30 秒自动结束。最终按 WAV 的 PCM 数据字节数校验时长，再执行既有质量检查。提取返回具体档案，移除提取路径中的 `selectPersonalVoice`。原弹窗进入 comparing，默认不播放，旧勾选不变。
 2. `finishComparison(_ draft: ComparisonDraft, choice: SaveChoice) async` 冻结提交对象。使用前再次检查组件。按目标 ID 提交名称，成功才发布新目录。仅保存保持选择。使用时再次核对同一操作、目标 ID 和档案格式版本、按键和会话条件，再调用唯一的 `changeVoice`。提交中防止双击。名称已写入但已禁止切换时保留名称和原选择，不在松键后补执行。输入冲突或写入错误回到原草稿。若目录版本冲突，重新获取目标当前名称，保留用户输入，重新确认后再绑定新版本提交。不得自动覆盖其他窗口的修改。Esc 在对比页丢弃尚未提交的改名。已发送的写入以实际提交结果为准。
 3. 建立独立的目录刷新代次和交互令牌。启动写操作时废止旧读结果，结束后重读权威快照。写操作串行，禁止旧查询、旧视图任务、关闭页面后的检查结果重新选用或弹窗。Actor 在 await 时可重入，不能单靠 actor 保证跨调用顺序。待用选择变更或用户主动选了其他行时废止旧选用令牌。
 4. 语音相关操作在入口和异步提交前共享按键判定。覆盖 `hotkeyState` 的 held、awaitingRelease 和已发送的 down，不能只看 `isPTTPressed`。当前 `hotkeyState` 标有 `@ObservationIgnored`，应让原枚举参与观察，派生只读的 `voiceChangesBlocked` 供视图和命令共用。不要另存同步布尔值。准备或会话运行时禁用录制、提取和个人试听。只保护实际启动中或已确认的档案免于删除，同时保留 Rust 删除租约。改名无需占用音频设备或重启会话。
@@ -205,6 +205,8 @@ Swift 的 `PersonalVoiceClient` actor 提供 `catalog() async throws -> VoiceCat
 | SC5、SC6，E4、E10、E11、E19 | 表驱动比较预告、发出的启动参数和确认后的展示，覆盖会议覆盖、未加载目录、已知失效、无配置回报及同名来源。改名期间会话启动次数不变。仅明确切换默认模型按原有规则重启。 |
 | SC2、SC3、SC5、SC6，E5、E12、E14 | 准备时按键不补发。停止或锁屏不等待存储，旧会话就绪不复活。160 ms 单句故障后改 200 ms，本次仍为 160 ms，下一次为 200 ms。未显式重启时不重播、不透传、不自动启用预设。 |
 | SC6，E6、E18 至 E21 | 在 700×460 和 820×600 pt、浅色和深色下验证单勾选、焦点、长名称、重名提示、中文 VoiceOver、确认框和按钮可见性。允许纵向滚动。保留菜单跟踪时麦克风子项身份不变。 |
+
+**录音边界复核。** [VoiceWAV.pcm 和 finish](../../apps/macos/Sources/SonloMacCore/Services/PersonalVoiceRecorder.swift) 使用去掉 WAV 头的 Data，count 的单位是字节。[测试录音器](../../apps/macos/Tests/SonloMacTests/PhysicalPreviewTests.swift) 也按字节追加数据。24,000 采样点/秒 × 单声道 × 2 字节/采样点 = 48,000 字节/秒。时长条件为 `960_000 <= pcm.count <= 1_440_000`。用内置样音的格式头和合成 PCM 复跑 Swift 解析与时长判断，955,200 和 1,444,800 字节被拒绝，两端点均通过。该探针只验证格式和时长，不覆盖麦克风采集或语音质量。
 
 完整验收按 [AGENTS.md](../../AGENTS.md) 串行执行。Rust 命令先设置 `export PATH="$HOME/.cargo/bin:$PATH"`。运行两组锁定的 workspace 测试、Python 3.12 离线 X-VC 测试、`swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel`、`./scripts/lint.sh` 和 `./apps/macos/build.sh --smoke-only`。实机用已校验的外置组件、获授权录音和耳机，复核准备、试听隔离、锁屏、故障恢复和共享屏幕的 30 分钟会议。记录构建提交、环境及结果。HTML 设计稿检查不能代替原生验收。
 

@@ -56,8 +56,8 @@ struct PersonalVoiceTests {
         let model = makeModel(offline: true)
         model.selectedSection = .voice
         model.voicePage.setWindowVisible(true, model: model)
-        for _ in 0..<100 where model.personalVoice.runtime == nil { try await Task.sleep(for: .milliseconds(2)) }
-        #expect(model.personalVoice.runtime?.ready == true)
+        await model.refreshProfiles()
+        #expect(model.personalVoice.runtime == nil)
         #expect(model.voicePage.state == .needsSetup)
         let kore = try #require(GeminiVoice("Kore"))
         model.setVoice(kore)
@@ -70,11 +70,12 @@ struct PersonalVoiceTests {
         #expect(ok)
         #expect(!FileManager.default.fileExists(atPath: recording.file.path))
         #expect(model.personalVoice.profiles == [FakePersonalVoices.profile])
-        #expect(store.load().selectedVoiceSource == .personal(profileID: id, version: 1))
-        #expect(model.selectedGeminiVoiceForCheckmark == nil)
+        #expect(store.load().selectedVoiceSource == .gemini(kore))
+        #expect(model.selectedGeminiVoiceForCheckmark == kore)
+        model.cancelPersonalVoiceRecording()
         await model.deletePersonalVoice(profileID: id)
         #expect(model.personalVoice.profiles.isEmpty)
-        #expect(store.load().selectedVoiceSource == .defaultVoice)
+        #expect(store.load().selectedVoiceSource == .gemini(kore))
         #expect(store.load().personalVoiceProfileID == nil)
         #expect(model.geminiVoice == kore)
         #expect(model.voicePage.state == .needsSetup)
@@ -151,8 +152,8 @@ struct PersonalVoiceTests {
         model.setVoice(GeminiVoice("Kore"))
         model.selectPersonalVoice(profileID: id, version: 1)
         await engine.voices.setReady(false)
-        await model.refreshPersonalVoice()
-        guard case .fault(let missing) = model.personalVoice.status else { Issue.record("Missing runtime"); return }
+        await model.perform(.recheck)
+        guard let missing = model.personalVoice.runtimeFault else { Issue.record("Missing runtime"); return }
         let runtime = await engine.voices.runtime
         #expect(missing.kind == .runtimeMissing(expectedDir: runtime.expectedDir))
         #expect(missing.offersRetry && missing.offersDefaultVoiceFallback)
@@ -168,6 +169,7 @@ struct PersonalVoiceTests {
         guard case .fault(let fault) = model.personalVoice.status else { Issue.record("Missing overload"); return }
         #expect(fault.offersSteadyTierSwitch && model.isSessionRunning)
         model.switchToSteadyTierAndRecover()
+        #expect(model.nextVoiceTitle.contains("200"))
         #expect(store.load().personalVoiceTier == .steady200 && model.needsSessionRestart)
         #expect(model.lastErrorMessage == nil)
         model.fallbackToDefaultVoice()
@@ -209,6 +211,7 @@ struct PersonalVoiceTests {
         let voice = try #require(GeminiVoice("Kore"))
         #expect(model.saveMeetingPreference(bundleID: "org.call", language: "ja", voice: voice))
         model.selectMeetingApps(["org.call"])
+        #expect(model.nextVoiceTitle.contains("Kore"))
         model.startSession()
         let config = try #require(engine.snapshotState().configs.last)
         #expect(config.voice == voice && config.personalVoice == nil)
@@ -225,7 +228,7 @@ struct PersonalVoiceTests {
         let model = makeModel()
         model.setVoice(GeminiVoice("Kore"))
         model.selectPersonalVoice(profileID: id, version: 1)
-        await model.refreshPersonalVoice()
+        await model.refreshProfiles()
         let restored = makeModel()
         #expect(restored.selectedVoiceSource == .defaultVoice && restored.personalVoiceProfileID == nil)
         #expect(restored.geminiVoice == GeminiVoice("Kore") && restored.selectedGeminiVoiceForCheckmark == nil)
@@ -277,5 +280,73 @@ struct PersonalVoiceTests {
             #expect(!output.playing && model.personalVoice.preview == nil)
             model.stopSession()
         }
+    }
+}
+
+extension PersonalVoiceTests {
+    /// [TC-MAC-721]
+    @Test(arguments: [SaveChoice.saveOnly, .use])
+    func comparison_explicitChoice_persistsOnlyIdentity(_ choice: SaveChoice) async throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(offline: true)
+        let kore = try #require(GeminiVoice("Kore"))
+        model.setVoice(kore)
+        await model.refreshProfiles()
+        #expect(await engine.voices.checks == 0)
+        await engine.voices.setReady(false)
+        await model.perform(.record)
+        #expect(model.personalVoice.step == nil && model.personalVoice.runtimeFault != nil)
+        await engine.voices.setReady(true)
+        await model.perform(.record)
+        guard case .consent = model.personalVoice.step else { Issue.record("Missing consent"); return }
+        let file = try ManagedRecording(root: root, id: "record")
+        try Data([1]).write(to: file.file)
+        let extracted = await model.extractRecordedPersonalVoice(taskID: "record", consentConfirmed: true)
+        #expect(extracted && model.selectedVoiceSource == .gemini(kore))
+        #expect(model.personalVoice.draft?.target.id == id)
+        model.personalVoice.draft?.input = "   "
+        #expect(model.nameError != nil)
+        model.personalVoice.draft?.input = "  客户演示  "
+        model.personalVoice.draft?.sample = .ja
+        await model.finishComparison(choice)
+        #expect(model.personalVoice.step == nil)
+        #expect(model.personalVoice.snapshot?.rows.first?.name == "客户演示")
+        #expect(!String(describing: defaults.defaults.dictionaryRepresentation()).contains("客户演示"))
+        #expect(store.load().selectedVoiceSource == (choice == .use ? .personal(profileID: id, version: 1) : .gemini(kore)))
+        let target = try #require(model.personalVoice.snapshot?.rows.first)
+        await model.perform(.compare(target))
+        #expect(model.personalVoice.draft?.target.id == id)
+        model.cancelPersonalVoiceRecording()
+        #expect(model.personalVoice.draft == nil)
+        model.editVoice(target, as: .rename)
+        model.personalVoice.draft?.input = "草稿"
+        await engine.voices.externalRename()
+        await model.finishComparison(.saveOnly)
+        #expect(model.personalVoice.draft?.input == "草稿" && model.personalVoice.editorError != nil)
+        #expect(model.personalVoice.snapshot?.rows.first?.name == "外部修改")
+        await model.finishComparison(.saveOnly)
+        #expect(model.personalVoice.snapshot?.rows.first?.name == "草稿")
+    }
+
+    /// [TC-MAC-722]
+    @Test func selection_heldBeforeLaunch_preventsDeferredChanges() async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel(offline: true)
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        let voice = try #require(model.personalVoice.snapshot?.rows.first)
+        model.handleHotkeyPressed()
+        #expect(model.voiceChangesBlocked)
+        await model.perform(.use(voice))
+        model.handleHotkeyReleased()
+        #expect(model.selectedVoiceSource == .defaultVoice)
+        await model.perform(.use(voice))
+        #expect(model.nextVoiceTitle.contains(voice.name))
+        model.editVoice(voice, as: .delete)
+        model.cancelPersonalVoiceRecording()
+        #expect(model.personalVoiceProfileID == id)
+        model.editVoice(voice, as: .delete)
+        await model.finishComparison(.saveOnly)
+        #expect(model.selectedVoiceSource == .defaultVoice)
     }
 }

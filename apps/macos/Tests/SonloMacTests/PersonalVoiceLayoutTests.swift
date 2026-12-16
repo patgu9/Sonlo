@@ -42,7 +42,7 @@ struct PersonalVoiceLayoutTests {
         _ = await engine.voices.extract("fixture")
         let model = AppModel(settingsStore: UserDefaultsSettingsStore(userDefaults: defaults.defaults),
                              keychainStore: InMemoryKeychainStore(), hotkeyController: FakeHotkeyController(),
-                             engineClient: engine)
+                             engineClient: engine, profileKeyStore: FixtureProfileKeys())
         model.personalVoice.profiles = [FakePersonalVoices.profile]
         model.selectPersonalVoice(profileID: FakePersonalVoices.profile.id, version: 1)
         let controller = SettingsWindowController(model: model, activateApplication: {})
@@ -66,7 +66,7 @@ struct PersonalVoiceLayoutTests {
         window.orderOut(nil)
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
-        await model.refreshPersonalVoice()
+        await model.refreshProfiles()
         let minimum = NSSize(width: 700, height: 460)
         let path = await engine.voices.runtime.expectedDir
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -80,9 +80,9 @@ struct PersonalVoiceLayoutTests {
                         kind: overload ? .turnOverload(activeTier: .lowLatency160, recommendedTier: .steady200)
                                        : .runtimeMissing(expectedDir: path)))
                     let steady = "切换至 200 ms 稳态档"
-                    let labels = ["转换延迟档位", "我的音色 aaaaaa", "删除我的音色 aaaaaa", "录制新音色",
-                                  "试听语种", "试听原声", "试听我的音色", "重试个人音色", "改用默认音色"]
-                        + (overload ? [steady] : [])
+                    let labels = ["转换档位", "我的音色 1", "更多 我的音色 1", "录制新音色",
+                                  "对比试听 我的音色 1", "改用默认音色"]
+                        + (overload ? [steady] : ["复制路径", "重新检查"])
                     let deadline = ContinuousClock.now + .seconds(1)
                     repeat {
                         window.layoutIfNeeded()

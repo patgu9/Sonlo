@@ -2,11 +2,44 @@ import hashlib
 import importlib.util
 import io
 import os
+import struct
 import sys
 from pathlib import Path
 from typing import Protocol
 
 from .dsp import Resampler, unpack_pcm
+
+XVCF_MAGIC = b"XVCF"
+XVCF_VERSION = 1
+XVCF_SPEAKER_DIM = 192
+XVCF_MEL_BINS = 128
+
+
+def encode_xvcf_conditions(torch, conditions) -> bytes:
+    speaker, frame = conditions
+    spk = speaker.detach().to(device="cpu", dtype=torch.float32).contiguous().reshape(-1)
+    mel = frame.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    if mel.ndim == 3 and mel.shape[0] == 1:
+        mel = mel.squeeze(0)
+    if spk.numel() != XVCF_SPEAKER_DIM or mel.ndim != 2 or mel.shape[0] != XVCF_MEL_BINS or mel.shape[1] < 1:
+        raise ValueError("invalid_features")
+    header = struct.pack("<4sHHII", XVCF_MAGIC, XVCF_VERSION, 0, XVCF_SPEAKER_DIM, int(mel.shape[1]))
+    return header + spk.numpy().astype("<f4", copy=False).tobytes() + mel.numpy().astype("<f4", copy=False).tobytes()
+
+
+def decode_xvcf_conditions(torch, data: bytes, device):
+    if len(data) < 16 or data[:4] != XVCF_MAGIC:
+        raise ValueError("invalid_features")
+    _, version, _, spk_dim, mel_frames = struct.unpack("<4sHHII", data[:16])
+    expected = 16 + (spk_dim + XVCF_MEL_BINS * mel_frames) * 4
+    if version != XVCF_VERSION or spk_dim != XVCF_SPEAKER_DIM or mel_frames < 1 or len(data) != expected:
+        raise ValueError("invalid_features")
+    spk_end = 16 + spk_dim * 4
+    spk_vals = struct.unpack(f"<{spk_dim}f", data[16:spk_end])
+    mel_vals = struct.unpack(f"<{XVCF_MEL_BINS * mel_frames}f", data[spk_end:])
+    spk = torch.tensor(spk_vals, dtype=torch.float32, device=device).reshape(1, spk_dim)
+    mel = torch.tensor(mel_vals, dtype=torch.float32, device=device).reshape(1, XVCF_MEL_BINS, mel_frames)
+    return spk, mel
 
 
 class ModelAdapter(Protocol):
@@ -84,7 +117,10 @@ class XvcRuntimeAdapter(WindowAdapter):
     def prepare_features(self, source, data):
         if source == "features":
             if self.native:
-                self.conditions = self.torch.load(io.BytesIO(data), map_location=self.device, weights_only=True)
+                if data[:4] == XVCF_MAGIC:
+                    self.conditions = decode_xvcf_conditions(self.torch, data, self.device)
+                else:
+                    self.conditions = self.torch.load(io.BytesIO(data), map_location=self.device, weights_only=True)
             else:
                 self.conditions = self.runtime.load_features(self.model, data)
             return
@@ -103,9 +139,7 @@ class XvcRuntimeAdapter(WindowAdapter):
 
         conditions = self._precompute(pcm24k_bytes)
         if self.native:
-            buffer = io.BytesIO()
-            self.torch.save(conditions, buffer)
-            blob = buffer.getvalue()
+            blob = encode_xvcf_conditions(self.torch, conditions)
         else:
             blob = self.runtime.serialize_features(self.model, conditions)
         return blob, speaker_consistency(pcm24k_bytes)

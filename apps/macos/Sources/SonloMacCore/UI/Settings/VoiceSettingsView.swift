@@ -42,7 +42,38 @@ struct VoiceSettingsView: View {
             )) {
                 PersonalVoiceRecordingSheet(model: model)
             }
+            .sheet(isPresented: Binding(
+                get: { model.personalVoice.showInstallSheet },
+                set: { model.personalVoice.showInstallSheet = $0 }
+            )) {
+                XvcInstallerSheet(model: model)
+            }
+            .confirmationDialog(
+                "卸载本地 X-VC 组件？",
+                isPresented: Binding(
+                    get: { model.personalVoice.showUninstallConfirm },
+                    set: { model.personalVoice.showUninstallConfirm = $0 }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("卸载并释放空间", role: .destructive) {
+                    Task { _ = await model.uninstallXvcRuntime() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text(uninstallMessage)
+            }
         }
+    }
+
+    private var uninstallMessage: String {
+        let sizeText = model.personalVoice.installedDiskBytes.map {
+            String(format: "约 %.2f GB ", Double($0) / 1_000_000_000.0)
+        } ?? ""
+        let impact = isPersonalSelected
+            ? "当前正在使用个人音色，卸载后将改回默认音色；已加密的个人音色档案会保留，重装后无需重录。"
+            : "已加密的个人音色档案会保留在本地，重装组件后无需重新录制。"
+        return "将删除外部 X-VC 运行目录与安装缓存并释放\(sizeText)磁盘空间。\(impact)"
     }
 
     private var currentStatusSection: some View {

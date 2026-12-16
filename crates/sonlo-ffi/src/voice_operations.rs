@@ -89,15 +89,7 @@ pub fn list_personal_voices(
         .collect())
 }
 fn setup_code(error: &SetupError) -> &'static str {
-    match error {
-        SetupError::Io(_) => "runtime_unavailable",
-        SetupError::Manifest => "invalid_manifest",
-        SetupError::Incompatible => "incompatible_runtime",
-        SetupError::Path => "invalid_runtime_path",
-        SetupError::Interpreter => "invalid_interpreter",
-        SetupError::Size => "size_mismatch",
-        SetupError::Checksum => "checksum_mismatch",
-    }
+    error.safe_code()
 }
 pub fn check_personal_voice_runtime(dir: Option<&Path>) -> FfiVoiceRuntimeStatus {
     let expected = dir.map_or_else(

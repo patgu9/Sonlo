@@ -26,8 +26,20 @@ public enum SessionFailureMapper {
             return "检测到多人声音重叠，请仅保留单人语音重新录制。"
         case "no_clean_segment":
             return "未能提取到连续 10 秒清晰片段，请在安静环境中重新录制。"
-        case _ where voiceRuntimeCodes.contains(code):
-            return "本地 X-VC 运行时未就绪或校验未通过，请检查本地安装目录后重试，或改用默认音色。"
+        case "runtime_unavailable":
+            return "尚未安装本地 X-VC 运行时目录，请一键安装、导入本地目录，或改用默认音色。"
+        case "invalid_manifest":
+            return "本地 X-VC 清单（manifest.json）缺失或格式损坏，请修复安装或重新导入完整目录。"
+        case "incompatible_runtime":
+            return "本地 X-VC 运行时版本与当前 Sonlo 不兼容，请修复安装兼容版本。"
+        case "invalid_runtime_path":
+            return "本地 X-VC 目录缺失必需权重文件、包含符号链接或未登记文件，请修复安装或重新导入。"
+        case "invalid_interpreter":
+            return "本地 X-VC 解释器不可执行或权限异常，请修复安装或重新导入。"
+        case "size_mismatch":
+            return "本地 X-VC 权重文件大小与清单不符，请修复安装或重新校验。"
+        case "checksum_mismatch":
+            return "本地 X-VC 权重文件 SHA-256 校验未通过，请修复安装或重新校验。"
         case "profile_key_required":
             return "请解锁钥匙串后重试。"
         case "name_empty":

@@ -2598,7 +2598,7 @@ where
                 PreparationError::Timeout => Some("timeout"),
                 PreparationError::Profile(_) => Some("profile_failed"),
                 PreparationError::Worker(_) => Some("worker_failed"),
-                PreparationError::Setup(_) => Some("runtime_unavailable"),
+                PreparationError::Setup(ref err) => Some(err.safe_code()),
                 PreparationError::Quality(_) => Some("recording_rejected"),
             };
             if let Some(code) = code {

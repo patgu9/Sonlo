@@ -3,9 +3,9 @@
 - Status: Agreed
 - Mode: Builder
 - Date: 2026-12-17
-- Phase: Voice IA & X-VC Installer (Phase 1 of 2: Voice IA [Agreed]; Phase 2 of 2: Built-in X-VC Installer [Draft, pending Core ML / MLX prototype])
+- Phase: Voice IA & Native Core ML X-VC Installer (Phase 1 of 2: Voice IA [Agreed]; Phase 2 of 2: Core ML 2-Stage Hybrid X-VC Runtime & Built-in Installer [Agreed])
 
-本次确认锁定 Phase 1（更新 F5 与 SC6：重构**音色选择**信息架构、移除页内模型选择器并将**会议偏好**迁至**通用**页）。Phase 2（F6 与 SC7：内置 X-VC 安装器）保持 `Draft`，待 `.tmp/` 原型实测 Core ML / MLX-Swift 零 Python 路线的权重瘦身幅度、算子兼容、音质与步长延迟后再定案（原生路线或 `uv` 路线）。F1 至 F4、SC1 至 SC5 仍以已确认约定为准。[查看音色选择与未来安装扩展界面稿](voice-settings.html)。
+本次确认已同时锁定 Phase 1（`F5`、`SC6`，已于 `c454ecf` 落地并通过验收）与 Phase 2（`F6`、`SC7`）。基于 `.tmp/xvc-prototype/` 在 Apple M3 Max 上的实证结果，Phase 2 最终采用**零 Python 原生 Core ML 2 段混合精度方案**（`xvc_acoustic_fp32.mlmodelc` `.cpuAndGPU` + `xvc_main_fp16.mlmodelc` `.cpuAndGPU` + 声纹注册 `xvc_eres2net_fp16.mlmodelc` `.cpuAndNeuralEngine`）：外置权重从 6.49 GB 瘦身至 **1.08 GiB 磁盘 / 1.00 GiB zstd 下载**，160 ms 空闲延迟 **25.6 ms**、100% GPU 并发满载 **101.9 ms（Max 106.5 ms，0/40 超时）**，5s 语音 SNR **16.91 dB（Log-Mel L1 0.118，说话人相似度 0.765）**，首次冷启动 **1.63 s**、缓存启动 **0.70 s**。F1 至 F4、SC1 至 SC5 仍以已确认约定为准。[查看音色选择与安装扩展界面稿](voice-settings.html)。
 
 ## Glossary
 
@@ -102,15 +102,15 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 ### Assumptions and limits
 
 - **本次已确认方向（2026-12-17）。**
-  - **Phase 1（已确认，可直接进入架构与 TDD）**：采用清晰标准方案重构**音色选择**信息架构（顶部当前生效状态卡 + 中部三选一来源分段切换 + Gemini 预设稳定排序/搜索/就地勾选 + 我的音色拆分为本机音色库与本地转换引擎卡片），移除页内**默认翻译模型**选择器（统一归回**模型**页），并将**会议偏好**迁至**通用**页。
-  - **Phase 2（先原型后定案）**：在落地 Phase 1 的同时，先在 `.tmp/` 运行短周期 `prototype`，实测 X-VC 走向 Core ML 或 MLX-Swift 零 Python 原生路线的权重瘦身幅度、算子兼容性、音质与 160 ms 步长延迟（含并发负载表现）；根据实测结论再最终冻结 `F6`（选择零 Python 原生权重安装器，或 `uv` 最小推理环境安装器）。
-- **Phase 2 待确认默认策略（`F6` 仍为 Draft，原型定案后再确认）。**
-  - Proposed default (TBD): 安装前检查目标卷可用磁盘空间 `>= 12 GB`（约 7 至 9 GB 运行时与权重外预留解压与暂存余量）；空间不足时阻止开始并显示当前可用与所需空间。
-  - Proposed default (TBD): 安装取消或失败时默认保留暂存目录中已下载的权重缓存，方便点**重试**续传避免重下约 5 GB 的 `xvc.pt`，并提供**清理缓存**按钮；安装校验通过并原子切换成功后自动删除暂存目录。
-  - Proposed default (TBD): 卸载 X-VC 仅删除 `~/Library/Application Support/Sonlo/xvc/` 与安装缓存以释放磁盘空间，保留 `voice-profiles/` 中已加密的个人音色档案（重装后无需重录）；若当前选中了个人音色，则自动改回**默认音色**并在确认框明确告知。
-  - Proposed default (TBD): 任意翻译会话处于准备中或运行中，或按住说话键时，禁止发起安装、导入、修复或卸载（避免下载与磁盘写入干扰会议）；安装进行中阻止录制、试听、启动个人音色会话与卸载，但允许随时取消。
+  - **Phase 1（Agreed & Shipped）**：采用清晰标准方案重构**音色选择**信息架构（顶部当前生效状态卡 + 中部三选一来源分段切换 + Gemini 预设稳定排序/搜索/就地勾选 + 我的音色拆分为本机音色库与本地转换引擎卡片），移除页内**默认翻译模型**选择器（统一归回**模型**页），并将**会议偏好**迁至**通用**页。
+  - **Phase 2（Agreed）**：采用**零 Python 原生 Core ML 2 段混合精度方案**（`xvc_acoustic_fp32.mlmodelc` `.cpuAndGPU` + `xvc_main_fp16.mlmodelc` `.cpuAndGPU` + `xvc_eres2net_fp16.mlmodelc` `.cpuAndNeuralEngine`，搭配 `Sonlo.app/Contents/MacOS/sonlo-xvc` 轻量签名 Swift 推理子进程与 `Accelerate/vDSP` DSP 管线），外部目录 `~/Library/Application Support/Sonlo/xvc/` 仅存纯数据 `.mlmodelc` 权重与 `manifest.json`（schema v2，约 1.08 GiB，零 Python/PyTorch/可执行脚本）；配套内置一键在线安装器（官方源 + 国内镜像 + 断点续传 + SHA-256 校验 + 本地目录导入 + 卸载）与仓库离线转换打包脚本 `scripts/xvc-coreml-export/`。
+- **Phase 2 已确认策略（`F6` 已冻结）。**
+  - 安装前检查 Apple Silicon（`arm64`）与目标卷可用磁盘空间 `>= 3 GB`（约 1.08 GiB 解压权重 + 1.00 GiB 压缩包暂存余量）；空间不足时阻止开始并显示当前可用与所需空间。
+  - 安装取消或失败时默认保留暂存目录中已下载的压缩包分片缓存，方便点**重试（续传）**使用 HTTP Range 续传，并提供**清理缓存**按钮；安装校验通过并原子切换成功后自动删除暂存目录。
+  - 卸载 X-VC 仅删除 `~/Library/Application Support/Sonlo/xvc/` 与安装缓存以释放磁盘空间，保留 `voice-profiles/` 中已加密的个人音色档案（重装后无需重录）；若当前选中了个人音色，则自动改回**默认音色**并在确认框明确告知。
+  - 任意翻译会话处于准备中或运行中，或按住说话键时，禁止发起安装、导入、修复或卸载（避免下载与磁盘写入干扰会议）；安装进行中阻止录制、试听、启动个人音色会话与卸载，但允许随时取消（`<= 3 s` 终止）。
 - 已确认的既有个人音色交互原则：录制弹窗内命名与对比，选**仅保存**或**使用此音色**；重命名和删除位于更多菜单；新建与旧版无名档案从“我的音色 1”起分配最小可用正整数；去首尾空白后拒绝空名和重复个人音色名。
-- **Riskiest assumption and validation plan (Phase 2).** 在 macOS Apple Silicon 上，独立 Python 运行时 + PyTorch (MPS) + `soxr` + `Jerrister/X-VC` 依赖树体积大且易含符号链接，需与 `manifest.rs` 的无符号链接校验契约兼容，同时国内与海外网络下载约 6.5 GB 权重易中断。在阶段 2 架构阶段用零变更探针验证独立无符号链接 Python 装配路径，并用离线 mock HTTP 断流/篡改/空间不足测试 + 真实本机端到端安装校验验证。
+- **Riskiest assumption and validation plan (Phase 2).** Apple ANE 缺少 FP16 累加会导致 `acoustic_converter`/`acoustic_decoder` 数值塌缩（实测 SNR `-0.07 dB`），且 Core ML 动态 `RangeDim` 会回退 CPU（`202 ms`）。已通过 `.tmp/xvc-prototype/` 实测锁定静态 2 段混合精度 `.cpuAndGPU` 方案（空闲 `25.6 ms`、100% GPU 满载 `101.9 ms` / Max `106.5 ms`、`0/40` 超时、5s 语音 SNR `16.91 dB`、`en/ja/zh` SNR `24.16 dB`）。生产阶段需通过离线 mock HTTP 断流/篡改/取消/空间不足/导入/卸载测试 + 真实 `.mlmodelc` 驱动 `sonlo-xvc` 端到端冒烟测试验证。
 
 - **Confirmed user decisions.**
   - Delivery plan: unified three-stage contract, implement and verify Stage 1 (M1) first, report Stage 1 results, then proceed to Stage 2 (M2) and Stage 3 (M3).
@@ -134,7 +134,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | SC4 | Pre-ship | Voice profiles are encrypted at rest with a Keychain-stored key, plain settings hold only profile ID and version, temporary recordings follow the confirmed retention rule, and active-session exclusivity blocks concurrent extraction or preview. | Automated storage, secret-redaction, Keychain mock, and concurrency integration tests plus `scripts/check-architecture.py`. |
 | SC5 | Pre-ship | Engine `hello` handshake rejects incompatible engines before sending secrets, session startup enters non-blocking `Preparing` state until warm-up converges, and `speechConfig` stays unset when personal voice is active. | Automated `sonlo-ffi` and `sonlo-engine` IPC integration tests plus `scripts/check-architecture.py`. |
 | SC6 | Pre-ship | macOS **音色选择**以「当前生效状态卡 + 三选一音色来源切换」呈现，不再包含默认翻译模型选择器或会议偏好（**会议偏好**位于**通用**页并保持 `700x460 pt` 可用性）；Gemini 预设稳定排序、就地勾选且支持搜索；**我的音色**分离音色库与 X-VC 本地引擎区，支持无 Google 密钥管理、安全试听路由（永不进入 `Sonlo Virtual Mic`）、自定义命名、PTT 锁定与 Light/Dark `700x460 pt` 布局。 | Automated `swift test`, `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and live macOS UI verification. |
-| SC7 | Pre-ship | 在 Apple Silicon macOS 上，内置 X-VC 安装器可在外部目录完成磁盘预检、官方源/镜像源一键组装（或本地目录导入）、SHA-256 校验与原子切换，安装结果直接通过 `verify_runtime_dir` 且 `Sonlo.app` 仍不含 `.py`/权重/Python；取消、断网重试、校验篡改与卸载均符合原子性与缓存/档案保留约定。 | Automated Rust + Swift offline installer tests (mock HTTP resume/tamper/cancel/ENOSPC/import/uninstall), `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and real local install verification. |
+| SC7 | Pre-ship | 在 Apple Silicon macOS 上，内置 X-VC 安装器可在外部目录完成磁盘预检（`>= 3 GB`）、官方源/镜像源一键下载并解压 2 段 Core ML 权重包（或本地目录导入）、SHA-256 校验与原子切换，安装结果直接通过 Rust `verify_runtime_dir`（schema v2 `coreml`）且 `Sonlo.app` 含签名 `sonlo-xvc` 原生子进程但仍不含 `.py`/`.pt`/`.mlmodelc`/`.mlpackage`/Python；取消、断网续传、校验篡改与卸载均符合原子性与缓存/档案保留约定。 | Automated Rust + Swift offline installer & `sonlo-xvc` worker tests (mock HTTP resume/tamper/cancel/ENOSPC/import/uninstall), real local `.mlmodelc` E2E smoke test, `./apps/macos/build.sh --smoke-only`, and `./scripts/lint.sh`. |
 
 ## Requirements
 
@@ -381,37 +381,37 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 ---
 
-### Feature 6: Built-in X-VC runtime installation and lifecycle management [Draft — pending Core ML / MLX prototype]
+### Feature 6: Built-in Core ML X-VC runtime installation and lifecycle management [Agreed]
 
 #### User story
 
 > To start using my own voice in Sonlo without manually configuring Python environments, PyTorch, or model weights,
 > as a macOS Sonlo user on Apple Silicon,
-> I want Sonlo to install, verify, repair, import, and uninstall the external X-VC runtime from Settings with clear progress and safe recovery.
+> I want Sonlo to install, verify, repair, import, and uninstall the external ~1.1 GB Core ML X-VC weight pack from Settings with clear progress and safe recovery.
 
 - **Related success criteria.** `SC1`, `SC6`, `SC7`
-- **Boundaries and dependencies.** Phase 2. Installs strictly into external directory `~/Library/Application Support/Sonlo/xvc/` (zero `.py`, Python, or weights bundled inside `Sonlo.app`). Installed output must pass `F1-AC2` (`verify_runtime_dir` with full SHA-256 and zero symlinks). Requires Apple Silicon (`arm64`) macOS.
+- **Boundaries and dependencies.** Phase 2. Installs strictly pure-data Core ML bundles (`xvc_acoustic_fp32.mlmodelc`, `xvc_main_fp16.mlmodelc`, `xvc_eres2net_fp16.mlmodelc`) and `manifest.json` (schema v2 `coreml`) into external directory `~/Library/Application Support/Sonlo/xvc/` (zero `.py`, Python, `.pt`, `.mlmodelc`, or `.mlpackage` bundled inside `Sonlo.app`). Inference runs in the bundled signed native Swift helper `Sonlo.app/Contents/MacOS/sonlo-xvc` speaking `SXVC` v1 over stdin/stdout with zero API keys. Installed output must pass `F1-AC2` (`verify_runtime_dir` with full SHA-256 and zero symlinks). Requires Apple Silicon (`arm64`) macOS 14+.
 
 #### Rules
 
-- **F6-AC1.** Before starting an online installation, Sonlo checks hardware architecture (`arm64` Apple Silicon required), active-session/PTT lock (`Proposed default (TBD):` reject start while any translation session is preparing or running, or while PTT is held), and target volume free disk space (`Proposed default (TBD): >= 12 GB` required; `< 12 GB` blocks start and reports available vs required GB). The confirmation sheet displays estimated footprint, target path, third-party model/license notice (`Jerrister/X-VC`, `GLM-4-Voice-Tokenizer`, `ERes2Net`), and a download source selector (**官方源** default, or **国内镜像**).
-- **F6-AC2.** Online installation assembles the runtime inside an isolated staging directory outside `xvc/` using pinned upstream commits/package versions and pinned SHA-256 digests: standalone non-symlink Python runtime + pinned inference dependencies (`torch`, `soxr`, etc.), pinned `Jerrister/X-VC` inference code, model checkpoints (`xvc.pt`, `glm-4-voice-tokenizer`, `ERes2Net`), Sonlo's `workers/xvc/` bridge scripts, locally patched `configs/xvc.yaml`, and generated `manifest.json`. Sonlo runs full `verify_runtime_dir` verification on the staged directory before atomically activating it into `~/Library/Application Support/Sonlo/xvc/`. Any checksum mismatch, symlink violation, or verification failure aborts activation and leaves any previously installed runtime untouched.
-- **F6-AC3.** During installation, the UI shows the current stage (`检查环境` / `准备 Python 环境` / `下载模型权重` / `组装与校验`), byte-level download progress for model files, and a **取消安装** control. Cancelling terminates active transfers and installer subprocesses within `<= 3 s` and leaves any existing `xvc/` runtime intact. `Proposed default (TBD):` Downloaded artifact caches in the staging directory are preserved on cancel or failure so **重试** resumes via HTTP Range without re-downloading completed files, and a **清理缓存** action removes partial downloads on demand; on successful activation, temporary staging files are removed automatically.
-- **F6-AC4.** Sonlo passes zero Google API keys and zero Keychain profile encryption keys to any installer subprocess or network request, and redacts any sensitive environment values from installer logs and errors.
-- **F6-AC5.** As a secondary fallback, **导入本地目录…** lets the user select a local directory containing a complete X-VC runtime. Sonlo validates required files, zero-symlink constraint, and `manifest.json` + SHA-256 integrity (`verify_runtime_dir`) before copying atomically into `~/Library/Application Support/Sonlo/xvc/`. Invalid or tampered directories are rejected with a specific reason without altering the existing runtime or source folder.
-- **F6-AC6.** Once installed, the **本地转换引擎（X-VC）** card displays ready state and disk usage, exposes **重新校验** (running full `verify_runtime_dir` on demand and offering **修复安装…** if damaged), **打开目录**, and **卸载并释放空间…**. Uninstallation requires explicit confirmation naming the freed space and profile impact, deletes `~/Library/Application Support/Sonlo/xvc/` and installer staging cache, and `Proposed default (TBD):` preserves encrypted `voice-profiles/` while reverting an active personal-voice selection to **默认音色**.
-- **F6-AC7.** While installation, import, or uninstallation is running, personal-voice recording, preview, profile extraction, and personal-voice session launch are blocked with an in-progress notice; starting a non-personal-voice session remains unaffected (or once a session starts, new install/import/uninstall actions stay blocked until stopped per F6-AC1).
+- **F6-AC1.** Before starting an online installation, Sonlo checks hardware architecture (`arm64` Apple Silicon required), active-session/PTT lock (reject start while any translation session is preparing or running, or while PTT is held), and target volume free disk space (`>= 3 GB` required; `< 3 GB` blocks start and reports available vs required GB). The confirmation sheet displays estimated footprint (~1.1 GB disk / ~1.0 GB download), target path, third-party model/license notice (`Jerrister/X-VC`, `GLM-4-Voice-Tokenizer`, `ERes2Net`), and a download source selector (**官方源** default, or **国内镜像**).
+- **F6-AC2.** Online installation downloads the pinned pre-converted 2-stage Core ML archive (`.tar.zst` / `.tar.gz` built by `scripts/xvc-coreml-export/`) into an isolated staging directory outside `xvc/`, verifies archive SHA-256, extracts strictly regular files and directories (rejecting symlinks, hardlinks, and path traversal), runs authoritative Rust `verify_runtime_dir` (schema v2 `coreml`, full per-file size + SHA-256 + zero symlinks) via `sonlo-engine`, and only then atomically activates it into `~/Library/Application Support/Sonlo/xvc/`. Any checksum mismatch, symlink violation, or verification failure aborts activation and leaves any previously installed runtime untouched.
+- **F6-AC3.** During installation, the UI shows the current stage (`检查环境` / `下载权重包` / `解压与组装` / `校验与启用`), byte-level download progress, and a **取消安装** control. Cancelling terminates active transfers and extraction tasks within `<= 3 s` and leaves any existing `xvc/` runtime intact. Downloaded partial archive caches in the staging directory are preserved on cancel or failure so **重试（续传）** resumes via HTTP Range without re-downloading completed bytes, and a **清理缓存** action removes partial downloads on demand; on successful activation, temporary staging files are removed automatically.
+- **F6-AC4.** Sonlo passes zero Google API keys and zero Keychain profile encryption keys to any installer request or worker subprocess, and redacts any sensitive values from installer logs and errors.
+- **F6-AC5.** As a secondary fallback, **导入本地目录…** lets the user select a local directory containing a complete X-VC runtime (schema v2 Core ML or v1 Python). Sonlo copies into isolated staging while rejecting symlinks/traversal, validates via authoritative `verify_runtime_dir` (`sonlo-engine`), and atomically swaps into `~/Library/Application Support/Sonlo/xvc/`. Invalid or tampered directories are rejected with a specific reason without altering the existing runtime or source folder.
+- **F6-AC6.** Once installed, the **本地转换引擎（X-VC）** card displays ready state and disk usage, exposes **转换档位** (`160 ms` / `200 ms`), **重新校验** (running full `verify_runtime_dir` on demand and offering **修复安装…** if damaged), **打开目录**, and **卸载并释放空间…**. Uninstallation requires explicit confirmation naming the freed space and profile impact, deletes `~/Library/Application Support/Sonlo/xvc/` and installer staging cache, preserves encrypted `voice-profiles/`, and reverts an active personal-voice selection to **默认音色**.
+- **F6-AC7.** While installation, import, or uninstallation is running, personal-voice recording, preview, profile extraction, and personal-voice session launch are blocked with an in-progress notice; starting a non-personal-voice session remains unaffected (and once any session starts, new install/import/uninstall actions stay blocked until stopped per F6-AC1).
 
 #### Installer state transitions
 
 | Current state | Trigger event | Guard condition | Next state | Observable outcome |
 | ------------- | ------------- | --------------- | ---------- | ------------------ |
-| `NotInstalled` | User clicks **一键安装 X-VC…** and confirms | Apple Silicon, no active session, free space `>= 12 GB` | `Installing` | Enters staged assembly with progress; existing selection unchanged. |
-| `NotInstalled` or `Damaged` | User clicks **一键安装 X-VC…** | Intel Mac or free space `< 12 GB` or session active | Unchanged | Blocked before download with concrete hardware, space, or session reason. |
+| `NotInstalled` | User clicks **一键安装 X-VC…** and confirms | Apple Silicon, no active session, free space `>= 3 GB` | `Installing` | Enters staged download/extract/verify with progress; existing selection unchanged. |
+| `NotInstalled` or `Damaged` | User clicks **一键安装 X-VC…** | Intel Mac or free space `< 3 GB` or session active | Unchanged | Blocked before download with concrete hardware, space, or session reason. |
 | `NotInstalled` or `Damaged` | User selects folder via **导入本地目录…** | Directory passes full verification | `Ready` | Copied atomically to `xvc/`; card updates to **已就绪** with disk size. |
-| `Installing` | All artifacts verified & `verify_runtime_dir` passes | Staging valid | `Ready` | Atomically activates `xvc/`; staging cleaned; user can immediately record. |
+| `Installing` | Archive verified & `verify_runtime_dir` passes | Staging valid | `Ready` | Atomically activates `xvc/`; staging cleaned; user can immediately record. |
 | `Installing` | Network drop, HTTP error, or checksum mismatch | Staging fails | `Failed` | Existing `xvc/` untouched; error shows stage, **重试（续传）**, **切换下载源**, **清理缓存**. |
-| `Installing` | User clicks **取消安装** or app quits | Active transfer/process | `NotInstalled` (or prior `Ready`) | Subprocesses stop `<= 3 s`; existing runtime intact; partial cache kept per policy. |
+| `Installing` | User clicks **取消安装** or app quits | Active transfer/extract | `NotInstalled` (or prior `Ready`) | Stops `<= 3 s`; existing runtime intact; partial cache kept for resume. |
 | `Ready` | User clicks **重新校验** and tamper detected | `verify_runtime_dir` fails | `Damaged` | Reports exact failure reason; offers **修复安装…** and **卸载并释放空间…**. |
 | `Ready` or `Damaged` | User confirms **卸载并释放空间…** | No active session and PTT not held | `NotInstalled` | Deletes `xvc/` and staging cache; preserves encrypted profiles; reverts selected personal voice to **默认音色**. |
 
@@ -419,12 +419,12 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 | Example | Related rule | Given: context and input | When: action or event | Then: expected outcome |
 | ------- | ------------ | ------------------------ | --------------------- | ---------------------- |
-| F6-E1: Disk space boundary accepted and rejected | F6-AC1 | Target volume has `11.9 GB` free vs `12.0 GB` free (`Proposed default (TBD)`) | User starts online install | `11.9 GB` blocks before downloading and shows required vs available GB; `12.0 GB` proceeds to installation. |
+| F6-E1: Disk space boundary accepted and rejected | F6-AC1 | Target volume has `2.9 GB` free vs `3.0 GB` free | User starts online install | `2.9 GB` blocks before downloading and shows required vs available GB; `3.0 GB` proceeds to installation. |
 | F6-E2: Unsupported architecture blocked | F6-AC1 | App runs on Intel (`x86_64`) Mac | User opens **一键安装 X-VC…** | Blocked upfront with an Apple Silicon requirement notice; zero bytes downloaded. |
-| F6-E3: Staged online install activates cleanly | F6-AC2, F6-AC4 | Apple Silicon, `>= 12 GB` free, valid upstream/mirror responses | User runs **一键安装 X-VC…** | Staging downloads, verifies SHA-256, assembles non-symlink runtime, passes `verify_runtime_dir`, atomically activates `xvc/`, clears staging, and sends zero API or profile keys. |
-| F6-E4: Tampered artifact rejected atomically | F6-AC2 | Existing valid `xvc/` (or empty dir); mock server returns 1-byte tampered `xvc.pt` | User runs install/repair | Checksum mismatch aborts activation; previous `xvc/` remains valid (or stays uninstalled) with zero partial files inside `xvc/`. |
-| F6-E5: Cancel & resume preserves download progress | F6-AC3 | Download reaches 60% of `xvc.pt` | User cancels, then clicks **重试** (or switches to **国内镜像** and retries) | Cancel stops transfer within `<= 3 s`; retry sends Range request from cached offset instead of restarting from 0 bytes; **清理缓存** deletes cached partials. |
+| F6-E3: Staged online install activates cleanly | F6-AC2, F6-AC4 | Apple Silicon, `>= 3 GB` free, valid upstream/mirror archive | User runs **一键安装 X-VC…** | Staging downloads, verifies archive SHA-256, extracts regular files only, passes `verify_runtime_dir`, atomically activates `xvc/`, clears staging, and sends zero API or profile keys. |
+| F6-E4: Tampered artifact rejected atomically | F6-AC2 | Existing valid `xvc/` (or empty dir); mock server returns 1-byte tampered archive or manifest | User runs install/repair | Checksum mismatch aborts activation; previous `xvc/` remains valid (or stays uninstalled) with zero partial files inside `xvc/`. |
+| F6-E5: Cancel & resume preserves download progress | F6-AC3 | Download reaches 60% of weight archive | User cancels, then clicks **重试（续传）** (or switches to **国内镜像** and retries) | Cancel stops transfer within `<= 3 s`; retry sends HTTP `Range` from cached offset instead of restarting from 0 bytes; **清理缓存** deletes cached partials. |
 | F6-E6: Local directory import valid vs tampered | F6-AC5 | Local folder A has valid `manifest.json` + hashes; folder B has a symlink or missing weight | User imports A vs B via **导入本地目录…** | B is rejected with concrete reason and leaves `xvc/` unchanged; A is copied atomically to `xvc/`, passes `verify_runtime_dir`, and reaches **已就绪**. |
 | F6-E7: Uninstall frees runtime and preserves profiles | F6-AC6 | X-VC is **已就绪**; personal voice “工作会议” is saved and selected; no session running | User confirms **卸载并释放空间…** | `xvc/` and staging cache are deleted; encrypted “工作会议” profile stays intact; global voice reverts to **默认音色**. |
 | F6-E8: Session active blocks install and uninstall | F6-AC1, F6-AC7 | Translation session is running or PTT is held | User attempts install, import, or uninstall | Action is blocked with an active-session notice; live meeting audio is unaffected. |
-| F6-E9: Packaging stays clean | F6-AC2, SC7 | Built `Sonlo.app` after Phase 2 | Run `./apps/macos/build.sh --smoke-only` | `Sonlo.app` passes strict signing and contains zero `.py`, `.pt`, `.pth`, `.safetensors`, `.onnx`, or `python3` files. |
+| F6-E9: Packaging stays clean | F6-AC2, SC7 | Built `Sonlo.app` after Phase 2 | Run `./apps/macos/build.sh --smoke-only` | `Sonlo.app` contains signed `sonlo-engine` + `sonlo-xvc`, passes strict signing, and contains zero `.py`, `.pt`, `.pth`, `.safetensors`, `.onnx`, `.mlmodelc`, `.mlpackage`, or `python3` files. |

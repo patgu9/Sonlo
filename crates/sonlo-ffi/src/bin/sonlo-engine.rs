@@ -503,6 +503,12 @@ fn sanitize_event(event: FfiAppEvent) -> FfiAppEvent {
                 | "profile_failed"
                 | "worker_failed"
                 | "runtime_unavailable"
+                | "invalid_manifest"
+                | "incompatible_runtime"
+                | "invalid_runtime_path"
+                | "invalid_interpreter"
+                | "size_mismatch"
+                | "checksum_mismatch"
                 | "recording_rejected" => code,
                 _ => "preparation_failed".into(),
             };

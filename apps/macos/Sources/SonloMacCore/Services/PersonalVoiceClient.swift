@@ -114,8 +114,8 @@ public actor PersonalVoiceClient: CustomDebugStringConvertible {
         try await engine.listPersonalVoices(profileDir: profileRoot.path)
     }
 
-    public func checkRuntime() async throws -> PersonalVoiceRuntimeStatus {
-        try await engine.checkPersonalVoiceRuntime(runtimeDir: runtimeDir)
+    public func checkRuntime(at directory: String? = nil) async throws -> PersonalVoiceRuntimeStatus {
+        try await engine.checkPersonalVoiceRuntime(runtimeDir: directory ?? runtimeDir)
     }
 
     public func deleteProfile(profileID: String) async throws {

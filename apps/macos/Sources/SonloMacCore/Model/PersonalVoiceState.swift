@@ -76,6 +76,130 @@ public enum PersonalVoicePreviewMode: Equatable, Sendable {
     case converted(profileID: String, sample: PersonalVoicePreviewSample)
 }
 
+public enum XvcDownloadSource: String, CaseIterable, Identifiable, Sendable {
+    case official
+    case chinaMirror
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .official: "官方源（推荐海外网络）"
+        case .chinaMirror: "国内加速镜像"
+        }
+    }
+    public var shortTitle: String {
+        switch self {
+        case .official: "官方源"
+        case .chinaMirror: "国内镜像"
+        }
+    }
+    public var subtitle: String {
+        switch self {
+        case .official: "Hugging Face 官方源，全程 SHA-256 校验"
+        case .chinaMirror: "HF-Mirror 镜像源，适合中国大陆网络"
+        }
+    }
+}
+
+public enum XvcInstallStage: String, Equatable, Sendable {
+    case checking
+    case downloading
+    case extracting
+    case verifying
+    case importing
+    case uninstalling
+    case cancelling
+
+    public var title: String {
+        switch self {
+        case .checking: "检查环境"
+        case .downloading: "下载权重包"
+        case .extracting: "解压与组装"
+        case .verifying: "校验与启用"
+        case .importing: "导入本地目录"
+        case .uninstalling: "正在卸载"
+        case .cancelling: "正在取消"
+        }
+    }
+
+    public var isCancellable: Bool {
+        switch self {
+        case .uninstalling, .cancelling: false
+        case .checking, .downloading, .extracting, .verifying, .importing: true
+        }
+    }
+}
+
+public struct XvcInstallProgress: Equatable, Sendable {
+    public let stage: XvcInstallStage
+    public let completedBytes: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Double
+    public let source: XvcDownloadSource?
+
+    public init(
+        stage: XvcInstallStage,
+        completedBytes: Int64 = 0,
+        totalBytes: Int64 = 0,
+        bytesPerSecond: Double = 0,
+        source: XvcDownloadSource? = nil
+    ) {
+        self.stage = stage
+        self.completedBytes = completedBytes
+        self.totalBytes = totalBytes
+        self.bytesPerSecond = bytesPerSecond
+        self.source = source
+    }
+
+    public var fractionCompleted: Double? {
+        guard totalBytes > 0 else { return nil }
+        return min(1.0, max(0.0, Double(completedBytes) / Double(totalBytes)))
+    }
+}
+
+public struct XvcInstallFailure: Equatable, Sendable {
+    public let stage: XvcInstallStage
+    public let code: String
+    public let message: String
+    public let cachedBytes: Int64
+
+    public init(stage: XvcInstallStage, code: String, message: String, cachedBytes: Int64 = 0) {
+        self.stage = stage
+        self.code = code
+        self.message = message
+        self.cachedBytes = cachedBytes
+    }
+}
+
+public enum XvcInstallerStatus: Equatable, Sendable {
+    case idle
+    case running(XvcInstallProgress)
+    case failed(XvcInstallFailure)
+
+    public var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+}
+
+public struct XvcPreflightSnapshot: Equatable, Sendable {
+    public let isAppleSilicon: Bool
+    public let availableBytes: Int64?
+    public let requiredBytes: Int64
+    public let estimatedDiskBytes: Int64
+    public let estimatedDownloadBytes: Int64
+    public let installPath: String
+
+    public var hasEnoughSpace: Bool {
+        guard let availableBytes else { return false }
+        return availableBytes >= requiredBytes
+    }
+
+    public var canInstall: Bool {
+        isAppleSilicon && hasEnoughSpace
+    }
+}
+
 @MainActor @Observable
 public final class PersonalVoiceState {
     public var status: PersonalVoiceStatus = .idle
@@ -89,6 +213,13 @@ public final class PersonalVoiceState {
     var focusID: String?
     public var preview: PersonalVoicePreviewMode?
     public var runtime: PersonalVoiceRuntimeStatus?
+    public var installerStatus: XvcInstallerStatus = .idle
+    public var downloadSource: XvcDownloadSource = .official
+    public var installedDiskBytes: Int64?
+    public var cachedDownloadBytes: Int64 = 0
+    public var showInstallSheet = false
+    public var showUninstallConfirm = false
+    public var preflight: XvcPreflightSnapshot?
     public init() {}
 }
 

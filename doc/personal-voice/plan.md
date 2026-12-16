@@ -1,5 +1,40 @@
 # Multi-phase plan: Local personal voice conversion (X-VC)
 
+## Phase 2：Core ML 2 段混合精度原生运行时与内置安装器（`F6` / `SC7`）
+
+本节以已冻结的产品契约 [doc/personal-voice/product-design.md](product-design.md)（`F6`、`F6-AC1..AC7`、`F6-E1..E9`、`SC7`）为准。基于 `.tmp/xvc-prototype/` 在 M3 Max 上的实测数据（2 段 Core ML `GPU + GPU` 流式空闲 `25.6 ms`、100% GPU 并发 `101.9 ms / Max 106.5 ms`、`0/40` 超时、5s SNR `16.91 dB`、`en/ja/zh` SNR `24.16 dB`、`1.08 GiB` 磁盘 / `1.00 GiB` zstd 下载；ERes2Net 声纹注册走 ANE `cos_sim = 0.9999`），采用**零 Python 原生 Core ML 路线**，零新增 Rust 三方 crate，复用全部既有 `SXVC` v1 二进制协议、断连隔离与安全锁屏路径。
+
+```mermaid
+flowchart LR
+    UI["PersonalVoiceSection + XvcInstallerSheet"] --> Installer["XvcRuntimeInstaller (URLSession Range + Staging)"]
+    Installer -->|verify staged dir| Engine["sonlo-engine (verify_runtime_dir v1/v2)"]
+    Installer -->|atomic swap| XvcDir["~/Library/Application Support/Sonlo/xvc/ (.mlmodelc + manifest.json)"]
+    Engine -->|SXVC v1 stdin/stdout| Helper["Sonlo.app/Contents/MacOS/sonlo-xvc (Swift CoreML + Accelerate)"]
+    Helper -->|GPU FP32| S1["xvc_acoustic_fp32.mlmodelc"]
+    Helper -->|GPU FP16| S2["xvc_main_fp16.mlmodelc"]
+    Helper -->|ANE FP16| S3["xvc_eres2net_fp16.mlmodelc"]
+```
+
+### 模块划分与架构不变式
+
+| 层 / 文件 | 职责与安全不变式 |
+| --- | --- |
+| `crates/sonlo-runtime/src/xvc/{manifest.rs,supervisor.rs}` | 扩展 `RuntimeManifest` 兼容 schema `v1`（Python 既有测试与开发回退）与 schema `v2`（`runtime_kind: "coreml"`，强制校验 `models.{acoustic,main,speaker}` 目录内全部常规文件大小与 SHA-256、零符号链接、禁止 unlisted 文件）。`VerifiedRuntime` 改为内部枚举 `VerifiedBackend::{Python, CoreML}`。`WorkerSupervisor::spawn` 对 `CoreML` 仅拉起 `current_exe()` 同级签名可执行文件 `sonlo-xvc`（传 `--model-dir <verified_root>`，严禁从 `PATH` 或未验证环境变量解析），清空环境变量仅保留 `PATH`/`TMPDIR`/`HOME`（供 Core ML 缓存编译计划，零 API key / profile key）。 |
+| `apps/macos/Sources/SonloXVCCore/` & `Sources/SonloXVC/` | 新增纯 Swift 库 `SonloXVCCore` 与可执行目标 `sonlo-xvc`（仅链接 Apple `CoreML`、`Accelerate`、`Foundation`，零三方依赖）。实现：1) `SXVC` v1 52 字节小端帧编解码与 `dup(STDOUT_FILENO)` stdout 隔离；2) `Accelerate/vDSP` 24k↔16k 有状态重采样、`Conditioner`（40 Hz HPF + 因果 RMS AGC）、`StreamState`（`HISTORY=6400 + WINDOW=3840 = 10240`，余弦交叉淡化 + 精确 0 漂移 drain）；3) 注册期 `speaker_consistency`、128-bin Slaney Mel（静态 `[1,128,253]`）与 80-bin Kaldi FBank + `xvc_eres2net_fp16.mlmodelc`（`.cpuAndNeuralEngine`）特征提取与 `XVCF` 序列化；4) 2 段 Core ML（`.cpuAndGPU` + `.cpuAndGPU`）流式转换。 |
+| `apps/macos/build.sh` | 同步构建、拷贝并 ad-hoc 签名 `Sonlo.app/Contents/MacOS/sonlo-xvc`；冒烟检查新增验证 `sonlo-xvc` 存在可执行且 `Sonlo.app` 内**禁止**出现 `.mlmodelc` / `.mlpackage`（延续禁止 `.py`/`.pt`/`.safetensors`/`python3`）。 |
+| `apps/macos/Sources/SonloMacCore/Services/XvcRuntimeInstaller.swift` | 负责 `F6` 全生命周期：Apple Silicon（`arm64`）与 `>= 3 GB` 目标卷空间预检；可注入 `XvcDownloadTransport`（默认 `URLSession` 支持官方源 / 国内镜像切换、HTTP `Range` 断点续传、实时字节与速率进度、`<= 3 s` 取消、零 API/档案密钥）；安全解压（仅允许普通文件/目录，拒绝符号链接、硬链接和 `..` 路径穿越）；调用 `PersonalVoiceClient.checkRuntime(at: stagedDir)`（经 Rust `verify_runtime_dir`）通过后原子替换 `xvc/` 并自动清理暂存；失败/取消保留分片缓存并提供**清理缓存**；支持**导入本地目录…**与**卸载并释放空间…**（保留加密 `voice-profiles/`）。 |
+| `apps/macos/Sources/SonloMacCore/Model/{AppModel.swift,PersonalVoiceState.swift}` & `UI/Settings/{PersonalVoiceSection.swift,XvcInstallerSheet.swift}` | 在 `PersonalVoiceSection` 预留的 Phase 2 槽位接入：**一键安装 X-VC…**、**导入本地目录…**、安装确认弹窗（设备/空间预检、下载源切换、开源许可说明）、安装中进度与**取消安装**、失败续传/切源/清理缓存、已就绪磁盘占用/**打开目录**/**修复安装…**/**卸载并释放空间…**；全程遵守会话/PTT 互斥锁（`F6-AC1`/`F6-AC7`）与 `700x460 pt` 浅/深色布局。 |
+| `scripts/xvc-coreml-export/export_xvc_coreml.py` | 仓库内置可复现离线转换打包脚本：从上游 `xvc.pt` 裁剪冗余态、导出 3 个 `.mlmodelc`（`xvc_acoustic_fp32`、`xvc_main_fp16`、`xvc_eres2net_fp16` 显式输出 `spk_emb`）、生成 schema v2 `manifest.json`（全量 SHA-256）并打包 `.tar.zst` + 校验和清单（通过 `ruff` 与 UTF-8 可移植性门禁）。 |
+
+### 强制 TDD 测试边界
+
+1. Rust (`crates/sonlo-runtime/tests/integration/xvc.rs`)：schema v2 `coreml` 清单有效/缺模型/篡改 1 字节/符号链接/未列文件拒绝、`WorkerSupervisor::spawn` 环境变量隔离（零 `GEMINI_API_KEY`）。
+2. Swift `SonloXVCCore` (`Tests/SonloMacTests/SonloXVCTests.swift`)：`SXVC` v1 帧往返与坏魔数/超长帧拒绝、`StreamState` 0 样本漂移（含短句 `< 240 ms`、`160 ms`、`200 ms`）、`Conditioner` 与 `speaker_consistency`、128-bin Mel & 80-bin Kaldi FBank 形状与有限性、`XVCF` 特征序列化与校验。
+3. Swift `XvcRuntimeInstaller` & UI (`Tests/SonloMacTests/XvcInstallerTests.swift`)：`2.9 GB` 拒绝 vs `3.0 GB` 通过（`F6-E1`）、`x86_64` 拒绝（`F6-E2`）、在线下载→SHA-256→解压→`verify_runtime_dir`→原子激活与零密钥（`F6-E3`）、1 字节篡改不污染已有 `xvc/`（`F6-E4`）、取消 `<= 3 s` + HTTP Range 续传 + 清理缓存（`F6-E5`）、本地目录导入有效 vs 符号链接/缺失（`F6-E6`）、卸载释放 `xvc/` 且保留加密档案并回退默认音色（`F6-E7`）、会话中/按住 PTT 阻断安装与卸载（`F6-E8`）、`700x460 pt` 安装弹窗与引擎卡布局。
+4. 实机端到端冒烟：用 `.tmp/xvc-prototype/` 已导出的真实 2 段 Core ML `.mlmodelc` 启动编译后的 `sonlo-xvc`，跑通真实 `HELLO -> LOAD_MODEL -> EXTRACT -> LOAD_FEATURES -> WARMUP_STEP -> BEGIN_TURN -> STEP -> DRAIN -> SHUTDOWN`，验证 0 漂移与真实延迟。
+
+---
+
 ## Phase 1：音色选择信息架构重构（Voice IA Redesign）
 
 本节以已确认的产品契约 [doc/personal-voice/product-design.md](product-design.md)（commit `9fea66a3a6d982716936c05808374ab6fb8e5c8a`，`product-design: REUSE`，覆盖 `F5`、`F5-AC1..AC13`、`F5-E1..E24`、`SC6`）与界面稿 [voice-settings.html](voice-settings.html) 为准。仅涉及 `apps/macos` Swift 层，不改动 Rust crate、本机引擎协议或持久化偏好键；Phase 2（`F6` 内置 X-VC 安装器）不在本阶段实现。

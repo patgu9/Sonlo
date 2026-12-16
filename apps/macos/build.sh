@@ -53,6 +53,10 @@ smoke_check_bundle() {
       echo "[sonlo-macos] ERROR: Expected executable helper at ${bundled_engine}" >&2
       exit 1
     fi
+    if [[ ! -x "${smoke_app}/Contents/MacOS/sonlo-xvc" ]]; then
+      echo "[sonlo-macos] ERROR: Expected executable X-VC helper at ${smoke_app}/Contents/MacOS/sonlo-xvc" >&2
+      exit 1
+    fi
 
     cd "${smoke_tmp}"
     env -u SONLO_DEVICE_MANIFEST_PATH python3 - "${bundled_engine}" <<'PYTHON'
@@ -89,7 +93,7 @@ for language in ("en", "ja", "zh"):
         sys.exit(f"Missing or invalid voice sample: {sample.name}")
 for path in contents.rglob("*"):
     name = path.name.lower()
-    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".svp", ".svpn", ".intent", ".txn")) or name in ("recording.wav", "python3", "voice-profiles", "names.initialized", ".profile-stage"):
+    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".mlmodelc", ".mlpackage", ".svp", ".svpn", ".intent", ".txn")) or name in ("recording.wav", "python3", "voice-profiles", "names.initialized", ".profile-stage"):
         sys.exit(f"Forbidden bundled voice asset: {path.name}")
 
 signal.signal(signal.SIGALRM, timeout)
@@ -160,8 +164,13 @@ echo "[sonlo-macos] 2/5 Building Swift macOS app (release)..."
 
 SWIFT_BIN_DIR="$(cd "${SCRIPT_DIR}" && swift build -c release --scratch-path "${SWIFT_SCRATCH_DIR}" --show-bin-path)"
 APP_BIN="${SWIFT_BIN_DIR}/Sonlo"
+XVC_BIN="${SWIFT_BIN_DIR}/sonlo-xvc"
 if [[ ! -x "${APP_BIN}" ]]; then
   echo "[sonlo-macos] ERROR: Expected Swift executable at ${APP_BIN}" >&2
+  exit 1
+fi
+if [[ ! -x "${XVC_BIN}" ]]; then
+  echo "[sonlo-macos] ERROR: Expected Swift X-VC helper at ${XVC_BIN}" >&2
   exit 1
 fi
 
@@ -179,13 +188,15 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp -X "${SCRIPT_DIR}/Info.plist" "${CONTENTS_DIR}/Info.plist"
 cp -X "${APP_BIN}" "${MACOS_DIR}/Sonlo"
 cp -X "${ENGINE_BIN}" "${MACOS_DIR}/sonlo-engine"
+cp -X "${XVC_BIN}" "${MACOS_DIR}/sonlo-xvc"
 cp -X "${MANIFEST_SRC}" "${RESOURCES_DIR}/device-manifest.json"
 mkdir -p "${RESOURCES_DIR}/voice-samples"
 cp -X "${SCRIPT_DIR}/Sources/SonloMacCore/Resources/voice-samples/"{en,ja,zh}.wav "${RESOURCES_DIR}/voice-samples/"
-chmod +x "${MACOS_DIR}/Sonlo" "${MACOS_DIR}/sonlo-engine"
+chmod +x "${MACOS_DIR}/Sonlo" "${MACOS_DIR}/sonlo-engine" "${MACOS_DIR}/sonlo-xvc"
 
 echo "[sonlo-macos] 4/5 Ad-hoc signing staged Sonlo.app..."
 codesign --force --sign - "${MACOS_DIR}/sonlo-engine"
+codesign --force --sign - "${MACOS_DIR}/sonlo-xvc"
 codesign --force --sign - "${MACOS_DIR}/Sonlo"
 codesign --force --deep --sign - "${STAGE_BUNDLE}"
 codesign --verify --deep --strict "${STAGE_BUNDLE}"

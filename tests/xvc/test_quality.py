@@ -88,6 +88,42 @@ def serialize_features(model, conditions): return str(conditions).encode()
             _, blob = self.features(WORKER, model=MODEL | {"model_root": tmp})
             self.assertEqual(blob, b"('v1', 160000)")
 
+    def test_xvcf_canonical_codec_roundtrip(self):
+        import struct
+
+        from workers.xvc.model_adapter import XVCF_MAGIC, decode_xvcf_conditions
+
+        spk = [float(i) * 0.01 for i in range(192)]
+        frames = 12
+        mel = [float(i) * 0.001 for i in range(128 * frames)]
+        blob = (
+            struct.pack("<4sHHII", XVCF_MAGIC, 1, 0, 192, frames)
+            + struct.pack("<192f", *spk)
+            + struct.pack(f"<{len(mel)}f", *mel)
+        )
+
+        class FakeTensor:
+            def __init__(self, vals):
+                self.vals = list(vals)
+                self.shape = (len(vals),)
+
+            def reshape(self, *shape):
+                self.shape = shape
+                return self
+
+        class FakeTorch:
+            float32 = "f32"
+
+            @staticmethod
+            def tensor(vals, dtype=None, device=None):
+                return FakeTensor(vals)
+
+        spk_t, mel_t = decode_xvcf_conditions(FakeTorch(), blob, "cpu")
+        self.assertEqual(spk_t.shape, (1, 192))
+        self.assertEqual(mel_t.shape, (1, 128, frames))
+        self.assertAlmostEqual(spk_t.vals[10], spk[10], places=5)
+        self.assertAlmostEqual(mel_t.vals[5], mel[5], places=5)
+
 
 class ProfileSecretChecks(unittest.TestCase):
     def test_profile_fields_are_sensitive(self):

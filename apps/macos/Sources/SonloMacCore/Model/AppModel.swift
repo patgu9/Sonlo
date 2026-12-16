@@ -386,7 +386,14 @@ public final class AppModel: CustomDebugStringConvertible {
         self.personalVoicePlayer = personalVoicePlayer
         self.personalVoiceRecorder = personalVoiceRecorder
         self.profileKeyStore = profileKeyStore
-        self.personalVoiceClient = personalVoiceClient ?? PersonalVoiceClient(engine: engineClient, keys: profileKeyStore)
+        let resolvedVoiceClient = personalVoiceClient ?? PersonalVoiceClient(engine: engineClient, keys: profileKeyStore)
+        self.personalVoiceClient = resolvedVoiceClient
+        self.xvcInstaller = XvcRuntimeInstaller(
+            installRoot: resolvedVoiceClient.profileRoot
+                .deletingLastPathComponent()
+                .appendingPathComponent("xvc"),
+            verifyRuntime: { dir in try await resolvedVoiceClient.checkRuntime(at: dir.path) }
+        )
         self.settingsStore = settingsStore
         self.keychainStore = keychainStore
         self.microphonePermissionProvider = microphonePermissionProvider
@@ -417,6 +424,7 @@ public final class AppModel: CustomDebugStringConvertible {
         self.fnAuthorized = modifierPermissionProvider.isAuthorized()
         self.hideHUDWhenIdle = persisted.hideHUDWhenIdle
         self.meetingPromptEnabled = persisted.meetingPromptEnabled
+        personalVoice.cachedDownloadBytes = xvcInstaller.cachedBytes()
 
         self.hasAPIKey = keychainStore.hasAPIKey()
         self.microphonePermission = microphonePermissionProvider.authorizationState()
@@ -605,16 +613,22 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     var xvcRuntimeDisplayState: PersonalVoiceRuntimeDisplayState {
+        let hasInstalledDir = personalVoice.installedDiskBytes != nil
         if let fault = effectiveXvcRuntimeFault {
-            return fault.code == "runtime_unavailable" ? .notInstalled : .verificationFailed
+            if fault.code == "runtime_unavailable" && !hasInstalledDir {
+                return .notInstalled
+            }
+            return .verificationFailed
         }
         if personalVoice.runtime?.ready == true || sessionProvesRuntimeReady {
             return .ready
         }
         if let runtime = personalVoice.runtime {
-            return (runtime.errorCode ?? "runtime_unavailable") == "runtime_unavailable"
-                ? .notInstalled
-                : .verificationFailed
+            let code = runtime.errorCode ?? "runtime_unavailable"
+            if code == "runtime_unavailable" && !hasInstalledDir {
+                return .notInstalled
+            }
+            return .verificationFailed
         }
         return .unchecked
     }
@@ -649,6 +663,9 @@ public final class AppModel: CustomDebugStringConvertible {
     public let personalVoice = PersonalVoiceState()
     private let profileKeyStore: any ProfileKeyStoring
     private let personalVoiceClient: PersonalVoiceClient
+    public var xvcInstaller: XvcRuntimeInstaller
+    @ObservationIgnored private var xvcInstallTask: Task<Void, Never>?
+    @ObservationIgnored private var xvcInstallGeneration: UInt64 = 0
     var personalVoicePlayer: PhysicalPreviewPlayer
     var personalVoiceRecorder: PersonalVoiceRecorder
     public private(set) var selectedVoiceSource: VoiceSourceSelection = .defaultVoice
@@ -758,7 +775,11 @@ public final class AppModel: CustomDebugStringConvertible {
     private var interaction = UUID()
     private var writing = false
     var voiceChangesBlocked: Bool { hotkeyState != .released || sentHotkeyDown || isHotkeyHeld }
-    var voiceAudioBusy: Bool { isSessionRunning || isPreparingVoice || voiceChangesBlocked }
+    public var isXvcInstallerBusy: Bool { personalVoice.installerStatus.isRunning }
+    public var xvcLifecycleBlocked: Bool {
+        isSessionRunning || isPreparingVoice || voiceChangesBlocked || isXvcInstallerBusy
+    }
+    var voiceAudioBusy: Bool { isSessionRunning || isPreparingVoice || voiceChangesBlocked || isXvcInstallerBusy }
 
     func retryPersonalVoice(_ fault: PersonalVoiceFault) async {
         guard !voiceChangesBlocked, personalVoice.status == .fault(fault) || personalVoice.runtimeFault == fault else { return }
@@ -1368,6 +1389,10 @@ public final class AppModel: CustomDebugStringConvertible {
         let route = resolveVoice(meeting)
         var personal: PersonalVoiceStartConfiguration?
         if let id = route.id, let version = route.version {
+            guard !isXvcInstallerBusy else {
+                lastErrorMessage = "本地 X-VC 组件正在安装或管理中，请等待完成或取消后再启动个人音色会话。"
+                return
+            }
             guard let key = try? profileKeyStore.loadProfileKey(), !key.isEmpty else {
                 voiceFault("invalid_key", .profileError)
                 return
@@ -1560,6 +1585,7 @@ public final class AppModel: CustomDebugStringConvertible {
         for cancel in voiceOperations.values { cancel() }
         voiceRefreshID = UUID()
         if event == .appWillTerminate {
+            cancelXvcInstallation()
             endRecording()
             registrationID = UUID()
         } else {
@@ -1998,6 +2024,7 @@ extension AppModel {
             personalVoice.runtime = runtime
             if runtime.ready {
                 personalVoice.runtimeFault = nil
+                personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
                 if case .fault(let fault) = personalVoice.status, case .runtimeMissing = fault.kind { restoreVoiceStatus() }
                 return true
             }
@@ -2172,5 +2199,291 @@ extension AppModel {
             if meetingBlocks.isEmpty { await refreshProfiles() }
             return false
         }
+    }
+
+    // MARK: - Phase 2 Built-in X-VC Runtime Installer (F6)
+
+    public func refreshXvcCacheMetadata() {
+        personalVoice.cachedDownloadBytes = xvcInstaller.cachedBytes()
+        if FileManager.default.fileExists(atPath: xvcInstaller.installRoot.path) {
+            if personalVoice.installedDiskBytes == nil {
+                personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+            }
+        } else {
+            personalVoice.installedDiskBytes = nil
+        }
+    }
+
+    public func refreshXvcInstallerMetadata() {
+        personalVoice.preflight = xvcInstaller.preflight()
+        personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+        personalVoice.cachedDownloadBytes = xvcInstaller.cachedBytes()
+    }
+
+    public func dismissXvcInstallFailure() {
+        guard case .failed = personalVoice.installerStatus else { return }
+        refreshXvcCacheMetadata()
+        personalVoice.installerStatus = .idle
+    }
+
+    public func openXvcInstallSheet() {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return
+        }
+        refreshXvcInstallerMetadata()
+        personalVoice.showInstallSheet = true
+    }
+
+    @discardableResult
+    public func startXvcOnlineInstall(source: XvcDownloadSource? = nil) -> Task<Void, Never>? {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return nil
+        }
+        let chosen = source ?? personalVoice.downloadSource
+        personalVoice.downloadSource = chosen
+        personalVoice.showInstallSheet = false
+        personalVoice.installerStatus = .running(XvcInstallProgress(stage: .checking, source: chosen))
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        xvcInstallGeneration &+= 1
+        let generation = xvcInstallGeneration
+        let installer = xvcInstaller
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.xvcInstallGeneration == generation {
+                    self.xvcInstallTask = nil
+                }
+            }
+            do {
+                let status = try await installer.installOnline(source: chosen) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.xvcInstallGeneration == generation,
+                              case .running(let current) = self.personalVoice.installerStatus,
+                              current.stage != .cancelling
+                        else { return }
+                        self.personalVoice.installerStatus = .running(progress)
+                    }
+                }
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.runtime = status
+                self.personalVoice.runtimeFault = nil
+                self.personalVoice.installedDiskBytes = installer.installedDiskBytes()
+                self.personalVoice.cachedDownloadBytes = 0
+                self.personalVoice.installerStatus = .idle
+                if case .fault(let fault) = self.personalVoice.status, case .runtimeMissing = fault.kind {
+                    self.restoreVoiceStatus()
+                }
+            } catch XvcInstallerError.cancelled, is CancellationError {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.cachedDownloadBytes = installer.cachedBytes()
+                self.personalVoice.installerStatus = .idle
+            } catch let error as XvcInstallerError {
+                guard self.xvcInstallGeneration == generation else { return }
+                let cached = installer.cachedBytes()
+                self.personalVoice.cachedDownloadBytes = cached
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: self.currentInstallStage(fallback: .downloading),
+                    code: error.code,
+                    message: error.chineseMessage,
+                    cachedBytes: cached
+                ))
+            } catch {
+                guard self.xvcInstallGeneration == generation else { return }
+                let cached = installer.cachedBytes()
+                self.personalVoice.cachedDownloadBytes = cached
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: self.currentInstallStage(fallback: .downloading),
+                    code: "install_failed",
+                    message: XvcInstallerError.ioFailed("unknown").chineseMessage,
+                    cachedBytes: cached
+                ))
+            }
+        }
+        xvcInstallTask = task
+        return task
+    }
+
+    @discardableResult
+    public func importXvcLocalDirectory(_ directory: URL) -> Task<Void, Never>? {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return nil
+        }
+        personalVoice.showInstallSheet = false
+        personalVoice.installerStatus = .running(XvcInstallProgress(stage: .importing))
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        xvcInstallGeneration &+= 1
+        let generation = xvcInstallGeneration
+        let installer = xvcInstaller
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.xvcInstallGeneration == generation {
+                    self.xvcInstallTask = nil
+                }
+            }
+            do {
+                let status = try await installer.importLocalDirectory(from: directory) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.xvcInstallGeneration == generation,
+                              case .running(let current) = self.personalVoice.installerStatus,
+                              current.stage != .cancelling
+                        else { return }
+                        self.personalVoice.installerStatus = .running(progress)
+                    }
+                }
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.runtime = status
+                self.personalVoice.runtimeFault = nil
+                self.personalVoice.installedDiskBytes = installer.installedDiskBytes()
+                self.personalVoice.installerStatus = .idle
+                if case .fault(let fault) = self.personalVoice.status, case .runtimeMissing = fault.kind {
+                    self.restoreVoiceStatus()
+                }
+            } catch XvcInstallerError.cancelled, is CancellationError {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.installerStatus = .idle
+            } catch let error as XvcInstallerError {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: .importing,
+                    code: error.code,
+                    message: error.chineseMessage,
+                    cachedBytes: installer.cachedBytes()
+                ))
+            } catch {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: .importing,
+                    code: "import_failed",
+                    message: XvcInstallerError.unsafeArchive("import").chineseMessage,
+                    cachedBytes: installer.cachedBytes()
+                ))
+            }
+        }
+        xvcInstallTask = task
+        return task
+    }
+
+    public func cancelXvcInstallation() {
+        guard case .running(let progress) = personalVoice.installerStatus,
+              progress.stage.isCancellable,
+              let task = xvcInstallTask
+        else { return }
+        // Retain lifecycle exclusivity (`.cancelling`) until the cancelled task closes file handles
+        // and exits cleanly; never clear `xvcInstallTask` or `.running` prematurely.
+        personalVoice.installerStatus = .running(XvcInstallProgress(
+            stage: .cancelling,
+            completedBytes: progress.completedBytes,
+            totalBytes: progress.totalBytes,
+            source: progress.source
+        ))
+        task.cancel()
+    }
+
+    public func cancelXvcInstallationAndWait() async {
+        let task = xvcInstallTask
+        cancelXvcInstallation()
+        await task?.value
+    }
+
+    public func clearXvcInstallCache() async {
+        guard !isXvcInstallerBusy else { return }
+        await xvcInstaller.clearCache()
+        personalVoice.cachedDownloadBytes = 0
+        if case .failed(let failure) = personalVoice.installerStatus {
+            personalVoice.installerStatus = .failed(XvcInstallFailure(
+                stage: failure.stage,
+                code: failure.code,
+                message: failure.message,
+                cachedBytes: 0
+            ))
+        }
+    }
+
+    public func uninstallXvcRuntime() async -> Bool {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return false
+        }
+        personalVoice.showUninstallConfirm = false
+        personalVoice.installerStatus = .running(XvcInstallProgress(stage: .uninstalling))
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        do {
+            try await xvcInstaller.uninstall()
+            reconcileAfterRuntimeRemoval()
+            personalVoice.cachedDownloadBytes = 0
+            personalVoice.installerStatus = .idle
+            return true
+        } catch let error as XvcInstallerError {
+            reconcilePartialUninstallFailure(code: error.code, message: error.chineseMessage)
+            return false
+        } catch {
+            reconcilePartialUninstallFailure(
+                code: "uninstall_failed",
+                message: XvcInstallerError.ioFailed("uninstall").chineseMessage
+            )
+            return false
+        }
+    }
+
+    private func reconcileAfterRuntimeRemoval() {
+        personalVoice.runtime = nil
+        personalVoice.runtimeFault = nil
+        personalVoice.installedDiskBytes = nil
+        if case .personal = selectedVoiceSource {
+            // Runtime directory is already removed; unconditionally clear personal selection even if PTT was pressed mid-uninstall.
+            changeVoice(.defaultVoice)
+        } else {
+            restoreVoiceStatus()
+        }
+    }
+
+    private func reconcilePartialUninstallFailure(code: String, message: String) {
+        let installDirExists = FileManager.default.fileExists(atPath: xvcInstaller.installRoot.path)
+        if !installDirExists {
+            // Runtime directory was removed even though cache cleanup failed: reconcile selection & runtime state.
+            reconcileAfterRuntimeRemoval()
+        } else {
+            personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+            personalVoice.runtime = PersonalVoiceRuntimeStatus(
+                ready: false,
+                errorCode: "invalid_runtime_path",
+                expectedDir: xvcInstaller.installRoot.path,
+                modelVersion: nil
+            )
+            personalVoice.runtimeFault = PersonalVoiceFault(
+                code: "invalid_runtime_path",
+                message: message,
+                kind: .runtimeMissing(expectedDir: xvcInstaller.installRoot.path)
+            )
+        }
+        let cached = xvcInstaller.cachedBytes()
+        personalVoice.cachedDownloadBytes = cached
+        personalVoice.installerStatus = .failed(XvcInstallFailure(
+            stage: .uninstalling,
+            code: code,
+            message: message,
+            cachedBytes: cached
+        ))
+    }
+
+    public func openXvcDirectoryInFinder() {
+        let dir = xvcInstaller.installRoot
+        let target = FileManager.default.fileExists(atPath: dir.path)
+            ? dir
+            : dir.deletingLastPathComponent()
+        NSWorkspace.shared.open(target)
+    }
+
+    private func currentInstallStage(fallback: XvcInstallStage) -> XvcInstallStage {
+        if case .running(let progress) = personalVoice.installerStatus {
+            return progress.stage
+        }
+        return fallback
     }
 }

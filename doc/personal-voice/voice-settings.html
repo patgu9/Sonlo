@@ -24,6 +24,8 @@ small,.hint,footer{font-size:12px;color:var(--dim);line-height:1.55}.hint{margin
 .mask{position:absolute;inset:0;background:#12172738;display:grid;place-items:center;padding:12px}.sheet{background:var(--box);width:min(440px,100%);padding:22px;border-radius:14px;box-shadow:0 12px 44px #10132238}.sheet h2{font-size:16px}
 .script{padding:12px;background:var(--pane);border-radius:8px;line-height:1.8;margin:14px 0}.meter{background:var(--line);height:5px;border-radius:5px;margin:7px 0 14px;position:relative}.meter:after{content:"";position:absolute;left:66.667%;top:-3px;height:11px;width:1px;background:var(--dim)}.meter div{background:#137bfc;height:100%;border-radius:5px;width:74%}
 .wave{height:37px;display:flex;align-items:center;gap:3px;margin:8px 0}.wave i{flex:1;background:var(--blue);border-radius:4px}.wave i:nth-last-child(-n+17){background:var(--line)}
+.field{flex:1;min-width:0;padding:4px 8px;background:var(--pane);border:1px solid var(--line);border-radius:5px;box-shadow:0 0 0 2px var(--blue);margin:2px 2px 2px 4px}
+.field.invalid{box-shadow:0 0 0 2px var(--warn)}.disabled{opacity:.5}.danger{background:#cf3535;color:white;border-color:#cf3535}
 footer{padding:10px 1px 3px}strong{font-weight:600}code{font-size:11px;overflow-wrap:anywhere} .dots{font-weight:700;letter-spacing:1px;color:var(--dim)}
 @media(max-width:685px){aside{display:none}.window{grid-template-columns:1fr}article{padding:0 12px 16px;min-height:598px}.row,.actions{gap:7px}.sheet{padding:14px}}
 </style>
@@ -43,11 +45,11 @@ footer{padding:10px 1px 3px}strong{font-weight:600}code{font-size:11px;overflow-
 <footer aria-live="polite"></footer>
 </main>
 <script>
-const labels=['首次使用','录制中','对比试听','已选择','会议中','会议偏好','缺少组件','转换过载','准备中','无密钥','仅保存'];
+const labels=['首次使用','录制中','对比试听','已选择','会议中','会议偏好','缺少组件','转换过载','准备中','无密钥','仅保存','重命名','名称重复','删除确认'];
 const notes=[
 '未录制时隐藏档位。没有 Google 密钥也可以录制和试听，翻译会话仍需配置密钥。',
 '确认授权后才开始计时。20 秒后可以结束，30 秒自动结束。竖线标出最短时长。',
-'仅保存会保留 Kore 的勾选，使用此音色才会切换。两种操作都会回到列表。',
+'音色名称可以直接修改。仅保存会保留 Kore 的勾选，使用此音色才会切换。',
 '选择后才显示转换档位。只有使用个人音色的会话会采用 Gemini Live，默认模型设置保持原值。',
 '勾选代表已保存的选择。本次会话继续用 Kore，松开说话键后可改下次的选择。',
 '指定应用的预设只覆盖下一场。取消本次偏好后，全局选择继续生效。',
@@ -55,13 +57,17 @@ const notes=[
 '只中止受影响的这句话。保存稳态档不会中断当前会话，也不会自动重播。',
 '准备期间不能说话。停止后丢弃迟到的结果。只有收到就绪确认才显示已就绪。',
 '本地音色仍可管理，只有在线翻译和预设目录需要 Google 密钥。',
-'已保存的新音色可再次对比。原来选中的 Kore 仍保留勾选。'
+'已保存「工作会议」，原来选中的 Kore 仍保留勾选。',
+'从音色行的更多菜单选择重命名。改名不影响勾选或正在进行的会话。',
+'与另一条个人音色重名时，保留输入并提示修改。取消后仍使用原名。',
+'删除前显示完整名称和对下次会话的影响。取消会保留音色和勾选。'
 ];
 const nav=document.querySelector('nav');
-[0,1,2,10,3,8,4,5,6,7,9].forEach(i=>{const s=labels[i];const b=document.createElement('button');b.textContent=s;b.dataset.scene=i;b.onclick=()=>show(i);nav.appendChild(b)});
+[0,1,2,10,3,11,12,13,8,4,5,6,7,9].forEach(i=>{const s=labels[i];const b=document.createElement('button');b.textContent=s;b.dataset.scene=i;b.onclick=()=>show(i);nav.appendChild(b)});
 const button=(s,primary=false)=>'<span class="btn '+(primary?'primary':'')+'">'+s+'</span>';
 const play='<span class="play">▶</span>';
 const voice=(name,on,action='')=>'<div class="row"><span class="check">'+(on?'✓':'')+'</span>'+name+'<span class="end blue">'+action+'</span></div>';
+const nameField=(name,invalid=false)=>'<div class="row">音色名称<span class="field'+(invalid?' invalid':'')+'">'+name+'</span></div>';
 const recording='<div class="mask"><div class="sheet"><h2>录制我的音色</h2><div class="hint">请独自在安静的地方自然朗读。音色在本机加密保存，处理结束后删除原始录音。</div><div class="script">早上好，今天我们先看看上周的进展，再聊聊接下来的安排。周三下午，我会把新的设计发给大家。请你们先试一试，记下使用中遇到的问题。周五开会时，我们一起讨论，看看哪些地方还能再改进。</div><div class="row"><strong>录制中　22.2 秒</strong><small class="end">30 秒自动结束</small></div><div class="meter"><div></div></div><small>☑　我已确认这是本人的声音，或已获得明确授权。</small><div class="actions">'+button('取消')+'<span class="end"></span>'+button('完成录制',true)+'</div></div></div>';
 function show(i){
 [...nav.children].forEach(b=>b.setAttribute('aria-pressed',Number(b.dataset.scene)===i));
@@ -69,8 +75,8 @@ const first=i<=2, compare=i===2, missing=i===6, live=i===4||i===7||i===8, person
 const kore=compare||i===1||i===10;
 const model=personal||kore?'Gemini Live Translate':'Gemini Live';
 let html='<h1>音色选择</h1>';
-if(i===8)html+='<div class="soft"><strong>正在准备我的音色…</strong><div>就绪后按住说话键即可发言。　'+button('停止会话')+'</div></div>';
-else if(live) html+='<div class="soft"><div><strong>本次会话　</strong>'+(i===4?'Kore · Gemini Live Translate · 已就绪':'我的音色 · Gemini Live · 低延迟')+'</div>'+(i===4?'<div><strong>下次启动　</strong>我的音色 · Gemini Live · 低延迟</div>':'')+'</div>';
+if(i===8)html+='<div class="soft"><strong>正在准备「工作会议」…</strong><div>就绪后按住说话键即可发言。　'+button('停止会话')+'</div></div>';
+else if(live) html+='<div class="soft"><div><strong>本次会话　</strong>'+(i===4?'Kore · Gemini Live Translate · 已就绪':'工作会议 · Gemini Live · 低延迟')+'</div>'+(i===4?'<div><strong>下次启动　</strong>工作会议 · Gemini Live · 低延迟</div>':'')+'</div>';
 if(i===7)html+='<div class="box"><div class="row alert">这句话的转换已中断，请分段重说。</div><div class="inner">切换档位或音色后，下次启动会话时生效。<div class="actions">'+button('切换至 200 ms 稳态档')+button('改用默认音色')+'</div></div></div>';
 html+='<div class="box"><div class="row">默认翻译模型<span class="end">'+(i===9?button('前往模型'):button(model+'　⌄'))+'</span></div><div class="row">›　会议偏好<span class="end">'+(meeting?'us.zoom.xos · 日语 · Kore':'')+'</span></div></div>';
 if(meeting)html+='<div class="soft" style="margin-top:10px">下次启动使用 us.zoom.xos 的 Kore，仅此一次。<div class="blue">取消本次偏好</div></div>';
@@ -81,7 +87,9 @@ html+='<div class="heading"><h2>我的音色</h2>'+(!first&&!missing&&!live?'<sp
 if(first)html+='<div class="row"><div>让译文听起来像你本人。<br><small>录制 20–30 秒单人语音，仅在本机处理。</small></div><span class="end">'+button('录制我的音色',true)+'</span></div>';
 else if(missing)html+='<div class="row alert">未找到本地 X-VC 组件</div><div class="inner">请将完整组件放到以下目录，再重新检查。<br><code>~/Library/Application Support/Sonlo/xvc/</code><div class="actions">'+button('复制路径')+button('重新检查',true)+'</div></div>';
 else{
-html+=voice('我的音色 <small>12 月 16 日 14:32</small>',personal,(live?'':'对比试听　')+'<span class="dots">•••</span>');
+const actions=(live?'':'对比试听　')+'<span class="dots">•••</span>';
+html+=voice('工作会议',personal,actions);
+if(i!==10)html+=voice('日常聊天',false,actions);
 if(personal)html+='<div class="row">转换档位<span class="end">'+button('低延迟 · 160 ms　⌄')+'</span></div>';
 }
 html+='</div>';
@@ -89,7 +97,14 @@ if(live)html+='<div class="hint">停止会话后可录制或试听我的音色�
 if(i===9)html+='<div class="heading"><h2>Gemini 预设</h2></div><div class="box"><div class="row">添加 Google 密钥后可载入预设并开始翻译。</div></div>';
 else html+='<div class="heading"><h2>Gemini 预设</h2></div><div class="box">'+(!kore?voice('Kore',false,play+'试听'):'')+voice('Puck',false,play+'试听')+voice('Zephyr',false,play+'试听')+'</div>';
 if(i===1)html+=recording;
-if(compare)html+='<div class="mask"><div class="sheet"><h2>听听你的译音</h2><div class="hint">已在本机保存新音色。当前选择仍是 Kore。</div><div class="inner"><div class="actions" style="margin-top:0">'+button('英语　⌄')+button(play+'转换前')+button('■　转换后')+'</div><div class="wave" aria-hidden="true">'+Array.from({length:68},(_,k)=>'<i style="height:'+Math.round(4+28*Math.abs(Math.sin(k*.23)*Math.cos(k*2.2)))+'px"></i>').join('')+'</div><small>同一句内置样音，仅在耳机或扬声器播放。实际译音可能不同。</small><div class="hint">使用此音色时，翻译由 Gemini Live 完成，备用模型暂停使用。</div><div class="actions">'+button('仅保存')+'<span class="end">'+button('使用此音色',true)+'</span></div></div></div></div>';
+if(compare)html+='<div class="mask"><div class="sheet"><h2>听听你的译音</h2><div class="hint">已在本机保存新音色。当前选择仍是 Kore。</div>'+nameField('工作会议')+'<div class="inner"><div class="actions" style="margin-top:0">'+button('英语　⌄')+button(play+'转换前')+button('■　转换后')+'</div><div class="wave" aria-hidden="true">'+Array.from({length:68},(_,k)=>'<i style="height:'+Math.round(4+28*Math.abs(Math.sin(k*.23)*Math.cos(k*2.2)))+'px"></i>').join('')+'</div><small>同一句内置样音，仅在耳机或扬声器播放。实际译音可能不同。</small><div class="hint">使用此音色时，翻译由 Gemini Live 完成，备用模型暂停使用。</div><div class="actions">'+button('仅保存')+'<span class="end">'+button('使用此音色',true)+'</span></div></div></div></div>';
+if(i===11||i===12){
+const invalid=i===12;
+html+='<div class="mask"><div class="sheet"><h2>重命名个人音色</h2><p>为「工作会议」设置新名称。</p>'+nameField(invalid?'日常聊天':'客户演示',invalid);
+if(invalid)html+='<div class="hint alert">已有名为「日常聊天」的个人音色，请换一个名称。</div>';
+html+='<div class="actions">'+button('取消')+'<span class="end'+(invalid?' disabled':'')+'">'+button('保存',true)+'</span></div></div></div>';
+}
+if(i===13)html+='<div class="mask"><div class="sheet"><h2>删除「工作会议」？</h2><p>删除后需要重新录制。下次启动会话时将使用默认音色。</p><div class="actions">'+button('取消')+'<span class="end btn danger">删除</span></div></div></div>';
 document.querySelector('#page').innerHTML=html;
 document.querySelector('#page').scrollTop=0;
 document.querySelector('footer').textContent=notes[i]+'　·　静态示意，顶部可切换场景。';

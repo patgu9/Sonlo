@@ -45,7 +45,7 @@ Compared with using Gemini preset voices alone, local personal voice conversion 
 
 ### Recommendation
 
-在原有**音色选择**页保留一个全局勾选。录制成功后，在同一弹窗内对比转换前后的样音。点**仅保存**保留原勾选，点**使用此音色**改选新音色。两者都返回列表。会话中改选时，页面同时显示本次实际声音和下次启动的声音。代价是首次录制后要多点一次。
+在原有**音色选择**页保留一个全局勾选。录制成功后，在同一弹窗内为音色命名，对比转换前后的样音。点**仅保存**保留原勾选，点**使用此音色**改选新音色。两者都返回列表。会话中改选时，页面同时显示本次实际声音和下次启动的声音。代价是首次录制后要多点一次。
 
 #### Original integration stages
 
@@ -67,7 +67,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 ### Scope
 
-本次仅调整 macOS **音色选择**页和录制弹窗。保留设置侧栏、共享的默认模型、会议偏好及菜单栏当前配置。移除录完即选、未选个人音色时的档位选择器、列表中的技术版本和直接删除按钮。沿用全部验收编号。暂不做音色重命名、导入录音、按应用绑定某个个人档案或下载组件。
+本次仅调整 macOS **音色选择**页和录制弹窗。保留设置侧栏、共享的默认模型、会议偏好及菜单栏当前配置。移除录完即选、未选个人音色时的档位选择器、列表中的技术版本和直接删除按钮。沿用全部验收编号。支持新音色命名和已有音色重命名。暂不做导入录音、按应用绑定某个个人档案或下载组件。
 
 - **Audience.** macOS Sonlo users (and developers testing via `sonlo-cli`) on Apple Silicon Macs who want translated meeting speech rendered in their own voice.
 - **Smallest usable outcome (Stage 1, M1).** Decoupled streaming conversion stage, manifest-verified out-of-process X-VC worker, `160 ms` and `200 ms` step tiers, zero-drift short-turn and tail draining, single-turn fault isolation, screen-lock synchronous muting, and passing replay plus live `LivePrompt` meeting verification via `sonlo-cli`.
@@ -87,7 +87,9 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 ### Assumptions and limits
 
 - 已确认的界面方向为重排现有页、三类音色共用一个勾选、在录制弹窗内对比，再选**仅保存**或**使用此音色**，并区分本次和下次会话。
-- 界面草案用录制时间区分档案，把删除放入更多菜单，并将结果页的 Esc 视为仅保存。最大的不确定性是用户能否区分已保存的选择和单次会议覆盖。按 F5-E10 与 F5-E11，让用户在启动前说出下一场和再下一场的声音，核对实际配置。
+- 用户确认用自定义名称区分个人音色。草案把重命名和删除放入更多菜单。最大的不确定性是用户能否区分已保存的选择和单次会议覆盖。按 F5-E10 与 F5-E11，让用户在启动前说出下一场和再下一场的声音，核对实际配置。
+
+- Proposed default (TBD): 为新音色和旧版无名音色预填可修改的“我的音色 1”等名称。去掉首尾空白后，名称不能为空，也不能与其他个人音色完全相同。允许沿用预填名称，避免强制命名打断试听。结果页按 Esc 保留已生成的音色和预填名称，放弃未提交的改名。
 
 - **Confirmed user decisions.**
   - Delivery plan: unified three-stage contract, implement and verify Stage 1 (M1) first, report Stage 1 results, then proceed to Stage 2 (M2) and Stage 3 (M3).
@@ -110,7 +112,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | SC3 | Pre-ship | Screen lock and session stop release PTT and mute audio synchronously before asynchronous worker teardown, and late worker frames cannot play. A wedged or crashed worker is terminated within its teardown bound and cancels only dependent unfinished turns. | Automated runtime state-machine, fault-injection, and subprocess kill tests. |
 | SC4 | Pre-ship | Voice profiles are encrypted at rest with a Keychain-stored key, plain settings hold only profile ID and version, temporary recordings follow the confirmed retention rule, and active-session exclusivity blocks concurrent extraction or preview. | Automated storage, secret-redaction, Keychain mock, and concurrency integration tests plus `scripts/check-architecture.py`. |
 | SC5 | Pre-ship | Engine `hello` handshake rejects incompatible engines before sending secrets, session startup enters non-blocking `Preparing` state until warm-up converges, and `speechConfig` stays unset when personal voice is active. | Automated `sonlo-ffi` and `sonlo-engine` IPC integration tests plus `scripts/check-architecture.py`. |
-| SC6 | Pre-ship | macOS **音色选择** manages local personal voices without an API key, routes preview audio strictly to headphones or speakers (never `Sonlo Virtual Mic`), honors PTT-hold locks and minimum `700x460 pt` layout, keeps the previous choice until explicit selection, shows the effective voice for each launch, and passes a 30-minute live meeting validation with screen sharing. | Automated `swift test`, `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and live macOS meeting validation report. |
+| SC6 | Pre-ship | macOS **音色选择** manages local personal voices without an API key, routes preview audio strictly to headphones or speakers (never `Sonlo Virtual Mic`), honors PTT-hold locks and minimum `700x460 pt` layout, preserves custom names across relaunch and the previous choice until explicit selection, shows the effective voice for each launch, and passes a 30-minute live meeting validation with screen sharing. | Automated `swift test`, `./apps/macos/build.sh --smoke-only`, `./scripts/lint.sh`, and live macOS meeting validation report. |
 
 ## Requirements
 
@@ -279,7 +281,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 1. 打开**设置 → 音色选择**。先看默认翻译模型和折叠的会议偏好。列表首行始终是**默认音色**。如已选 Gemini 预设，将它移到第二行。接着是**我的音色**和其余 **Gemini 预设**。全页只有一个勾。见 F5-AC1、SC6。
 2. 点**录制我的音色**。先检查本地组件。通过后再进入授权和录制。没有 Google 密钥也能完成这些步骤。见 F5-AC2、F5-AC6、SC6。
-3. 录完后，弹窗从录制切到**听听你的译音**。选英语、日语或中文，对比同一句内置样音的**转换前**与**转换后**。点**仅保存**或**使用此音色**后回到列表。见 F5-AC3、F5-AC7、SC6。
+3. 录完后，弹窗从录制切到**听听你的译音**。在**音色名称**里输入“工作会议”。选英语、日语或中文，对比同一句内置样音的**转换前**与**转换后**。点**仅保存**或**使用此音色**后回到列表。见 F5-AC3、F5-AC7、F5-AC11、SC6。
 4. 启动前核对会议偏好。实际使用个人音色时，Sonlo 用 Gemini Live 翻译，再在本机转换音色。等到**已就绪**再按住说话键。见 F5-AC8、SC5、SC6。
 5. 如果一句话转换中断，按提示分段重说。切换档位或音色时，先确认下次启动将使用的配置。见 F5-AC4、F5-AC9、SC6。
 
@@ -291,10 +293,12 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 - **F5-AC4.** **音色选择** displays clear step-tier selection (`160 ms` 低延迟 default, `200 ms` 稳态), distinguishes **已选择**, **准备中**, **已就绪**, and **故障** states, and provides direct recovery actions when the local X-VC runtime is missing, warm-up fails, or GPU overload occurs (**重试**, **切换至 200 ms 稳态档**, **改用默认音色**).
 - **F5-AC5.** All new controls fit cleanly without clipping or horizontal overflow at both default (`820x600 pt`) and minimum (`700x460 pt`) Settings window sizes and expose descriptive Chinese accessibility labels for VoiceOver.
 - **F5-AC6.** 仅浏览默认或预设音色时，不启动 X-VC 检查。主动使用个人音色工具只授权本次本地操作，不改变会议选择。读取本地档案列表与检查组件分开。用户主动录制、对比、选用个人音色或重新检查时，才检查所需组件。组件缺失或校验失败时，在**我的音色**内给出原因、实际目录、**复制路径**和**重新检查**。禁止开始录制或转换，也不弹麦克风授权。已有档案和全局勾选保持不变。启动会话仍按 F1 独立校验。
-- **F5-AC7.** 按 F3 授权和录制。提供可选朗读稿、计时和 20 秒标记。录满 20 秒可点**完成录制**，到 30 秒自动结束。提取成功后保存档案，保留原勾选。在原弹窗内切到对比页。首次试听和返回列表遵循下表。已有档案可从对应行重新对比，点名称即可选用。用录制日期和时间区分档案，重名时补秒和区分序号。选中后在个人区显示档位。档位数值表示处理步长，不承诺端到端延迟。
-- **F5-AC8.** 将模型选择器标为**默认翻译模型**，保留主动改模型的原有重启规则。选用个人音色前说明“使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。”不改写默认或备用模型。下次已指定应用且其预设有效时，明确显示应用、预设和**取消本次偏好**。该预设仅覆盖这一次启动。跟随我的音色时沿用全局个人档案。会话期间只用已确认的运行配置显示**本次会话**。音色、模型或档位有差异时再显示**下次启动**。不同个人档案用录制时间区分。准备中禁止说话，停止后不补发按键。
+- **F5-AC7.** 按 F3 授权和录制。提供可选朗读稿、计时和 20 秒标记。录满 20 秒可点**完成录制**，到 30 秒自动结束。提取成功后保存档案，保留原勾选。在原弹窗内切到对比页。首次试听和返回列表遵循下表。已有档案可从对应行重新对比，点名称即可选用。选中后在个人区显示档位。档位数值表示处理步长，不承诺端到端延迟。
+- **F5-AC8.** 将模型选择器标为**默认翻译模型**，保留主动改模型的原有重启规则。选用个人音色前说明“使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。”不改写默认或备用模型。下次已指定应用且其预设有效时，明确显示应用、预设和**取消本次偏好**。该预设仅覆盖这一次启动。跟随我的音色时沿用全局个人档案。会话期间只用已确认的运行配置显示**本次会话**。音色、模型或档位有差异时再显示**下次启动**。个人音色显示对应档案的名称。准备中禁止说话，停止后不补发按键。
 - **F5-AC9.** 故障提示说明受影响的是录制、试听、单句还是整个会话。试听失败可重新试听，准备失败可重试启动。单句过载不自动重启。160 ms 过载时可选稳态或默认音色，200 ms 过载时不再推荐同一档。更改只影响下次启动。会话中若恢复操作会重启，按钮明确写**重启会话**。按住说话键时禁止改选、切档、删除和重启，松开后不补执行。
-- **F5-AC10.** 在档案的**更多**菜单内提供**删除**。确认框标明录制时间、删除后需重录，以及删除已选音色时将改用默认音色。取消或失败保留原选择。按 F3 保护本次会话正在使用的档案。删除成功后停止该档案的试听，按 F3-AC5 清理选择。已记住的预设不自动启用。
+- **F5-AC10.** 在档案的**更多**菜单内提供**删除**。确认框标明完整音色名称、删除后需重录，以及删除已选音色时将改用默认音色。取消或失败保留原选择。按 F3 保护本次会话正在使用的档案。删除成功后停止该档案的试听，按 F3-AC5 清理选择。已记住的预设不自动启用。
+- **F5-AC11.** 在录制弹窗的对比页提供**音色名称**输入框。切换样音、语种或重试试听时保留输入。点**仅保存**或**使用此音色**都保存名称。已有音色可从对应行的**更多 → 重命名**修改。名称只在本机加密保存，随档案删除。改名无需重新录制、重新提取或配置 Google 密钥。改名成功后，列表、试听、准备提示、本次会话、下次启动、删除确认和 VoiceOver 都使用新名称。宽度不足时允许截断，悬停及 VoiceOver 可读完整名称。改名不改变勾选、档位或会话。改名失败保留原名和输入，允许重试。
+- **F5-AC12.** Proposed default (TBD): 对新建和旧版无名档案，从“我的音色 1”开始取未占用的最小正整数，补名后保持稳定。去掉首尾空白后，拒绝空名称和与其他个人音色完全相同的名称。保留输入并在输入框下说明原因，修正后才可提交。取消重命名保留原名。新建结果页按 Esc 保留预填名称，放弃未提交的改名。名称与预设相同时，在同一处可能混淆的提示中标明“个人音色”或“Gemini 预设”。
 
 #### Recording sheet and comparison
 
@@ -304,7 +308,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | --- | --- | --- |
 | **仅保存** | 保留原勾选 | 列表定位到新档案，可再次对比 |
 | **使用此音色** | 只有新音色打勾 | 列表定位到新档案并显示档位 |
-| 在提取成功后按 Esc 或关闭窗口 | 等同仅保存 | 再次进入时仍可使用 |
+| 在提取成功后按 Esc 或关闭窗口 | 保留原勾选 | 按 F5-AC12 保留预填名称，可稍后改名 |
 | 在录制或提取完成前取消 | 保留原勾选 | 不生成新档案，删除临时录音 |
 
 #### UI state transitions
@@ -315,7 +319,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | 录制准备 | 组件通过，确认声音授权并允许麦克风 | 可点开始录制 | 不自动开麦 |
 | 录制中 | 完成或达到 30 秒 | 停止录制，显示“正在本机提取音色…” | 原勾选 |
 | 录制或提取中 | 取消、锁屏或失败 | 删除临时录音。失败时说明原因并可重录 | 旧档案和选择 |
-| 提取成功 | 录制弹窗切到对比页 | 显示转换前后、仅保存和使用此音色 | 原勾选，不自动播放 |
+| 提取成功 | 录制弹窗切到对比页 | 显示音色名称、转换前后、仅保存和使用此音色 | 原勾选，不自动播放 |
 | 对比中 | 试听失败 | 留在弹窗，可重试或直接完成选择 | 已保存的新档案和原勾选 |
 | 已选择 | 启动个人音色会话 | 显示准备中和停止入口 | 按键不排队 |
 | 准备中 | 成功、失败或停止 | 分别显示已就绪、故障或返回已选择 | 失败不切换声音 |
@@ -343,3 +347,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 | F5-E15 | F5-AC3, F5-AC7, F5-AC9 | 录音爆音，或试听输出变为虚拟设备 | 分别完成录制或开始试听 | 前者提示远离麦克风重录并清理临时录音。后者停止播放并提示连接耳机或扬声器。两者均不改选。 |
 | F5-E16 | F5-AC1, F5-AC7 | Kore 已选，录完 B | 在原弹窗跳过试听，点使用此音色 | 提取完成前后没有跳回列表。点选后回到 B，只有 B 打勾，显示档位。 |
 | F5-E17 | F5-AC3, F5-AC7 | Kore 已选，正在提取 B | 分别在提取完成前、完成后按 Esc | 前者取消且无 B，后者保留 B 并停止试听。两次都保留 Kore，迟到结果不再播放。 |
+| F5-E18 | F5-AC7, F5-AC11 | Kore 已选，新音色已提取 | 输入“工作会议”，切换到日语，分别测试仅保存和使用此音色 | 两次重开都能看到“工作会议”。前者仍选 Kore，后者选“工作会议”。 |
+| F5-E19 | F5-AC8, F5-AC10, F5-AC11 | 本次使用“工作会议”，下次选择“日常聊天” | 将“工作会议”改名为“客户演示” | 本次名称更新，未重启。下次仍为“日常聊天”。停止后打开删除确认，显示“客户演示”。 |
+| F5-E20 | F5-AC11, F5-AC12 | 已有“日常聊天” | 将另一条改为空格或“ 日常聊天 ”，再改为“ 客户演示 ” | 前两次无法提交，保留输入。最后保存为“客户演示”。写入失败可重试，取消则保留原名。 |
+| F5-E21 | F5-AC12 | 已有“我的音色 1”和一条旧版无名音色 | 升级后重开，再录制一条并在结果页输入新名称后按 Esc | 旧音色稳定显示“我的音色 2”，无需重录。新音色保留“我的音色 3”。原勾选不变。 |

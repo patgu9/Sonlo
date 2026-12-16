@@ -938,6 +938,9 @@ where
                 }
                 break 'setup None;
             }
+            if stage.is_some() && press {
+                continue;
+            }
             if press {
                 backup = None;
             }
@@ -2554,13 +2557,24 @@ where
         tokio::pin!(preparing);
         loop {
             tokio::select! {
-            biased;
-            cmd=rx_cmd.recv()=>match cmd{
-            Some(SessionCommand::Stop|SessionCommand::ScreenLock)|None=>{cancel.cancel();break Err(PreparationError::Cancelled);}
-            Some(_)=>{}
-            },
-            ()=tokio::time::sleep_until(deadline)=>{cancel.cancel();break Err(PreparationError::Timeout);}
-            ready=&mut preparing=>break if tokio::time::Instant::now()>=deadline{Err(PreparationError::Timeout)}else{ready},
+                biased;
+                cmd = rx_cmd.recv() => match cmd {
+                    Some(SessionCommand::Stop | SessionCommand::ScreenLock) | None => {
+                        cancel.cancel();
+                        break Err(PreparationError::Cancelled);
+                    }
+                    Some(_) => {}
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    cancel.cancel();
+                    break Err(PreparationError::Timeout);
+                }
+                ready = &mut preparing => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break Err(PreparationError::Timeout);
+                    }
+                    break ready;
+                }
             }
         }
     };

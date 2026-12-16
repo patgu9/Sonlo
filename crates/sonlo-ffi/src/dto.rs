@@ -71,11 +71,22 @@ pub struct FfiPreflightReport {
     pub model_missing: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiPersonalVoiceConfig {
+    pub profile_id: String,
+    pub profile_version: u16,
+    pub step_ms: u16,
+    pub runtime_dir: Option<String>,
+    pub profile_dir: Option<String>,
+}
+
 /// Session launch configuration passed from native shells.
 ///
 /// API keys are passed separately as `Zeroizing<String>` to prevent accidental serialization or logging.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiSessionConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_voice: Option<FfiPersonalVoiceConfig>,
     #[serde(default)]
     pub allow_offline_passthrough: bool,
     #[serde(default)]

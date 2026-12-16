@@ -149,6 +149,12 @@ fn render_session_event(
     stop_reader: &Arc<AtomicBool>,
 ) {
     match event {
+        SessionEvent::PreparingVoice { step_ms } => {
+            hud_log(&format!("正在准备个人音色（{step_ms} ms）…"));
+        }
+        SessionEvent::VoicePreparationFailed { code, message } => {
+            hud_log(&format!("个人音色准备失败（{code}）：{message}"));
+        }
         SessionEvent::VoiceTurnFaulted { turn_gen, reason } => hud_log(&format!(
             "第 {turn_gen} 轮音色转换失败（{reason}），请尝试 200 ms 或默认音色。"
         )),

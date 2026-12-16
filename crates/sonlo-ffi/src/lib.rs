@@ -29,10 +29,24 @@ use sonlo_runtime::{
     run_session, PttInputMode, SessionCommand, SessionConfig, SessionEvent, SessionInputSource,
 };
 
+pub struct StartSecrets {
+    pub api_key: Zeroizing<String>,
+    pub profile_key: Option<sonlo_runtime::profile::ProfileKey>,
+}
+
+impl std::fmt::Debug for StartSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartSecrets")
+            .field("api_key", &"<redacted>")
+            .field("profile_key", &"<redacted>")
+            .finish()
+    }
+}
+
 pub use dto::{
     FfiAppEvent, FfiAudioDevice, FfiConfirmedSession, FfiDeviceSnapshot, FfiDiagnostic, FfiError,
-    FfiPlatform, FfiPreflightInput, FfiPreflightReport, FfiSessionConfig, FfiStateSnapshot,
-    RuntimeCategory,
+    FfiPersonalVoiceConfig, FfiPlatform, FfiPreflightInput, FfiPreflightReport, FfiSessionConfig,
+    FfiStateSnapshot, RuntimeCategory,
 };
 
 /// Callback sink implemented by native UI hosts to receive session lifecycle events.
@@ -130,6 +144,18 @@ pub struct NativeAppEngine {
 }
 
 impl NativeAppEngine {
+    pub fn start_session_with_secrets(
+        &self,
+        config: FfiSessionConfig,
+        secrets: StartSecrets,
+        sink: Arc<dyn NativeEventSink>,
+    ) -> Result<(), FfiError> {
+        if config.personal_voice.is_some() {
+            return Err(FfiError::InvalidConfig("personal_voice".into()));
+        }
+        self.start_session(config, secrets.api_key, sink)
+    }
+
     /// Initializes the native application engine and loads the platform device manifest.
     pub fn new() -> Result<Self, FfiError> {
         let manifest = load_device_manifest().map_err(|e| FfiError::Audio(e.to_string()))?;

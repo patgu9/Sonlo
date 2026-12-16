@@ -504,6 +504,7 @@ where
                     continue;
                 }
                 let mut config = FfiSessionConfig {
+                    personal_voice: None,
                     allow_offline_passthrough,
                     voice_name,
                     pipeline,
@@ -1273,6 +1274,7 @@ mod tests {
         assert_eq!(
             configs[0],
             FfiSessionConfig {
+                personal_voice: None,
                 allow_offline_passthrough: false,
                 voice_name: None,
                 pipeline: None,

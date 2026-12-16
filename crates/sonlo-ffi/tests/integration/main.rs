@@ -226,6 +226,7 @@ async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events()
 
     let sink = Arc::new(RecordingSink::new());
     let cfg = FfiSessionConfig {
+        personal_voice: None,
         allow_offline_passthrough: false,
         voice_name: None,
         pipeline: None,
@@ -386,6 +387,7 @@ async fn spawn_rejecting_ws_server() -> String {
 
 fn mock_ffi_config(url: String) -> FfiSessionConfig {
     FfiSessionConfig {
+        personal_voice: None,
         allow_offline_passthrough: false,
         voice_name: None,
         pipeline: None,
@@ -937,6 +939,7 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
 #[test]
 fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {
+        personal_voice: None,
         allow_offline_passthrough: false,
         voice_name: None,
         pipeline: None,
@@ -969,6 +972,7 @@ fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     );
 
     let cfg_none = FfiSessionConfig {
+        personal_voice: None,
         endpoint_url: None,
         ..cfg
     };

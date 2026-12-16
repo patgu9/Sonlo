@@ -367,7 +367,7 @@ impl ProfileStore {
         if !initialized && (named || creating || changed) {
             atomic_write(&self.root.join(MARKER), MAGIC)?;
         }
-        if pending {
+        if pending || regular(&self.root.join(".profile-stage"))? {
             self.finish().map_err(|_| ProfileError::CleanupPending)?;
         }
         Ok(State {

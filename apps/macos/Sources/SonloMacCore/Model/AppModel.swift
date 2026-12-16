@@ -787,7 +787,7 @@ public final class AppModel: CustomDebugStringConvertible {
     public func setTargetLanguage(_ code: String) {
         guard let normalized = LanguageCatalog.normalize(code) else { return }
         guard normalized != globalTargetLanguage || activeMeeting != nil else { return }
-        if voiceChangesBlocked {
+        if hotkeyHeld {
             lastNoticeMessage = nil
             lastErrorMessage = Self.holdLanguageChangeBlockedMessage
             return

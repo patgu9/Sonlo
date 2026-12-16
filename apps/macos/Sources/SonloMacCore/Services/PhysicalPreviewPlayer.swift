@@ -219,6 +219,7 @@ private struct SystemOutputRoute: AudioOutputRouteChecking {
             observer = try routeChecker.observe { [weak self] in
                 guard let self, generation == token else { return }
                 stop()
+                errorMessage = "试听已停止。请确认耳机或扬声器已连接，再重新试听。"
             }
             guard let device = routeChecker.verifiedPhysicalOutputDevice(), device.isPhysical
             else { throw VoiceCatalogError.unavailable }

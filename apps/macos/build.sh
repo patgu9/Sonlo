@@ -89,7 +89,7 @@ for language in ("en", "ja", "zh"):
         sys.exit(f"Missing or invalid voice sample: {sample.name}")
 for path in contents.rglob("*"):
     name = path.name.lower()
-    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".svp", ".svpn", ".intent", ".txn")) or name in ("recording.wav", "python3", "voice-profiles", "names.initialized", "transaction", "intent", "intent.json", "transaction.json"):
+    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".svp", ".svpn", ".intent", ".txn")) or name in ("recording.wav", "python3", "voice-profiles", "names.initialized", ".profile-stage"):
         sys.exit(f"Forbidden bundled voice asset: {path.name}")
 
 signal.signal(signal.SIGALRM, timeout)

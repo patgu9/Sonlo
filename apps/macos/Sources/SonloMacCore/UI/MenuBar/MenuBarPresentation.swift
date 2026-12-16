@@ -89,7 +89,9 @@ public struct MenuBarMicrophoneOption: Equatable, Identifiable, Sendable {
     }
 }
 
-public struct MenuBarPresentation: Equatable, Sendable {
+public struct MenuBarPresentation: Equatable, Sendable, CustomDebugStringConvertible {
+    public var debugDescription: String { "MenuBarPresentation(<redacted>)" }
+
     private static let maxAlertNoticeLength = 42
 
     public let configurationHeaderTitle: String

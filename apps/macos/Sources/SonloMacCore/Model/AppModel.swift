@@ -689,7 +689,8 @@ public final class AppModel: CustomDebugStringConvertible {
         else { persistSettings() }
     }
 
-    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode) {
+    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode,
+                                    sampleDirectory: () throws -> URL = PersonalVoiceClient.sampleDirectory) {
         let stopping = personalVoice.preview == mode && personalVoicePlayer.active
         stopAllVoicePreviews(reason: .voiceSwitch)
         guard !stopping else { return }
@@ -705,7 +706,7 @@ public final class AppModel: CustomDebugStringConvertible {
         switch mode {
         case .original(let sample):
             do {
-                let file = try PersonalVoiceClient.sampleDirectory().appendingPathComponent(sample.rawValue + ".wav")
+                let file = try sampleDirectory().appendingPathComponent(sample.rawValue + ".wav")
                 personalVoicePlayer.play(data: try Data(contentsOf: file), isSessionRunning: isSessionRunning,
                                          isPTTPressed: isPTTPressed)
             } catch {

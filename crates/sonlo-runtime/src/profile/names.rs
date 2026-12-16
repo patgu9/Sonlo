@@ -349,31 +349,33 @@ impl ProfileStore {
                 open_profile_envelope(&data, &id, hash, key)?;
             }
         }
-        if !has_ciphertext && !pending {
-            for entry in fs::read_dir(&self.root)? {
-                let entry = entry?;
-                let file = entry.file_name();
-                if let Some(id) = file.to_string_lossy().strip_suffix(".svp") {
-                    if !ids.contains(id) {
-                        return Err(Invalid);
-                    }
+        if !initialized && names.keys().any(|id| !ids.contains(id.as_str())) {
+            return Err(Invalid);
+        }
+        let recovery = if pending {
+            let intent: Intent = serde_json::from_slice(&fs::read(self.root.join(INTENT))?)?;
+            let id = intent.id.parse::<ProfileId>()?;
+            if !has_ciphertext && intent.op == Op::Create {
+                return Err(Invalid);
+            }
+            (!ids.contains(intent.id.as_str())).then_some((intent.id, id))
+        } else {
+            None
+        };
+        // An omitted row can be a lost index entry. Only the pending ID permits cleanup.
+        let allowed = recovery.as_ref().map(|(name, _)| name.as_str());
+        for entry in fs::read_dir(&self.root)? {
+            let file = entry?.file_name();
+            if let Some(id) = file.to_string_lossy().strip_suffix(".svp") {
+                if !ids.contains(id) && allowed != Some(id) {
+                    return Err(Invalid);
                 }
             }
         }
         let mut changed = false;
-        if pending {
-            let intent: Intent = serde_json::from_slice(&fs::read(self.root.join(INTENT))?)?;
-            let id = intent.id.parse()?;
-            if !has_ciphertext && intent.op == Op::Create {
-                return Err(Invalid);
-            }
-            if !ids.contains(intent.id.as_str()) {
-                self.cleanup(id).map_err(|_| ProfileError::CleanupPending)?;
-                changed = names.remove(&intent.id).is_some();
-            }
-        }
-        if !initialized && names.keys().any(|id| !ids.contains(id.as_str())) {
-            return Err(Invalid);
+        if let Some((name, id)) = recovery {
+            self.cleanup(id).map_err(|_| ProfileError::CleanupPending)?;
+            changed = names.remove(&name).is_some();
         }
         let old_len = names.len();
         names.retain(|id, _| ids.contains(id.as_str()));

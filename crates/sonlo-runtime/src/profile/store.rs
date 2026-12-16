@@ -178,10 +178,21 @@ impl ProfileStore {
             for item in fs::read_dir(&self.root)? {
                 let name = item?.file_name();
                 let name = name.to_string_lossy();
+                // The first empty index may have been staged but never published.
+                if name == ".profile-stage" {
+                    let stage = self.root.join(".profile-stage");
+                    if regular(&stage)?
+                        && fs::metadata(&stage)?.len() == 2
+                        && fs::read(stage)? == b"[]"
+                    {
+                        continue;
+                    }
+                    return Err(ProfileError::CatalogUnreadable);
+                }
                 if name.ends_with(".svp")
                     || matches!(
                         name.as_ref(),
-                        "names.svpn" | "names.initialized" | ".intent" | ".profile-stage"
+                        "names.svpn" | "names.initialized" | ".intent"
                     )
                 {
                     return Err(ProfileError::CatalogUnreadable);

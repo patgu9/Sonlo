@@ -8,7 +8,7 @@ enum VoiceListOrdering {
         let selected: Bool
     }
 
-    static func rows(catalog: [VoiceEntry], selected: GeminiVoice?) -> [Row] {
+    static func rows(catalog: [VoiceEntry], selected: GeminiVoice?, isDefaultSelected: Bool = true) -> [Row] {
         var rows = [Row(id: nil, hint: "", selected: selected == nil)]
         if let selected {
             let hint = catalog.first { $0.voice == selected }?.hint ?? ""

@@ -27,7 +27,9 @@ struct PackagingSmokeTests {
     private static let validHelper = Result { try compileHelper(failDevices: false) }
     private static let failingDevicesHelper = Result { try compileHelper(failDevices: true) }
 
-    private static func compileHelper(failDevices: Bool) throws -> Data {
+    private static let legacyHelper = Result { try compileHelper(failDevices: false, legacy: true) }
+
+    private static func compileHelper(failDevices: Bool, legacy: Bool = false) throws -> Data {
         let source = #"""
         import Foundation
 
@@ -55,7 +57,11 @@ struct PackagingSmokeTests {
                   request == expected else { exit(1) }
         }
         try expectRequest(["id": 1, "req": ["cmd": "hello", "version": 1]])
+        #if LEGACY
         print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices"]}}}"#)
+        #else
+        print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","personal_voice"]}}}"#)
+        #endif
         fflush(stdout)
         try expectRequest(["id": 2, "req": ["cmd": "devices"]])
         print(#"{"id":2,"reply":"# + response + "}")
@@ -67,7 +73,7 @@ struct PackagingSmokeTests {
         let input = directory.appendingPathComponent("main.swift")
         let output = directory.appendingPathComponent("sonlo-engine")
         try source.write(to: input, atomically: true, encoding: .utf8)
-        let flags = failDevices ? ["-D", "FAIL_DEVICES"] : []
+        let flags = failDevices ? ["-D", "FAIL_DEVICES"] : (legacy ? ["-D", "LEGACY"] : [])
         let result = try Self.runProcess("/usr/bin/swiftc", arguments: flags + [input.path, "-o", output.path])
         try #require(result.status == 0, "swiftc failed: \(result.stderr)")
         return try Data(contentsOf: output)
@@ -96,6 +102,7 @@ struct PackagingSmokeTests {
         in tempDir: URL,
         manifestData: Data?,
         helper: Data,
+        missingSample: String? = nil, forbidden: String? = nil,
         tamperBundleAfterSigning: Bool = false
     ) throws -> URL {
         let fm = FileManager.default
@@ -114,6 +121,14 @@ struct PackagingSmokeTests {
         let helperURL = macOSDir.appendingPathComponent("sonlo-engine")
         try helper.write(to: helperURL)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
+
+        let samples = resourcesDir.appendingPathComponent("voice-samples")
+        try fm.createDirectory(at: samples, withIntermediateDirectories: true)
+        for name in ["en.wav", "ja.wav", "zh.wav"] where name != missingSample {
+            let source = Self.repoRoot.appendingPathComponent("apps/macos/Sources/SonloMacCore/Resources/voice-samples")
+            try fm.copyItem(at: source.appendingPathComponent(name), to: samples.appendingPathComponent(name))
+        }
+        if let forbidden { try Data([1]).write(to: resourcesDir.appendingPathComponent(forbidden)) }
 
         let manifestDestURL = resourcesDir.appendingPathComponent("device-manifest.json")
         if let manifestData {
@@ -136,6 +151,19 @@ struct PackagingSmokeTests {
 
     private func runSmokeCheck(bundleURL: URL) throws -> (status: Int32, stdout: String, stderr: String) {
         try Self.runProcess("/usr/bin/env", arguments: ["bash", Self.buildScriptURL.path, "--smoke-only", bundleURL.path])
+    }
+
+    @Test(arguments: ["en.wav", "ja.wav", "zh.wav", "legacy", "model.safetensors", "worker.py", "recording.wav", "python3"])
+    func smokeRejectsMissingSamplesLegacyEngineAndPrivateAssets(_ defect: String) throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: dir) }
+        let missing = ["en.wav", "ja.wav", "zh.wav"].contains(defect)
+        let bundle = try makeSignedBundle(in: dir, manifestData: Data(contentsOf: Self.manifestSourceURL),
+            helper: (defect == "legacy" ? Self.legacyHelper : Self.validHelper).get(),
+            missingSample: missing ? defect : nil, forbidden: missing || defect == "legacy" ? nil : defect)
+        let result = try runSmokeCheck(bundleURL: bundle)
+        #expect(result.status != 0)
     }
 
     @Test func smokeCheckPassesForValidSignedBundleAndRejectsBrokenManifestSignatureOrDevices() throws {

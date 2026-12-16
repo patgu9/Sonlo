@@ -95,6 +95,13 @@ struct VoiceTests {
 
 @MainActor
 struct SharedVoiceTests {
+    @Test func personalSelectionLeavesDefaultAndGeminiUnchecked() throws {
+        let kore = try #require(GeminiVoice("Kore"))
+        let rows = VoiceListOrdering.rows(catalog: [.init(voice: kore, hint: "")],
+                                          selected: nil, isDefaultSelected: false)
+        #expect(rows.filter(\.selected).isEmpty)
+    }
+
     @Test func importUsesRawModelOnlyOnce() throws {
         let both = ["live-prompt", "live-translate"]
         let cases: [(String, [String]?, String, String)] = [

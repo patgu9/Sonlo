@@ -197,6 +197,27 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
 
 final class FakeEngineClient: EngineClientControlling, @unchecked Sendable {
     private let lock = NSLock()
+    let voices = FakePersonalVoices()
+
+    func listPersonalVoices(profileDir: String?) async throws -> [PersonalVoiceProfileSummary] {
+        await voices.profiles
+    }
+
+    func checkPersonalVoiceRuntime(runtimeDir: String?) async throws -> PersonalVoiceRuntimeStatus {
+        await voices.runtime
+    }
+
+    func deletePersonalVoice(profileID: String, profileDir: String?) async throws {
+        await voices.delete(profileID)
+    }
+
+    func runPersonalVoiceTask(command: EngineCommand) async throws -> PersonalVoiceTaskResult {
+        guard case let .personalVoiceExtract(id, true, _, _, _) = command else {
+            throw EngineTransportError.personalVoiceFailed(code: "invalid_config")
+        }
+        return await voices.extract(id)
+    }
+
     var devicesResult: Result<FfiDeviceSnapshot, Error>
     var startError: Error?
     private(set) var queryDevicesCallCount: Int = 0
@@ -350,4 +371,30 @@ enum EngineHelperScript {
     static let ready = start + "\n" + #"""
     print('{"SessionReady":{"target_lang":"en","route":"fixture","aec_status":"active"}}', flush=True)
     """#
+}
+
+actor FakePersonalVoices {
+    static let profile = PersonalVoiceProfileSummary(id: String(repeating: "a", count: 32),
+                                                      formatVersion: 1, createdAtUnix: 1)
+    var profiles: [PersonalVoiceProfileSummary] = []
+    var ready = true
+    var runtime: PersonalVoiceRuntimeStatus {
+        .init(ready: ready, errorCode: ready ? nil : "invalid_manifest",
+              expectedDir: "/Library/" + String(repeating: "long-path/", count: 30), modelVersion: nil)
+    }
+
+    func setReady(_ value: Bool) { ready = value }
+    func delete(_ id: String) { profiles.removeAll { $0.id == id } }
+    func extract(_ id: String) -> PersonalVoiceTaskResult {
+        profiles = [Self.profile]
+        return .init(taskID: id, ok: true, profile: Self.profile, errorCode: nil, previewArtifactID: nil, durationMs: nil)
+    }
+}
+
+struct FixtureProfileKeys: ProfileKeyStoring {
+    var available = true
+    func loadOrCreateProfileKey() throws -> String { String(repeating: "a", count: 64) }
+    func loadProfileKey() throws -> String? { available ? try loadOrCreateProfileKey() : nil }
+    func deleteProfileKey() throws {}
+    func hasProfileKey() -> Bool { available }
 }

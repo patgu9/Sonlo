@@ -334,8 +334,12 @@ public final class AppModel {
         captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration,
         liveLanguageEnabled: Bool = false,
         languageTimer: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
-        languageNow: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        languageNow: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        profileKeyStore: any ProfileKeyStoring = SystemProfileKeyStore(),
+        personalVoiceClient: PersonalVoiceClient? = nil
     ) {
+        self.profileKeyStore = profileKeyStore
+        self.personalVoiceClient = personalVoiceClient ?? PersonalVoiceClient(engine: engineClient, keys: profileKeyStore)
         self.settingsStore = settingsStore
         self.keychainStore = keychainStore
         self.microphonePermissionProvider = microphonePermissionProvider
@@ -465,6 +469,27 @@ public final class AppModel {
         }
         return meeting.resolvedVoice(global: geminiVoice, available: available)
     }
+
+    public let personalVoice = PersonalVoiceState()
+    private let profileKeyStore: any ProfileKeyStoring
+    private let personalVoiceClient: PersonalVoiceClient
+    var personalVoicePlayer = PhysicalPreviewPlayer()
+    var personalVoiceRecorder = PersonalVoiceRecorder()
+    public private(set) var selectedVoiceSource: VoiceSourceSelection = .defaultVoice
+    public private(set) var personalVoiceProfileID: String?
+    public private(set) var personalVoiceProfileVersion: UInt16?
+    public private(set) var personalVoiceTier = PersonalVoiceStepTier.defaultTier
+    public private(set) var isPreparingVoice = false
+    var selectedGeminiVoiceForCheckmark: GeminiVoice? { geminiVoice }
+
+    func selectPersonalVoice(profileID: String, version: UInt16) {}
+    func setPersonalVoiceTier(_ tier: PersonalVoiceStepTier) {}
+    func switchToSteadyTierAndRecover() {}
+    func fallbackToDefaultVoice() {}
+    func refreshPersonalVoice() async {}
+    func extractRecordedPersonalVoice(taskID: String, consentConfirmed: Bool) async -> Bool { false }
+    func deletePersonalVoice(profileID: String) async {}
+    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode) {}
 
     var voicePage = VoicePageState()
     public private(set) var geminiVoice: GeminiVoice?

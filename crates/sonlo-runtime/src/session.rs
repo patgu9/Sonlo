@@ -656,7 +656,7 @@ struct Actor<T, F, I> {
     stage: Option<VoiceStage>,
     window: Duration,
     timings: TurnTimingTracker,
-    playback_queue: OrderedTurnAudioQueue,
+    playback_queue: audio::PlaybackQueue,
     active_turn: Option<TurnSession<T>>,
     draining_turns: VecDeque<TurnSession<T>>,
     final_hw_drain: Option<(u64, Instant, Option<Instant>)>,
@@ -1037,7 +1037,7 @@ where
     let preroll = RollingPreRollEngine::new(preroll_config);
     let enabled = ptt_timing_enabled();
     let timings = TurnTimingTracker::default();
-    let playback_queue = OrderedTurnAudioQueue::new();
+    let playback_queue = audio::PlaybackQueue::default();
     let active_turn: Option<TurnSession<T>> = None;
     let draining_turns: VecDeque<TurnSession<T>> = VecDeque::new();
     let final_hw_drain: Option<(u64, Instant, Option<Instant>)> = None;

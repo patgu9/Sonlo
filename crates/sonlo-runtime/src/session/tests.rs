@@ -249,8 +249,8 @@ mod follower {
 
     struct IdleWorker;
     impl VoiceWorkerTransport for IdleWorker {
-        async fn send(&mut self, _: &Frame) -> Result<(), WorkerFault> {
-            Ok(())
+        fn send(&mut self, _: &Frame) -> impl Future<Output = Result<(), WorkerFault>> + Send {
+            std::future::ready(Ok(()))
         }
         async fn recv(&mut self) -> Result<Frame, WorkerFault> {
             std::future::pending().await
@@ -296,7 +296,7 @@ mod follower {
         fn failed(&self) -> bool {
             false
         }
-        fn route(&self) -> &str {
+        fn route(&self) -> &'static str {
             "ring"
         }
         fn push_pcm24k_mono(&self, _: &[i16]) {
@@ -342,7 +342,7 @@ mod follower {
             WorkerSupervisor {
                 transport: IdleWorker,
             },
-            Default::default(),
+            crate::voice_stage::StepTier::default(),
         );
         let faults = RefCell::new(Vec::new());
         let mut actor: Actor<AiLiveClient, _, <SystemDevices as DeviceSource>::Input> = Actor {
@@ -360,8 +360,8 @@ mod follower {
             current_lang: "en".into(),
             stage: Some(stage),
             window: Duration::ZERO,
-            timings: Default::default(),
-            playback_queue: Default::default(),
+            timings: TurnTimingTracker::default(),
+            playback_queue: audio::PlaybackQueue::default(),
             active_turn: None,
             draining_turns: VecDeque::new(),
             final_hw_drain: None,

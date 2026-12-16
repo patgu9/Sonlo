@@ -47,12 +47,54 @@ pub(super) enum PlaybackEnd {
     Cancel,
 }
 
+#[derive(Default)]
+pub(super) struct PlaybackQueue {
+    audio: OrderedTurnAudioQueue,
+    // A completed follower can leave draining_turns before its audio is released.
+    buffered_tags: std::collections::HashMap<u64, PlaybackTag>,
+    rejected_head: Option<u64>,
+}
+
+impl PlaybackQueue {
+    pub(super) fn clear_all(&mut self) {
+        self.audio.clear_all();
+        self.buffered_tags.clear();
+        self.rejected_head = None;
+    }
+
+    pub(super) fn enqueue_turn(&mut self, id: u64) {
+        self.audio.enqueue_turn(id);
+    }
+
+    pub(super) fn push_audio(&mut self, id: u64, pcm: Vec<i16>) -> Vec<Vec<i16>> {
+        self.audio.push_audio(id, pcm)
+    }
+
+    pub(super) fn head_turn_gen(&self) -> Option<u64> {
+        self.audio.head_turn_gen()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.audio.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_chunks_for(&self, id: u64) -> usize {
+        self.audio.buffered_chunks_for(id)
+    }
+
+    fn cancel_turn(&mut self, id: u64) -> Vec<(u64, Vec<Vec<i16>>)> {
+        self.buffered_tags.remove(&id);
+        self.audio.cancel_turn(id)
+    }
+}
+
 pub(super) fn flush_turn_to_output<F>(
     done_tg: u64,
     end: PlaybackEnd,
     timings: &mut TurnTimingTracker,
     window: Duration,
-    playback_queue: &mut OrderedTurnAudioQueue,
+    playback_queue: &mut PlaybackQueue,
     output_pipeline: &impl Output,
     on_event: &mut F,
 ) where
@@ -65,7 +107,7 @@ pub(super) fn flush_turn_to_output<F>(
     let was_head = playback_queue.head_turn_gen() == Some(done_tg);
     let (unblocked, has_follower, cancelled) = match end {
         PlaybackEnd::Complete { has_follower, .. } => (
-            playback_queue.mark_turn_complete(done_tg),
+            playback_queue.audio.mark_turn_complete(done_tg),
             has_follower,
             None,
         ),
@@ -103,17 +145,36 @@ pub(super) fn flush_turn_to_output<F>(
                 next_turn_gen: next_tg,
                 buffered_chunks: chunks.len(),
             });
+        }
+        let next_already_completed = current_head != Some(next_tg);
+        let more_follow = idx + 1 < total_unblocked || current_head.is_some() || has_follower;
+        let pause = if more_follow { INTER_TURN_PAUSE_MS } else { 0 };
+        if let Some(tag) = playback_queue.buffered_tags.remove(&next_tg) {
+            let accepted = chunks.iter().all(|ch| {
+                output_pipeline.push_turn_pcm24k_observed(tag, ch, first(next_tg))
+                    == PushOutcome::Accepted
+            });
+            if !accepted
+                || (next_already_completed
+                    && output_pipeline.finish_tagged_turn_observed(tag, pause, first(next_tg))
+                        != PushOutcome::Accepted)
+            {
+                output_pipeline.cancel_tagged_turn(tag);
+                if !next_already_completed {
+                    playback_queue.rejected_head = Some(next_tg);
+                }
+                on_event(SessionEvent::VoiceTurnFaulted {
+                    turn_gen: next_tg,
+                    reason: TurnFault::PlaybackFull,
+                });
+            }
+        } else {
             for ch in chunks {
                 output_pipeline.push_pcm24k_observed(&ch, first(next_tg));
             }
-        }
-        let next_already_completed = current_head != Some(next_tg);
-        if next_already_completed {
-            let more_follow = idx + 1 < total_unblocked || current_head.is_some() || has_follower;
-            output_pipeline.finish_turn_observed(
-                if more_follow { INTER_TURN_PAUSE_MS } else { 0 },
-                first(next_tg),
-            );
+            if next_already_completed {
+                output_pipeline.finish_turn_observed(pause, first(next_tg));
+            }
         }
     }
 
@@ -125,30 +186,52 @@ pub(super) fn flush_turn_to_output<F>(
 
 impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
     pub(super) fn cancel_voice(&mut self, id: u64, output: &impl Output) {
-        if let Some(stage) = &self.stage {
-            stage.cancel_turn(id);
+        self.cancel_voice_queue(id, output, false);
+    }
+
+    fn clear_rejected_head(&mut self, output: &impl Output) {
+        if let Some(id) = self.playback_queue.rejected_head.take() {
+            self.cancel_voice_queue(id, output, true);
         }
-        if let Some(turn) = self
-            .draining_turns
-            .iter_mut()
-            .chain(&mut self.active_turn)
-            .find(|t| t.turn_gen == id)
-        {
-            if let Some(tag) = turn.tag.take() {
-                output.cancel_tagged_turn(tag);
+    }
+
+    fn cancel_voice_queue(
+        &mut self,
+        mut id: u64,
+        output: &impl Output,
+        mut already_cancelled: bool,
+    ) {
+        loop {
+            if let Some(stage) = &self.stage {
+                stage.cancel_turn(id);
             }
-            turn.voice_pending = None;
-            turn.dump_out_24k.clear();
+            if let Some(turn) = self
+                .draining_turns
+                .iter_mut()
+                .chain(&mut self.active_turn)
+                .find(|t| t.turn_gen == id)
+            {
+                if let Some(tag) = turn.tag.take().filter(|_| !already_cancelled) {
+                    output.cancel_tagged_turn(tag);
+                }
+                turn.voice_pending = None;
+                turn.dump_out_24k.clear();
+            }
+            flush_turn_to_output(
+                id,
+                PlaybackEnd::Cancel,
+                &mut self.timings,
+                self.window,
+                &mut self.playback_queue,
+                output,
+                &mut self.on_event,
+            );
+            let Some(next) = self.playback_queue.rejected_head.take() else {
+                break;
+            };
+            id = next;
+            already_cancelled = true;
         }
-        flush_turn_to_output(
-            id,
-            PlaybackEnd::Cancel,
-            &mut self.timings,
-            self.window,
-            &mut self.playback_queue,
-            output,
-            &mut self.on_event,
-        );
     }
 
     pub(super) fn handle_voice_event(
@@ -197,31 +280,32 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                     self.cancel_voice(id, output);
                     return;
                 }
-                // The scheduler reserves FIFO position at press, before packets from either socket.
-                if let (Some(tag), Some(head)) = (t.tag, self.playback_queue.head_turn_gen()) {
-                    if head == id {
-                        if let QueuePushResult::Ready(chunks) =
-                            self.playback_queue.try_push_audio(id, pcm)
-                        {
-                            let mut accepted = true;
-                            for chunk in chunks {
-                                if output.push_turn_pcm24k_observed(
+                if let Some(tag) = t.tag {
+                    let dump_len = t.dump_out_24k.len();
+                    if config.dump_audio_dir.is_some() {
+                        t.dump_out_24k.extend_from_slice(&pcm);
+                    }
+                    match self.playback_queue.audio.try_push_audio(id, pcm) {
+                        QueuePushResult::Ready(chunks) => {
+                            if chunks.iter().all(|chunk| {
+                                output.push_turn_pcm24k_observed(
                                     tag,
-                                    &chunk,
+                                    chunk,
                                     t.timing.as_ref().map(|t| &t.written),
-                                ) != PushOutcome::Accepted
-                                {
-                                    accepted = false;
-                                    break;
-                                }
-                                if config.dump_audio_dir.is_some() {
-                                    t.dump_out_24k.extend(chunk);
-                                }
-                            }
-                            if accepted {
+                                ) == PushOutcome::Accepted
+                            }) {
                                 return;
                             }
                         }
+                        QueuePushResult::Buffered => {
+                            self.playback_queue.buffered_tags.insert(id, tag);
+                            return;
+                        }
+                        QueuePushResult::Ignored => {
+                            t.dump_out_24k.truncate(dump_len);
+                            return;
+                        }
+                        QueuePushResult::Full(_) => {}
                     }
                 }
                 (id, TurnFault::PlaybackFull)
@@ -237,6 +321,7 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
         config: &SessionConfig,
         accumulate_conn_usage: &mut impl FnMut(&T),
     ) {
+        self.clear_rejected_head(output_pipeline);
         let mut completed = Vec::new();
         let translated = self.sm.safety_gate().output_mode() == OutputGateMode::Translated;
         if self.stage.is_some() && !translated {
@@ -263,7 +348,9 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                     if Some(head) == keep {
                         break;
                     }
-                    let _ = self.playback_queue.cancel_turn(head);
+                    for (released, _) in self.playback_queue.cancel_turn(head) {
+                        self.playback_queue.buffered_tags.remove(&released);
+                    }
                 }
                 output_pipeline.flush_barge_in();
             }
@@ -349,6 +436,7 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                 &mut self.on_event,
             );
 
+            self.clear_rejected_head(output_pipeline);
             if has_follower {
                 let _ = self.sm.handle_event(
                     CoreEvent::TailRenderConfirmed { turn_gen: done_tg },

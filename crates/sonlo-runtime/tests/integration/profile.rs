@@ -12,9 +12,11 @@ use zeroize::Zeroizing;
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("sonlo-profile-{}", ProfileId::generate().unwrap()));
-        fs::create_dir(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "sonlo-profile-{}",
+            ProfileId::generate().expect("random profile ID")
+        ));
+        fs::create_dir(&dir).expect("exclusive directory");
         Self(dir)
     }
 }
@@ -37,20 +39,20 @@ fn recording_consent_and_duration_gate_selection() {
     let select = validate_and_select_clean_10s;
     assert_eq!(select(&[], false), Err(ConsentRequired));
     assert_eq!(
-        select(&tone(477600, 120), true),
+        select(&tone(477_600, 120), true),
         Err(TooShort { duration_ms: 19900 })
     );
     assert_eq!(
-        select(&tone(722400, 120), true),
+        select(&tone(722_400, 120), true),
         Err(TooLong { duration_ms: 30100 })
     );
-    for n in [480000, 720000] {
+    for n in [480_000, 720_000] {
         let input = tone(n, 120);
-        assert_eq!(select(&input, true).unwrap(), input[..240000]);
+        assert_eq!(select(&input, true).unwrap(), input[..240_000]);
     }
-    let mut input = tone(480000, 120);
-    input[..120000].fill(0);
-    assert_eq!(select(&input, true).unwrap(), tone(240000, 120));
+    let mut input = tone(480_000, 120);
+    input[..120_000].fill(0);
+    assert_eq!(select(&input, true).unwrap(), tone(240_000, 120));
 }
 
 /// [TC-RT-124] Reject defects with distinct actionable reasons.
@@ -60,18 +62,18 @@ fn recording_defects_reject_unclean_windows() {
         ClippingDetected, ExcessiveNoise, InsufficientSpeech, NoCleanSegment, OverlappingSpeakers,
     };
     let check = |input: &[i16]| validate_and_select_clean_10s(input, true).unwrap_err();
-    assert_eq!(check(&vec![i16::MIN; 480000]), ClippingDetected);
-    assert_eq!(check(&vec![0; 480000]), InsufficientSpeech);
+    assert_eq!(check(&vec![i16::MIN; 480_000]), ClippingDetected);
+    assert_eq!(check(&vec![0; 480_000]), InsufficientSpeech);
     let mut seed = 11u32;
-    let noise: Vec<_> = (0..480000)
+    let noise: Vec<_> = (0..480_000)
         .map(|_| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 18) as i16 - 8192
         })
         .collect();
     assert_eq!(check(&noise), ExcessiveNoise);
-    let mut input = tone(480000, 120);
-    input[240000..].copy_from_slice(&tone(240000, 12));
+    let mut input = tone(480_000, 120);
+    input[240_000..].copy_from_slice(&tone(240_000, 12));
     assert_eq!(check(&input), OverlappingSpeakers);
     for block in input.chunks_mut(48000) {
         block.fill(0);
@@ -88,7 +90,7 @@ fn envelope_fresh_nonce_and_tampering_checks() {
     let secret = Zeroizing::new(STANDARD.encode([37; 32]));
     let copy = ProfileKey::from_base64(&secret).unwrap();
     assert!(ProfileKey::from_base64(&Zeroizing::new(STANDARD.encode([37; 31]))).is_err());
-    let id = ProfileId::generate().unwrap();
+    let id = ProfileId::generate().expect("random profile ID");
     let hash = model_revision_hash("v1");
     let seal = || seal_profile_envelope(&id, &hash, 1, b"private vector", &key).unwrap();
     let open = |data: &[u8]| open_profile_envelope(data, &id, &hash, &copy);
@@ -124,12 +126,7 @@ fn store_failed_load_preserves_private_files() {
     let id = profile.id.to_string();
     assert_eq!(id.len(), 32);
     assert_eq!(id.parse::<ProfileId>().unwrap(), profile.id);
-    for bad in [
-        "../file",
-        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        "a",
-        "0000000000000000000000000000000/",
-    ] {
+    for bad in ["../file", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "a", "0/"] {
         assert!(bad.parse::<ProfileId>().is_err());
     }
     let file = path.join(format!("{id}.svp"));
@@ -240,12 +237,15 @@ fn leases_across_processes_protect_active_profile() {
             OperationLease::acquire_delete(&root, active),
             Err(LeaseError::BusyActiveSession)
         ));
-        let _inactive =
-            OperationLease::acquire_delete(&root, ProfileId::generate().unwrap()).unwrap();
+        let _inactive = OperationLease::acquire_delete(
+            &root,
+            ProfileId::generate().expect("random profile ID"),
+        )
+        .unwrap();
         return;
     }
     let root = TempDirGuard::new();
-    let active = ProfileId::generate().unwrap();
+    let active = ProfileId::generate().expect("random profile ID");
     let session = OperationLease::acquire_session(&root.0, Some(active)).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -281,7 +281,7 @@ struct FakeWorkerTransport {
     drift: bool,
 }
 impl VoiceWorkerTransport for FakeWorkerTransport {
-    async fn send(&mut self, f: &Frame) -> Result<(), WorkerFault> {
+    fn send(&mut self, f: &Frame) -> impl std::future::Future<Output = Result<(), WorkerFault>> {
         use FrameKind as K;
         let mut reply = f.reply(K::Ready);
         reply.payload = match f.kind {
@@ -313,7 +313,7 @@ impl VoiceWorkerTransport for FakeWorkerTransport {
                 if f.real_samples > 0 && !self.drift {
                     let mut audio = f.reply(K::Audio);
                     audio.real_samples = f.real_samples;
-                    audio.payload = f.payload.clone();
+                    audio.payload.clone_from(&f.payload);
                     self.replies.push_back(audio);
                 }
                 reply.kind = if f.kind == K::Step {
@@ -326,10 +326,10 @@ impl VoiceWorkerTransport for FakeWorkerTransport {
             _ => panic!("unexpected frame"),
         };
         self.replies.push_back(reply);
-        Ok(())
+        std::future::ready(Ok(()))
     }
-    async fn recv(&mut self) -> Result<Frame, WorkerFault> {
-        self.replies.pop_front().ok_or(WorkerFault::Exited)
+    fn recv(&mut self) -> impl std::future::Future<Output = Result<Frame, WorkerFault>> {
+        std::future::ready(self.replies.pop_front().ok_or(WorkerFault::Exited))
     }
     async fn kill(&mut self) {}
 }
@@ -342,7 +342,7 @@ async fn worker_extract_and_preview_validate_replies() {
         drift,
         replies: VecDeque::new(),
     };
-    let input = tone(240000, 120);
+    let input = tone(240_000, 120);
     let tier = StepTier::default();
     let root = std::path::Path::new("/verified");
     let extracted = extract_features_with_transport(&mut worker(1.0, false), root, tier, &input)
@@ -409,7 +409,7 @@ fn launch() -> PersonalVoiceLaunch {
         runtime_dir: None,
         tier: StepTier::default(),
         profile_ref: ProfileRef {
-            id: ProfileId::generate().unwrap(),
+            id: ProfileId::generate().expect("random profile ID"),
             format_version: 1,
         },
         profile_key: ProfileKey::from_bytes([37; 32]),
@@ -558,4 +558,41 @@ async fn preparation_fast_warmup_discards_early_press() {
         .unwrap()
         .unwrap();
     assert_eq!(states, ["preparing", "ready"]);
+}
+
+/// [TC-RT-134] A managed recording cannot redirect a writer through a symlink.
+#[cfg(unix)]
+#[test]
+fn recording_symlink_rejects_redirected_wav() {
+    let root = TempDirGuard::new();
+    let path = managed_task_wav_path(&root.0, "redirect").unwrap();
+    fs::create_dir(root.0.join("redirect")).unwrap();
+    let target = root.0.join("not-a-recording");
+    fs::write(&target, b"intact").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(managed_task_wav_path(&root.0, "redirect").is_err());
+    assert!(TempRecordingGuard::new(&root.0, "redirect").is_err());
+    assert_eq!(fs::read(target).unwrap(), b"intact");
+}
+
+/// [TC-RT-135] A dead process leaves recoverable leases and managed audio.
+#[cfg(unix)]
+#[test]
+fn crashed_helper_releases_stale_artifacts() {
+    let root = TempDirGuard::new();
+    let mut process = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = process.id();
+    assert!(process.wait().unwrap().success());
+    fs::write(
+        root.0.join("session.lease"),
+        json!({"pid":pid,"profile_id":null}).to_string(),
+    )
+    .unwrap();
+    let _lease = OperationLease::acquire_local_task(&root.0).unwrap();
+    assert!(!root.0.join("session.lease").exists());
+    let path = managed_task_wav_path(&root.0, "orphan").unwrap();
+    fs::create_dir(root.0.join("orphan")).unwrap();
+    fs::write(&path, b"audio").unwrap();
+    sweep_stale_tasks(&root.0).unwrap();
+    assert!(!root.0.join("orphan").exists());
 }

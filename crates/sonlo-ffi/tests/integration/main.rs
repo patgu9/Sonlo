@@ -16,6 +16,8 @@ use sonlo_ffi::{
 };
 use sonlo_ffi::{FfiDiagnostic, RuntimeCategory};
 
+static DEFAULT_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct RecordingSink {
     turn: AtomicU64,
     busy: AtomicBool,
@@ -220,12 +222,14 @@ fn ffi_engine_evaluate_preflight_reports_missing_system_and_model_checks() {
 /// [TC-FFI-002]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_session_lifecycle_ptt_screen_lock_and_stop_delivers_events() {
+    let _session = DEFAULT_SESSION.lock().await;
     let url = spawn_mock_ws_server().await;
     let engine = NativeAppEngine::new().expect("create NativeAppEngine");
     assert_eq!(engine.ptt_down(), Err(FfiError::NotRunning));
 
     let sink = Arc::new(RecordingSink::new());
     let cfg = FfiSessionConfig {
+        personal_voice: None,
         allow_offline_passthrough: false,
         voice_name: None,
         pipeline: None,
@@ -386,6 +390,7 @@ async fn spawn_rejecting_ws_server() -> String {
 
 fn mock_ffi_config(url: String) -> FfiSessionConfig {
     FfiSessionConfig {
+        personal_voice: None,
         allow_offline_passthrough: false,
         voice_name: None,
         pipeline: None,
@@ -458,6 +463,7 @@ async fn accept_ffi_setup(
 /// [TC-FFI-022] Live Translate preserves the voice and reports a busy turn without captions.
 #[tokio::test]
 async fn ffi_language_switch_preserves_voice_and_reports_busy_turn() {
+    let _session = DEFAULT_SESSION.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
     let mut config = mock_ffi_config(format!(
         "ws://{}/ws",
@@ -515,6 +521,7 @@ async fn ffi_language_switch_preserves_voice_and_reports_busy_turn() {
 /// [TC-FFI-010] Native language changes render the original custom prompt on a fresh socket.
 #[tokio::test]
 async fn ffi_live_prompt_language_change_retains_terms_on_wire() {
+    let _session = DEFAULT_SESSION.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
     let config = serde_json::from_value(json!({
         "provider":"custom", "endpoint_url":format!("ws://{}/ws", listener.local_addr().expect("address")),
@@ -564,6 +571,7 @@ fn ffi_live_prompt_debug_redacts_terms_and_template() {
 /// [TC-FFI-007] Missing or blank pipeline names select the interpreter.
 #[tokio::test]
 async fn ffi_pipeline_missing_or_blank_defaults_to_live_prompt() {
+    let _session = DEFAULT_SESSION.lock().await;
     for options in [json!({}), json!({"pipeline":"  ", "model":"  "})] {
         let setup = capture_ffi_setup(options).await;
         assert_eq!(setup["model"], "models/gemini-4-live");
@@ -580,6 +588,7 @@ async fn ffi_pipeline_missing_or_blank_defaults_to_live_prompt() {
 /// [TC-FFI-008] Native callers can select the translation model or supply a custom prompt.
 #[tokio::test]
 async fn ffi_pipeline_explicit_options_reach_wire_setup() {
+    let _session = DEFAULT_SESSION.lock().await;
     let translate = capture_ffi_setup(json!({"pipeline":"live-translate","model":""})).await;
     assert_eq!(translate["model"], "models/gemini-4-live-translate");
     assert_eq!(
@@ -599,6 +608,7 @@ async fn ffi_pipeline_explicit_options_reach_wire_setup() {
 /// [TC-FFI-019] Both model paths forward an explicit voice to the socket.
 #[tokio::test]
 async fn ffi_voice_selection_reaches_both_setups() {
+    let _session = DEFAULT_SESSION.lock().await;
     for pipeline in ["live-prompt", "live-translate"] {
         let mut expected = capture_ffi_setup(json!({"pipeline":pipeline})).await;
         let generation = &mut expected["generationConfig"];
@@ -651,6 +661,7 @@ fn ffi_backup_invalid_selection_returns_invalid_config() {
 /// [TC-FFI-023] Exercise the native thread through both setup requests.
 #[tokio::test]
 async fn ffi_backup_unavailable_switches_on_wire() {
+    let _session = DEFAULT_SESSION.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
     let mut config = mock_ffi_config(format!("ws://{}/ws", listener.local_addr().expect("addr")));
     config.provider = "gemini".into();
@@ -765,6 +776,7 @@ impl NativeEventSink for ReentrantStopSink {
 /// [TC-FFI-004]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
+    let _session = DEFAULT_SESSION.lock().await;
     let good_url = spawn_mock_ws_server().await;
     let bad_url = spawn_rejecting_ws_server().await;
     let engine = Arc::new(NativeAppEngine::new().expect("create NativeAppEngine"));
@@ -871,6 +883,7 @@ async fn ffi_engine_restarts_cleanly_after_stop_and_natural_error_exit() {
 /// [TC-FFI-005]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
+    let _session = DEFAULT_SESSION.lock().await;
     let url = spawn_mock_ws_server().await;
     let engine = Arc::new(NativeAppEngine::new().expect("create NativeAppEngine"));
     let recording = Arc::new(RecordingSink::new());
@@ -937,6 +950,7 @@ async fn ffi_engine_reentrant_sink_stop_does_not_panic_or_poison_lock() {
 #[test]
 fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     let cfg = FfiSessionConfig {
+        personal_voice: None,
         allow_offline_passthrough: false,
         voice_name: None,
         pipeline: None,
@@ -969,6 +983,7 @@ fn ffi_session_config_debug_redacts_endpoint_url_secret() {
     );
 
     let cfg_none = FfiSessionConfig {
+        personal_voice: None,
         endpoint_url: None,
         ..cfg
     };
@@ -1085,6 +1100,7 @@ fn ffi_uid_selection_rejects_conflicting_modes() {
 /// [TC-FFI-021] Polling and native events agree across launches and stops.
 #[tokio::test]
 async fn ffi_session_ready_reports_only_applied_configuration() {
+    let _session = DEFAULT_SESSION.lock().await;
     let engine = NativeAppEngine::new().expect("engine");
     for (pipeline, voice, expected_pipeline, model) in [
         (None, None, "live-prompt", "models/gemini-4-live"),
@@ -1189,3 +1205,6 @@ fn device_snapshot_platform_rejects_unknown_aec() {
     let value = device_snapshot_json("other", "future_aec");
     assert!(serde_json::from_value::<sonlo_ffi::FfiDeviceSnapshot>(value).is_err());
 }
+
+#[cfg(unix)]
+mod personal_voice;

@@ -20,5 +20,9 @@ pub use session::{
 
 pub mod voice_stage;
 pub mod xvc;
-pub use session::run_session_with_voice_stage;
+pub use session::{
+    run_session_with_personal_voice, run_session_with_personal_voice_and_devices,
+    run_session_with_personal_voice_and_prepare, run_session_with_voice_stage, PersonalVoiceLaunch,
+};
 pub use voice_stage::{VoiceError, VoiceLimits, VoiceProcessor, VoiceStage};
+pub mod profile;

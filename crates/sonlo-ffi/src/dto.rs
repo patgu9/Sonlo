@@ -71,11 +71,45 @@ pub struct FfiPreflightReport {
     pub model_missing: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiPersonalVoiceConfig {
+    pub profile_id: String,
+    pub profile_version: u16,
+    pub step_ms: u16,
+    pub runtime_dir: Option<String>,
+    pub profile_dir: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiVoiceProfileSummary {
+    pub id: String,
+    pub format_version: u16,
+    pub created_at_unix: u64,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiVoiceRuntimeStatus {
+    pub ready: bool,
+    pub error_code: Option<String>,
+    pub expected_dir: String,
+    pub model_version: Option<String>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiPersonalVoiceTaskResult {
+    pub task_id: String,
+    pub ok: bool,
+    pub error_code: Option<String>,
+    pub profile: Option<FfiVoiceProfileSummary>,
+    pub preview_artifact_id: Option<String>,
+    pub duration_ms: Option<u32>,
+}
+
 /// Session launch configuration passed from native shells.
 ///
 /// API keys are passed separately as `Zeroizing<String>` to prevent accidental serialization or logging.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiSessionConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_voice: Option<FfiPersonalVoiceConfig>,
     #[serde(default)]
     pub allow_offline_passthrough: bool,
     #[serde(default)]
@@ -103,6 +137,7 @@ impl fmt::Debug for FfiSessionConfig {
         let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
         f.debug_struct("FfiSessionConfig")
             .field("allow_offline_passthrough", &self.allow_offline_passthrough)
+            .field("has_personal_voice", &self.personal_voice.is_some())
             .field("has_voice", &self.voice_name.is_some())
             .field("has_backup_pipeline", &self.backup_pipeline.is_some())
             .field("has_input_device_uid", &self.input_device_uid.is_some())
@@ -124,6 +159,10 @@ impl fmt::Debug for FfiSessionConfig {
 /// Local configuration adopted at startup, excluding credentials and prompts.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiConfirmedSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_voice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_voice_step_ms: Option<u16>,
     pub pipeline: String,
     pub model_id: String,
     pub input_device: Option<String>,
@@ -157,6 +196,24 @@ pub struct FfiStateSnapshot {
 /// Flat application lifecycle event delivered to [`crate::NativeEventSink`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FfiAppEvent {
+    PreparingVoice {
+        step_ms: u16,
+    },
+    VoicePreparationFailed {
+        code: String,
+        message: String,
+    },
+    VoiceTurnFaulted {
+        turn_gen: u64,
+        reason: String,
+        active_tier: u16,
+        recommended_tier: Option<u16>,
+    },
+    VoiceWorkerFailed {
+        code: String,
+        message: String,
+    },
+    PersonalVoiceTaskResult(FfiPersonalVoiceTaskResult),
     SessionReady {
         target_lang: String,
         route: String,

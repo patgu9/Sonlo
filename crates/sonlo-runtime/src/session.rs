@@ -226,6 +226,13 @@ pub struct SessionStartupInfo {
 /// Typed lifecycle and diagnostic events emitted by [`run_session`].
 #[derive(Clone)]
 pub enum SessionEvent {
+    PreparingVoice {
+        step_ms: u16,
+    },
+    VoicePreparationFailed {
+        code: String,
+        message: String,
+    },
     VoiceTurnFaulted {
         turn_gen: u64,
         reason: TurnFault,
@@ -332,6 +339,14 @@ pub enum SessionEvent {
 impl fmt::Debug for SessionEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PreparingVoice { step_ms } => f
+                .debug_struct("PreparingVoice")
+                .field("step_ms", step_ms)
+                .finish(),
+            Self::VoicePreparationFailed { code, .. } => f
+                .debug_struct("VoicePreparationFailed")
+                .field("code", code)
+                .finish_non_exhaustive(),
             Self::PttTiming(row) => fmt::Debug::fmt(row, f),
             Self::StartupReady(info) => f.debug_tuple("StartupReady").field(info).finish(),
             Self::StateChanged {
@@ -769,14 +784,8 @@ where
     C: Fn(u64, u64, Zeroizing<String>, AiClientConfig, Duration) -> Fut + Send,
     Fut: Future<Output = Result<(T, SourceLangDeliveryMode), AiError>> + Send + 'static,
 {
-    if stage.is_some()
-        && (config.pipeline != TranslationPipeline::LivePrompt
-            || config.voice_name.is_some()
-            || config.backup_pipeline == Some(TranslationPipeline::LiveTranslate))
-    {
-        return Err(RuntimeError::Config(
-            "Personal voice requires LivePrompt without a preset or LiveTranslate fallback".into(),
-        ));
+    if stage.is_some() {
+        validate_personal_voice(&config)?;
     }
     if config.backup_pipeline.is_some_and(|backup| {
         backup == config.pipeline || config.provider != AiProviderKind::GeminiLive
@@ -928,6 +937,9 @@ where
                     on_event(SessionEvent::ScreenLockForcedRelease { state: sm.state() });
                 }
                 break 'setup None;
+            }
+            if stage.is_some() && press {
+                continue;
             }
             if press {
                 backup = None;
@@ -2429,6 +2441,217 @@ where
         aec,
         passed: actor.turns_completed >= 1 && actor.sm.state() == TransportState::Disconnected,
     })
+}
+
+use crate::profile::{ProfileKey, ProfileRef};
+use crate::voice_stage::StepTier;
+use crate::xvc::{prepare_voice, Cancellation, PreparationError, VoiceStageSource};
+
+pub struct PersonalVoiceLaunch {
+    pub runtime_dir: Option<PathBuf>,
+    pub tier: StepTier,
+    pub profile_ref: ProfileRef,
+    pub profile_key: ProfileKey,
+    pub profile_store_root: PathBuf,
+}
+impl fmt::Debug for PersonalVoiceLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonalVoiceLaunch")
+            .field("tier", &self.tier)
+            .field("profile_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+fn validate_personal_voice(config: &SessionConfig) -> Result<(), RuntimeError> {
+    if config.pipeline != TranslationPipeline::LivePrompt
+        || config.voice_name.is_some()
+        || config.backup_pipeline == Some(TranslationPipeline::LiveTranslate)
+    {
+        return Err(RuntimeError::Config(
+            "Personal voice requires LivePrompt without a preset or LiveTranslate fallback".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn run_session_with_personal_voice<F: FnMut(SessionEvent)>(
+    config: SessionConfig,
+    launch: PersonalVoiceLaunch,
+    rx_cmd: mpsc::Receiver<SessionCommand>,
+    on_event: F,
+) -> Result<SessionReport, RuntimeError> {
+    run_session_with_personal_voice_and_prepare(
+        config,
+        launch,
+        rx_cmd,
+        on_event,
+        |launch, cancel| async move {
+            let source = VoiceStageSource::EncryptedProfile {
+                profile_ref: launch.profile_ref,
+                profile_key: launch.profile_key,
+                profile_store_root: launch.profile_store_root,
+            };
+            prepare_voice(
+                launch.runtime_dir.as_deref(),
+                launch.tier,
+                source,
+                &[],
+                &cancel,
+            )
+            .await
+            .map(|(stage, _)| stage)
+        },
+    )
+    .await
+}
+
+pub async fn run_session_with_personal_voice_and_prepare<F, P, Fut>(
+    config: SessionConfig,
+    launch: PersonalVoiceLaunch,
+    rx_cmd: mpsc::Receiver<SessionCommand>,
+    on_event: F,
+    prepare_fn: P,
+) -> Result<SessionReport, RuntimeError>
+where
+    F: FnMut(SessionEvent),
+    P: FnOnce(PersonalVoiceLaunch, Cancellation) -> Fut,
+    Fut: Future<Output = Result<VoiceStage, PreparationError>>,
+{
+    run_session_with_personal_voice_and_devices(
+        config,
+        launch,
+        rx_cmd,
+        on_event,
+        prepare_fn,
+        || {
+            let manifest =
+                load_device_manifest().map_err(|e| RuntimeError::Audio(e.to_string()))?;
+            Ok(SystemDevices::new(manifest))
+        },
+    )
+    .await
+}
+
+pub async fn run_session_with_personal_voice_and_devices<F, P, Fut, D: DeviceSource>(
+    config: SessionConfig,
+    launch: PersonalVoiceLaunch,
+    mut rx_cmd: mpsc::Receiver<SessionCommand>,
+    mut on_event: F,
+    prepare_fn: P,
+    devices: impl FnOnce() -> Result<D, RuntimeError>,
+) -> Result<SessionReport, RuntimeError>
+where
+    F: FnMut(SessionEvent),
+    P: FnOnce(PersonalVoiceLaunch, Cancellation) -> Fut,
+    Fut: Future<Output = Result<VoiceStage, PreparationError>>,
+{
+    validate_personal_voice(&config)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    on_event(SessionEvent::PreparingVoice {
+        step_ms: launch.tier.ms() as u16,
+    });
+    let cancel = Cancellation::default();
+    let result = {
+        let preparing = prepare_fn(launch, cancel.clone());
+        tokio::pin!(preparing);
+        loop {
+            tokio::select! {
+                biased;
+                cmd = rx_cmd.recv() => match cmd {
+                    Some(SessionCommand::Stop | SessionCommand::ScreenLock) | None => {
+                        cancel.cancel();
+                        break Err(PreparationError::Cancelled);
+                    }
+                    Some(_) => {}
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    cancel.cancel();
+                    break Err(PreparationError::Timeout);
+                }
+                ready = &mut preparing => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break Err(PreparationError::Timeout);
+                    }
+                    break ready;
+                }
+            }
+        }
+    };
+    match result {
+        Ok(stage) => {
+            Box::pin(run_actor(
+                config,
+                rx_cmd,
+                on_event,
+                devices()?,
+                AiLiveClient::connect_ready,
+                Some(stage),
+                #[cfg(test)]
+                Default::default(),
+            ))
+            .await
+        }
+        Err(error) => {
+            let code = match error {
+                PreparationError::Cancelled => None,
+                PreparationError::Timeout => Some("timeout"),
+                PreparationError::Profile(_) => Some("profile_failed"),
+                PreparationError::Worker(_) => Some("worker_failed"),
+                PreparationError::Setup(_) => Some("runtime_unavailable"),
+                PreparationError::Quality(_) => Some("recording_rejected"),
+            };
+            if let Some(code) = code {
+                on_event(SessionEvent::VoicePreparationFailed {
+                    code: code.into(),
+                    message: error.to_string(),
+                });
+            }
+            on_event(SessionEvent::SessionStopped {
+                turns_completed: 0,
+                prompt_audio_tokens: 0,
+                response_audio_tokens: 0,
+                estimated_audio_cost_usd: 0.0,
+            });
+            Ok(unstarted_report(config))
+        }
+    }
+}
+
+fn unstarted_report(config: SessionConfig) -> SessionReport {
+    SessionReport {
+        pipeline: config.pipeline.as_str().into(),
+        mock_local: config.mock_local,
+        provider: if config.mock_local {
+            "local-mock".into()
+        } else {
+            config.provider.as_str().into()
+        },
+        credential_source: config.credential_source,
+        model: config.model_id,
+        source_lang: config.source_lang,
+        source_lang_mode: "cancelled".into(),
+        target_lang: config.target_lang,
+        input_source: "not_started".into(),
+        turns_completed: 0,
+        state_transitions: vec![],
+        input_transcripts: vec![],
+        output_transcripts: vec![],
+        prompt_audio_tokens: 0,
+        response_audio_tokens: 0,
+        estimated_audio_cost_usd: 0.0,
+        driver_tr24_isolation_passed: false,
+        audio_pipeline: StreamingPipelineStats {
+            route: "not_started".into(),
+            output_sample_rate: 0,
+            pushed_output_samples: 0,
+            output_underruns: 0,
+            loopback_captured_samples: 0,
+            loopback_peak: 0.0,
+        },
+        aec: Value::Null,
+        passed: false,
+    }
 }
 
 #[cfg(test)]

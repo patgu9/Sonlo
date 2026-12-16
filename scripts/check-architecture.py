@@ -909,7 +909,7 @@ OUTER_ATTR_START = re.compile(r"#\s*\[")
 STRUCT_DECL = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 STRUCT_FIELD_DECL = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)")
 SENSITIVE_FIELD_NAME = re.compile(
-    r"(?:^|_)(?:endpoint_url|api_key|resumption_handle|secret|password|auth_token|access_token|bearer_token)$"
+    r"(?:^|_)(?:endpoint_url|api_key|profile_key(?:_secret)?|resumption_handle|secret|password|auth_token|access_token|bearer_token)$"
 )
 PRESENCE_FLAG_TYPES = frozenset({"bool", "Option<bool>", "std::option::Option<bool>", "core::option::Option<bool>"})
 
@@ -1150,7 +1150,7 @@ def check_macos_concurrency(root: Path, errors: list[str]) -> None:
 
 
 SWIFT_SECRET = re.compile(
-    r"api_?key|secret|password|(?:auth|access|bearer)_?token|resumption_?handle|endpoint_?url", re.I
+    r"api_?key|profile_?key|secret|password|(?:auth|access|bearer)_?token|resumption_?handle|endpoint_?url", re.I
 )
 
 

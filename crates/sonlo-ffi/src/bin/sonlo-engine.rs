@@ -15,8 +15,39 @@ use sonlo_core::languages::normalize_language_code;
 use zeroize::{Zeroize, Zeroizing};
 
 use sonlo_ffi::{
-    FfiAppEvent, FfiDeviceSnapshot, FfiError, FfiSessionConfig, NativeAppEngine, NativeEventSink,
+    voice_operations::{
+        check_personal_voice_runtime, delete_personal_voice, extract_personal_voice,
+        list_personal_voices, profile_root, render_personal_voice_preview,
+    },
+    FfiAppEvent, FfiDeviceSnapshot, FfiError, FfiPersonalVoiceConfig, FfiPersonalVoiceTaskResult,
+    FfiSessionConfig, FfiVoiceProfileSummary, FfiVoiceRuntimeStatus, NativeAppEngine,
+    NativeEventSink, StartSecrets,
 };
+use sonlo_runtime::{
+    profile::{ProfileKey, TempRecordingGuard},
+    xvc::Cancellation,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartPersonalVoiceCommand {
+    profile_id: String,
+    profile_version: u16,
+    step_ms: u16,
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    profile_key: Zeroizing<String>,
+    #[serde(default)]
+    runtime_dir: Option<String>,
+    #[serde(default)]
+    profile_dir: Option<String>,
+}
+impl fmt::Debug for StartPersonalVoiceCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartPersonalVoiceCommand")
+            .field("profile_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +67,50 @@ enum HelperCommand {
         target_lang: String,
     },
     Devices {},
+    PersonalVoiceList {
+        #[serde(default)]
+        profile_dir: Option<String>,
+    },
+    PersonalVoiceCheck {
+        #[serde(default)]
+        runtime_dir: Option<String>,
+    },
+    PersonalVoiceDelete {
+        profile_id: String,
+        #[serde(default)]
+        profile_dir: Option<String>,
+    },
+    PersonalVoiceCancel {
+        task_id: String,
+    },
+    PersonalVoiceExtract {
+        task_id: String,
+        consent_confirmed: bool,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        profile_key: Zeroizing<String>,
+        #[serde(default)]
+        runtime_dir: Option<String>,
+        #[serde(default)]
+        profile_dir: Option<String>,
+    },
+    PersonalVoicePreview {
+        task_id: String,
+        profile_id: String,
+        profile_version: u16,
+        step_ms: u16,
+        sample_id: String,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        profile_key: Zeroizing<String>,
+        #[serde(default)]
+        runtime_dir: Option<String>,
+        #[serde(default)]
+        profile_dir: Option<String>,
+        #[serde(default)]
+        sample_dir: Option<String>,
+    },
     Start {
+        #[serde(default)]
+        personal_voice: Option<StartPersonalVoiceCommand>,
         #[serde(deserialize_with = "deserialize_zeroizing_string")]
         api_key: Zeroizing<String>,
         target_lang: String,
@@ -64,6 +138,12 @@ enum HelperCommand {
 impl fmt::Debug for HelperCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PersonalVoiceList { .. } => f.write_str("PersonalVoiceList"),
+            Self::PersonalVoiceCheck { .. } => f.write_str("PersonalVoiceCheck"),
+            Self::PersonalVoiceDelete { .. } => f.write_str("PersonalVoiceDelete"),
+            Self::PersonalVoiceCancel { .. } => f.write_str("PersonalVoiceCancel"),
+            Self::PersonalVoiceExtract { .. } => f.write_str("PersonalVoiceExtract(<redacted>)"),
+            Self::PersonalVoicePreview { .. } => f.write_str("PersonalVoicePreview(<redacted>)"),
             Self::Hello { .. } => f.write_str("Hello"),
             Self::Devices {} => f.write_str("Devices"),
             Self::Start { .. } => f.write_str("Start(api_key: <redacted>)"),
@@ -97,6 +177,11 @@ enum Reply {
         capabilities: &'static [&'static str],
     },
     Devices(FfiDeviceSnapshot),
+    PersonalVoices(Vec<FfiVoiceProfileSummary>),
+    PersonalVoiceRuntime(FfiVoiceRuntimeStatus),
+    Accepted {
+        task_id: String,
+    },
     Started {},
     Ok {},
     Failure(&'static str),
@@ -151,10 +236,20 @@ enum SwitchStatus {
 struct StdoutEventSink<W: Write> {
     writer: Arc<JsonLineWriter<W>>,
     pending: Mutex<Option<LanguageRequest>>,
+    starting: Mutex<Option<NonZeroU64>>,
     through_turn: AtomicU64,
 }
 
 impl<W: Write> StdoutEventSink<W> {
+    fn acknowledge_start(&self) {
+        let mut pending = self.starting.lock().expect("start reply");
+        if let Some(id) = pending.take() {
+            self.writer.write_json(&ResponseLine {
+                id,
+                reply: Reply::Started {},
+            });
+        }
+    }
     fn respond(&self, request: LanguageRequest, status: SwitchStatus) {
         self.writer
             .write_json(&serde_json::json!({"LanguageSwitchResult": {
@@ -218,6 +313,9 @@ impl<W: Write + Send + 'static> NativeEventSink for StdoutEventSink<W> {
     }
 
     fn on_event(&self, event: FfiAppEvent) {
+        if matches!(event, FfiAppEvent::PreparingVoice { .. }) {
+            self.acknowledge_start();
+        }
         match &event {
             FfiAppEvent::SessionReady {
                 target_lang,
@@ -250,7 +348,7 @@ trait EngineFacade {
     fn start_session(
         &self,
         config: FfiSessionConfig,
-        api_key: Zeroizing<String>,
+        secrets: StartSecrets,
         sink: Arc<dyn NativeEventSink>,
     ) -> Result<(), FfiError>;
     fn ptt_down(&self, raw: Option<u64>) -> Result<(), FfiError>;
@@ -271,10 +369,10 @@ impl EngineFacade for NativeAppEngine {
     fn start_session(
         &self,
         config: FfiSessionConfig,
-        api_key: Zeroizing<String>,
+        secrets: StartSecrets,
         sink: Arc<dyn NativeEventSink>,
     ) -> Result<(), FfiError> {
-        Self::start_session(self, config, api_key, sink)
+        Self::start_session_with_secrets(self, config, secrets, sink)
     }
 
     fn ptt_down(&self, raw: Option<u64>) -> Result<(), FfiError> {
@@ -362,6 +460,51 @@ fn sanitize_event(event: FfiAppEvent) -> FfiAppEvent {
                 "reconnected".to_string()
             },
         },
+        FfiAppEvent::VoicePreparationFailed { code, .. } => {
+            let code = match code.as_str() {
+                "timeout"
+                | "profile_failed"
+                | "worker_failed"
+                | "runtime_unavailable"
+                | "recording_rejected" => code,
+                _ => "preparation_failed".into(),
+            };
+            FfiAppEvent::VoicePreparationFailed {
+                message: code.clone(),
+                code,
+            }
+        }
+        FfiAppEvent::VoiceWorkerFailed { code, .. } => {
+            let code = match code.as_str() {
+                "protocol" | "exited" | "unresponsive" | "sample_count_mismatch" => code,
+                _ => "worker_failed".into(),
+            };
+            FfiAppEvent::VoiceWorkerFailed {
+                message: code.clone(),
+                code,
+            }
+        }
+        FfiAppEvent::VoiceTurnFaulted {
+            turn_gen,
+            reason,
+            active_tier,
+            recommended_tier,
+        } => {
+            let reason = match reason.as_str() {
+                "buffer_cap_exceeded"
+                | "step_timeout"
+                | "sustained_overload"
+                | "closed"
+                | "playback_full" => reason,
+                _ => "turn_failed".into(),
+            };
+            FfiAppEvent::VoiceTurnFaulted {
+                turn_gen,
+                reason,
+                active_tier,
+                recommended_tier,
+            }
+        }
         other => other,
     }
 }
@@ -406,6 +549,133 @@ fn read_bounded_line(
     }
 }
 
+struct ActiveTask {
+    id: String,
+    cancel: Cancellation,
+    thread: std::thread::JoinHandle<()>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+impl ActiveTask {
+    fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.thread.join();
+    }
+}
+async fn run_task(
+    command: HelperCommand,
+    recording: Option<TempRecordingGuard>,
+    cancel: &Cancellation,
+    result: &mut FfiPersonalVoiceTaskResult,
+) -> Result<(), &'static str> {
+    match command {
+        HelperCommand::PersonalVoiceExtract {
+            task_id: _,
+            consent_confirmed,
+            profile_key,
+            runtime_dir,
+            profile_dir,
+        } => {
+            let root = profile_root(profile_dir.as_deref().map(Path::new))
+                .map_err(|_| "profile_failed")?;
+            result.profile = Some(
+                extract_personal_voice(
+                    recording.ok_or("invalid_recording")?,
+                    consent_confirmed,
+                    &profile_key,
+                    runtime_dir.as_deref().map(Path::new),
+                    &root,
+                    cancel,
+                )
+                .await?,
+            );
+        }
+        HelperCommand::PersonalVoicePreview {
+            task_id,
+            profile_key,
+            profile_id,
+            profile_version,
+            step_ms,
+            sample_id,
+            sample_dir,
+            profile_dir,
+            runtime_dir,
+        } => {
+            let config = FfiPersonalVoiceConfig {
+                profile_id,
+                profile_version,
+                step_ms,
+                profile_dir,
+                runtime_dir,
+            };
+            let (artifact, duration) = render_personal_voice_preview(
+                &task_id,
+                &config,
+                &profile_key,
+                &sample_id,
+                sample_dir.as_deref().map(Path::new),
+                cancel,
+            )
+            .await?;
+            result.preview_artifact_id = Some(artifact);
+            result.duration_ms = Some(duration);
+        }
+        _ => return Err("invalid_config"),
+    }
+    Ok(())
+}
+fn launch_task<W: Write + Send + 'static>(
+    command: HelperCommand,
+    task_id: String,
+    recording: Option<TempRecordingGuard>,
+    id: NonZeroU64,
+    sink: Arc<StdoutEventSink<W>>,
+) -> io::Result<ActiveTask> {
+    let cancel = Cancellation::default();
+    let token = cancel.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = done.clone();
+    let task = task_id.clone();
+    let thread = std::thread::Builder::new()
+        .name("sonlo-voice-task".into())
+        .spawn(move || {
+            sink.writer.write_json(&ResponseLine {
+                id,
+                reply: Reply::Accepted {
+                    task_id: task.clone(),
+                },
+            });
+            let mut result = FfiPersonalVoiceTaskResult {
+                task_id: task,
+                ok: false,
+                error_code: None,
+                profile: None,
+                preview_artifact_id: None,
+                duration_ms: None,
+            };
+            let outcome = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    let outcome = rt.block_on(run_task(command, recording, &token, &mut result));
+                    rt.shutdown_background();
+                    outcome
+                }
+                Err(_) => Err("runtime_error"),
+            };
+            result.ok = outcome.is_ok();
+            result.error_code = outcome.err().map(String::from);
+            finished.store(true, Ordering::Release);
+            sink.on_event(FfiAppEvent::PersonalVoiceTaskResult(result));
+        })?;
+    Ok(ActiveTask {
+        id: task_id,
+        cancel,
+        thread,
+        done,
+    })
+}
+
 fn run_session_loop<E, R, W>(engine: &E, mut reader: R, writer: W)
 where
     E: EngineFacade,
@@ -416,12 +686,14 @@ where
     let sink = Arc::new(StdoutEventSink {
         writer: Arc::clone(&line_writer),
         pending: Mutex::new(None),
+        starting: Mutex::new(None),
         through_turn: AtomicU64::new(0),
     });
     let mut raw_line = Zeroizing::new(Vec::with_capacity(MAX_COMMAND_LINE_BYTES));
     let mut session_started = false;
     let mut last_id = 0;
     let mut compatible = false;
+    let mut active: Option<ActiveTask> = None;
 
     loop {
         match read_bounded_line(&mut reader, &mut raw_line) {
@@ -474,6 +746,7 @@ where
                             "pipeline:live-prompt",
                             "pipeline:live-translate",
                             "voice_name",
+                            "personal_voice",
                         ],
                     });
                 } else {
@@ -488,7 +761,78 @@ where
                 Ok(devices) => respond(Reply::Devices(devices)),
                 Err(err) => respond(Reply::Failure(ffi_error_code(&err))),
             },
+            HelperCommand::PersonalVoiceList { profile_dir } => {
+                respond(
+                    match list_personal_voices(profile_dir.as_deref().map(Path::new)) {
+                        Ok(rows) => Reply::PersonalVoices(rows),
+                        Err(e) => Reply::Failure(ffi_error_code(&e)),
+                    },
+                );
+            }
+            HelperCommand::PersonalVoiceCheck { runtime_dir } => {
+                respond(Reply::PersonalVoiceRuntime(check_personal_voice_runtime(
+                    runtime_dir.as_deref().map(Path::new),
+                )));
+            }
+            HelperCommand::PersonalVoiceDelete {
+                profile_id,
+                profile_dir,
+            } => respond(
+                match delete_personal_voice(&profile_id, profile_dir.as_deref().map(Path::new)) {
+                    Err(FfiError::AlreadyRunning) => Reply::Failure("session_active"),
+                    other => control_reply(other),
+                },
+            ),
+            HelperCommand::PersonalVoiceCancel { task_id } => {
+                if let Some(task) = active.as_ref().filter(|t| t.id == task_id) {
+                    task.cancel.cancel();
+                }
+                respond(Reply::Ok {});
+            }
+            HelperCommand::PersonalVoiceExtract { ref task_id, .. }
+            | HelperCommand::PersonalVoicePreview { ref task_id, .. } => {
+                if !(1..=64).contains(&task_id.len())
+                    || !task_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    respond(Reply::Failure("invalid_config"));
+                    continue;
+                }
+                let recording = if let HelperCommand::PersonalVoiceExtract { profile_dir, .. } =
+                    &req
+                {
+                    let Ok(root) = profile_root(profile_dir.as_deref().map(Path::new)) else {
+                        respond(Reply::Failure("runtime_error"));
+                        continue;
+                    };
+                    let Ok(guard) = TempRecordingGuard::new(&root.join("tasks"), task_id) else {
+                        respond(Reply::Failure("invalid_config"));
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
+                if active
+                    .as_ref()
+                    .is_some_and(|t| !t.done.load(Ordering::Acquire))
+                {
+                    drop(recording);
+                    respond(Reply::Failure("session_active"));
+                    continue;
+                }
+                if let Some(task) = active.take() {
+                    task.stop();
+                }
+                let task_id = task_id.clone();
+                match launch_task(req, task_id, recording, id, sink.clone()) {
+                    Ok(task) => active = Some(task),
+                    Err(_) => respond(Reply::Failure("runtime_error")),
+                }
+            }
             HelperCommand::Start {
+                personal_voice,
                 api_key,
                 allow_offline_passthrough,
                 voice_name,
@@ -503,7 +847,26 @@ where
                     respond(Reply::Failure("already_running"));
                     continue;
                 }
+                let (personal_voice, profile_key) = if let Some(pv) = personal_voice {
+                    let Ok(key) = ProfileKey::from_base64(&pv.profile_key) else {
+                        respond(Reply::Failure("invalid_config"));
+                        continue;
+                    };
+                    (
+                        Some(FfiPersonalVoiceConfig {
+                            profile_id: pv.profile_id,
+                            profile_version: pv.profile_version,
+                            step_ms: pv.step_ms,
+                            runtime_dir: pv.runtime_dir,
+                            profile_dir: pv.profile_dir,
+                        }),
+                        Some(key),
+                    )
+                } else {
+                    (None, None)
+                };
                 let mut config = FfiSessionConfig {
+                    personal_voice,
                     allow_offline_passthrough,
                     voice_name,
                     pipeline,
@@ -526,12 +889,30 @@ where
                     continue;
                 }
                 config.input_device = config.input_device.filter(|name| !name.trim().is_empty());
-                match engine.start_session(config, api_key, sink.clone()) {
+                let personal = config.personal_voice.is_some();
+                if personal {
+                    *sink.starting.lock().expect("start reply") = Some(id);
+                }
+                match engine.start_session(
+                    config,
+                    StartSecrets {
+                        api_key,
+                        profile_key,
+                    },
+                    sink.clone(),
+                ) {
                     Ok(()) => {
                         session_started = true;
-                        respond(Reply::Started {});
+                        if personal {
+                            sink.acknowledge_start();
+                        } else {
+                            respond(Reply::Started {});
+                        }
                     }
-                    Err(err) => respond(Reply::Failure(ffi_error_code(&err))),
+                    Err(err) => {
+                        sink.starting.lock().expect("start reply").take();
+                        respond(Reply::Failure(ffi_error_code(&err)));
+                    }
                 }
             }
             HelperCommand::Down { t0_uptime_raw_ns } => {
@@ -549,6 +930,9 @@ where
                 break;
             }
         }
+    }
+    if let Some(task) = active {
+        task.stop();
     }
 }
 
@@ -741,7 +1125,7 @@ mod tests {
         fn start_session(
             &self,
             config: FfiSessionConfig,
-            api_key: Zeroizing<String>,
+            secrets: StartSecrets,
             sink: Arc<dyn NativeEventSink>,
         ) -> Result<(), FfiError> {
             self.calls
@@ -759,7 +1143,7 @@ mod tests {
             self.started_keys
                 .lock()
                 .expect("started_keys lock")
-                .push(api_key.as_str().to_string());
+                .push(secrets.api_key.as_str().to_string());
             let events = self.start_events.lock().expect("start_events lock").clone();
             for event in events {
                 sink.on_event(event);
@@ -919,6 +1303,13 @@ mod tests {
             "../../../../tests/fixtures/engine-ipc/v1.json"
         ))
         .expect("shared examples");
+        if name == "compatible" {
+            let personal: Value = serde_json::from_str(include_str!(
+                "../../../../tests/fixtures/engine-ipc/personal-voice.json"
+            ))
+            .expect("personal voice examples");
+            return personal[name].clone();
+        }
         examples[name].clone()
     }
 
@@ -1273,6 +1664,7 @@ mod tests {
         assert_eq!(
             configs[0],
             FfiSessionConfig {
+                personal_voice: None,
                 allow_offline_passthrough: false,
                 voice_name: None,
                 pipeline: None,
@@ -1348,6 +1740,7 @@ mod tests {
         assert_eq!(engine_blank_mic.started_configs()[0].input_device, None);
 
         let cmd = HelperCommand::Start {
+            personal_voice: None,
             api_key: Zeroizing::new("debug-secret-key".into()),
             allow_offline_passthrough: false,
             voice_name: None,
@@ -1686,6 +2079,7 @@ mod tests {
         let sink = StdoutEventSink {
             writer: Arc::new(JsonLineWriter::new(out.clone())),
             pending: Mutex::new(None),
+            starting: Mutex::new(None),
             through_turn: AtomicU64::new(0),
         };
         sink.on_diagnostic(FfiDiagnostic::AudioHealth {
@@ -1707,5 +2101,18 @@ mod tests {
         );
         let cmd: HelperCommand = serde_json::from_value(json!({"cmd":"start","api_key":"CANARY","target_lang":"CANARY","input_device":"CANARY","voice_name":"CANARY"})).unwrap();
         assert!(!format!("{cmd:?}").contains("CANARY"));
+    }
+
+    /// [TC-FFI-057] Secret-bearing commands never expose credential contents.
+    #[test]
+    fn personal_voice_command_debug_redacts_both_keys() {
+        for request in [
+            json!({"cmd":"start","api_key":"API_CANARY","target_lang":"en","personal_voice":{"profile_id":"abc","profile_version":1,"step_ms":160,"profile_key":"PROFILE_CANARY"}}),
+            json!({"cmd":"personal_voice_extract","task_id":"a","consent_confirmed":true,"profile_key":"PROFILE_CANARY"}),
+            json!({"cmd":"personal_voice_preview","task_id":"b","profile_id":"abc","profile_version":1,"step_ms":160,"sample_id":"en","profile_key":"PROFILE_CANARY"}),
+        ] {
+            let command: HelperCommand = serde_json::from_value(request).unwrap();
+            assert!(!format!("{command:?}").contains("CANARY"));
+        }
     }
 }

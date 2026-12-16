@@ -467,7 +467,11 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     private(set) var meetingPreferences: [String: MeetingPreference] = [:]
-    private(set) var pendingMeetingAppID: String?
+    private(set) var pendingMeetingAppID: String? {
+        didSet {
+            if oldValue != pendingMeetingAppID { interaction = UUID() }
+        }
+    }
 
     @discardableResult
     func saveMeetingPreference(bundleID: String, language: String, voice: GeminiVoice?) -> Bool {
@@ -504,7 +508,6 @@ public final class AppModel: CustomDebugStringConvertible {
 
     func selectMeetingApps(_ ids: [String]) {
         guard !isSessionRunning, !isPTTPressed else { return }
-        interaction = UUID()
         pendingMeetingAppID = nil
         guard let first = ids.first, let id = MeetingPreference.canonicalID(first),
               meetingPreferences[id] != nil,
@@ -711,7 +714,7 @@ public final class AppModel: CustomDebugStringConvertible {
                                          isPTTPressed: isPTTPressed)
             } catch {
                 personalVoice.preview = nil
-                voiceFault("invalid_sample", .previewFailed)
+                personalVoicePlayer.reportMissingSample()
             }
         case .converted(let id, let sample):
             guard let version = personalVoice.draft?.target.summary.formatVersion else { return }

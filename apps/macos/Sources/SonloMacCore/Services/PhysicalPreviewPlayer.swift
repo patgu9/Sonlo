@@ -187,6 +187,10 @@ private struct SystemOutputRoute: AudioOutputRouteChecking {
         start(data, route: route)
     }
 
+    func reportMissingSample() {
+        errorMessage = "无法读取内置样音，请重新试听转换前的声音。"
+    }
+
     func playConverted(isSessionRunning: Bool, isPTTPressed: Bool,
                        render: @escaping @Sendable () async throws -> URL) {
         guard let route = begin(isSessionRunning, isPTTPressed) else { return }

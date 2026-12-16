@@ -12,7 +12,11 @@ enum VoiceResolver {
                         model: TranslationModel?, backup: TranslationModel?,
                         meeting: MeetingPreference?, available: [VoiceEntry]?) -> VoiceUse {
         let global: GeminiVoice?
-        if case .gemini(let voice) = source { global = voice } else { global = nil }
+        if case .gemini(let voice) = source, available?.contains(where: { $0.voice == voice }) != false {
+            global = voice
+        } else {
+            global = nil
+        }
         let preset = meeting == nil ? global : meeting?.resolvedVoice(global: global, available: available)
         if case let .personal(id, version) = source, preset == nil {
             return VoiceUse(model: .livePrompt, backup: nil, preset: nil, id: id, version: version, step: tier.rawValue)

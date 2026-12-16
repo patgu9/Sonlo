@@ -371,8 +371,85 @@ extension PersonalVoiceTests {
         #expect(model.currentVoiceTitle?.contains("160") == true && model.nextVoiceTitle.contains("200"))
         let menu = MenuBarPresentation.make(from: model)
         #expect(menu.configurationHeaderTitle.contains("隐私名称"))
+        #expect(menu.configurationHeaderTitle.contains("160 ms"))
         #expect(!String(reflecting: menu).contains("隐私名称"))
         #expect(engine.snapshotState().configs.count == 1)
         #expect(model.deletionBlocked(id))
+    }
+}
+
+extension PersonalVoiceTests {
+    /// [TC-MAC-727]
+    @Test(arguments: [0, 1, 2, 3])
+    func runtimeCheck_interrupted_neverReopens(_ boundary: Int) async {
+        defer { defaults.cleanup() }
+        let model = makeModel(offline: true)
+        model.selectedSection = .voice
+        model.voicePage.setWindowVisible(true, model: model)
+        await engine.voices.holdCheck()
+        let task = Task { await model.perform(.record) }
+        for _ in 0..<1000 {
+            if await engine.voices.checking { break }
+            await Task.yield()
+        }
+        #expect(await engine.voices.checking)
+        switch boundary {
+        case 0: model.handleHotkeyPressed(); model.handleHotkeyReleased()
+        case 1: model.voicePage.setWindowVisible(false, model: model)
+        case 2: model.handleSystemSafetyEvent(.screenLocked)
+        default: model.stopSession()
+        }
+        await engine.voices.releaseCheck()
+        await task.value
+        #expect(model.personalVoice.step == nil)
+    }
+
+    /// [TC-MAC-728]
+    @Test func extraction_unreadableReceipt_retriesCatalogOnly() async throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(offline: true)
+        model.setVoice(GeminiVoice("Kore"))
+        await model.perform(.record)
+        let recording = try ManagedRecording(root: root, id: "extract")
+        try Data([1]).write(to: recording.file)
+        await engine.voices.enqueue([.init(revision: "invalid", rows: [], next_cursor: nil, can_create_key: nil)])
+        let success = await model.extractRecordedPersonalVoice(taskID: "extract", consentConfirmed: true)
+        #expect(!success && model.personalVoice.catalogError != nil)
+        #expect(!FileManager.default.fileExists(atPath: recording.file.path))
+        await model.refreshProfiles()
+        #expect(model.personalVoice.draft?.target.id == id)
+        model.personalVoice.draft?.input = "未提交"
+        model.cancelPersonalVoiceRecording()
+        #expect(model.personalVoice.snapshot?.rows.first?.name == "我的音色 1")
+        #expect(model.selectedGeminiVoiceForCheckmark?.name == "Kore")
+    }
+
+    /// [TC-MAC-729]
+    @Test func comparison_twoProfiles_rejectsWrongTargetAndDuplicate() async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel(offline: true)
+        let first = NamedVoice(summary: FakePersonalVoices.profile, name: "日常聊天")
+        let second = NamedVoice(summary: .init(id: String(repeating: "b", count: 32), formatVersion: 2,
+                                              createdAtUnix: 2), name: "会议")
+        await engine.voices.enqueue([.init(revision: String(repeating: "a", count: 64), rows: [first, second],
+                                          next_cursor: nil, can_create_key: nil)])
+        await model.refreshProfiles()
+        model.selectPersonalVoice(profileID: id, version: 1)
+        model.setVoice(GeminiVoice("Kore"))
+        await model.perform(.compare(second))
+        let output = PreviewOutput()
+        model.personalVoicePlayer = PhysicalPreviewPlayer(routeChecker: output, player: output)
+        #expect(model.personalVoice.draft?.target.id == second.id)
+        model.togglePersonalVoicePreview(.converted(profileID: first.id, sample: .ja))
+        #expect(model.personalVoice.preview == nil)
+        model.togglePersonalVoicePreview(.converted(profileID: second.id, sample: .ja))
+        #expect(model.personalVoice.preview == .converted(profileID: second.id, sample: .ja))
+        model.cancelPersonalVoiceRecording()
+        model.editVoice(second, as: .rename)
+        model.personalVoice.draft?.input = " 日常聊天 "
+        #expect(model.nameError == "name_duplicate")
+        model.personalVoice.draft?.input = "日常 聊天"
+        #expect(model.nameError == nil)
+        #expect(await engine.voices.checks == 1)
     }
 }

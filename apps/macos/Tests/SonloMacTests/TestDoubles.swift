@@ -383,7 +383,20 @@ actor FakePersonalVoices {
     private var pages: [VoiceCatalogPage] = []
     func enqueue(_ pages: [VoiceCatalogPage]) { self.pages = pages }
     var checks = 0
-    func check() -> PersonalVoiceRuntimeStatus { checks += 1; return runtime }
+    private var pauseCheck = false
+    private var pendingCheck: CheckedContinuation<Void, Never>?
+    var checking: Bool { pendingCheck != nil }
+    func holdCheck() { pauseCheck = true }
+    func releaseCheck() {
+        pauseCheck = false
+        pendingCheck?.resume()
+        pendingCheck = nil
+    }
+    func check() async -> PersonalVoiceRuntimeStatus {
+        checks += 1
+        if pauseCheck { await withCheckedContinuation { pendingCheck = $0 } }
+        return runtime
+    }
     var name = "我的音色 1"
     var generation = 1
     func externalRename() { generation += 1; name = "外部修改" }

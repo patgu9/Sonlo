@@ -1,5 +1,48 @@
 # Multi-phase plan: Local personal voice conversion (X-VC)
 
+## Phase 1：音色选择信息架构重构（Voice IA Redesign）
+
+本节以已确认的产品契约 [doc/personal-voice/product-design.md](product-design.md)（commit `9fea66a3a6d982716936c05808374ab6fb8e5c8a`，`product-design: REUSE`，覆盖 `F5`、`F5-AC1..AC13`、`F5-E1..E24`、`SC6`）与界面稿 [voice-settings.html](voice-settings.html) 为准。仅涉及 `apps/macos` Swift 层，不改动 Rust crate、本机引擎协议或持久化偏好键；Phase 2（`F6` 内置 X-VC 安装器）不在本阶段实现。
+
+```mermaid
+flowchart TD
+    Root["SettingsRootView"] --> General["GeneralSettingsView (通用)"]
+    Root --> Voice["VoiceSettingsView (音色选择)"]
+    General --> Meeting["MeetingPreferencesSection (会议偏好迁入)"]
+    Meeting -. "打开编辑器按需拉取目录" .-> PageState["VoicePageState"]
+    Voice --> Card["顶部当前生效状态卡 (只读模型 + 前往模型 + 会话/覆盖/恢复)"]
+    Voice --> Seg["三选一来源分段 (默认音色 / 我的音色 / Gemini 预设)"]
+    Seg -->|仅切换浏览面板| PageState
+    Seg --> DefaultPane["默认音色面板"]
+    Seg --> PersonalPane["PersonalVoiceSection"]
+    PersonalPane --> Library["本机音色库 (录制/选用/对比/重命名/删除)"]
+    PersonalPane --> Engine["本地转换引擎 (X-VC 状态/就绪档位/路径/复制/重新校验 + Phase 2 槽位)"]
+    Seg --> GeminiPane["Gemini 预设面板 (即时搜索 + 稳定序就地勾选 + 试听)"]
+```
+
+### 状态归属与纯函数边界
+
+| 组件 / 文件 | 职责与不变式 |
+| --- | --- |
+| `Model/VoicePageState.swift` | 新增 `VoiceSourceTab`（`.defaultVoice` / `.personal` / `.gemini`）与 `selectedTab`、`searchQuery` 两个非持久化浏览态。仅在进入 `.voice` 页面时按 `model.selectedVoiceSource` 初始化 `selectedTab` 并清空 `searchQuery`；页内切分段或 `retry` 不改写 `model.selectedVoiceSource` 也不触发 X-VC 检查。提供 `loadCatalogIfNeeded(_ model:)` 供通用页会议偏好编辑器按需加载目录（普通浏览零网络/零 X-VC 检查）。重构 `VoiceListOrdering` 为稳定目录序（不再抽离置顶），新增 `geminiRows(catalog:selected:query:)` 支持不区分大小写的名称/风格关键词过滤。 |
+| `Model/AppModel.swift` | 新增只读派生展示属性 `effectiveVoiceName`、`effectiveVoiceSourceLabel`、`effectiveModelSummary`（复用 `resolveVoice(nil)` 保持与启动/预告单一事实源一致），以及 `PersonalVoiceRuntimeDisplayState`（`未检查` / `已就绪` / `未安装` / `校验失败`）和 `isPersonalVoiceEngineReadyForTier`（仅在运行时校验就绪或当前个人音色会话已确认就绪/准备中/过载且无运行时缺失故障时显示转换档位）。 |
+| `UI/Settings/VoiceSettingsView.swift` | 顶部状态卡统一收敛当前生效音色/来源/只读模型/**前往模型**、准备中/**本次会话**/**下次启动**/**停止会话**、一次性会议覆盖与**取消本次偏好**、会话级故障恢复（**重试** / **重启会话** / **切换至 200 ms 稳态档** / **改用默认音色**）。移除页内「默认翻译模型」Picker 与 `MeetingPreferencesSection`。中部渲染带当前生效来源圆点标记的三选一分段；**Gemini 预设**提供即时搜索框、无匹配清空按钮与稳定序就地勾选（点击不滚回页顶）。`PersonalVoiceRecordingSheet` 挂载在页面根部，保存后自动切到 `.personal` 并滚动到 `focusID`。 |
+| `UI/Settings/PersonalVoiceSection.swift` | 拆分为两个独立分组：**本机音色库**（无 Google 密钥可用，录制/选择/对比试听/重命名/删除）与**本地转换引擎（X-VC）**（展示 4 态组件状态、就绪时展示**转换档位**、缺失/校验失败时展示原因、实际路径、**复制路径**与**重新校验**，Phase 1 不放无后端假安装按钮，留出干净槽位给 Phase 2）。 |
+| `UI/Settings/GeneralSettingsView.swift` & `MeetingPreferencesSection.swift` | 将 `MeetingPreferencesSection` 迁至**通用**页紧邻**翻译语言**与**会议开始时提示开启翻译**；在点击**添加应用**/**编辑**时调用 `model.voicePage.loadCatalogIfNeeded(model)`；保留全部增删改、单次覆盖、PTT 锁定与 `700x460 pt` 可用性。 |
+
+### 测试覆盖与验证门禁（TDD 先行）
+
+1. `VoiceTests.swift`：验证 `VoiceListOrdering` 稳定目录序、就地勾选不置顶、大小写不敏感的名称/风格搜索与离线已选回退（`F5-AC13`、`F5-E23`）。
+2. `OfflineVoiceTests.swift`：更新 `VoiceSettingsView.selectVoice` 断言（保持 PTT 阻塞与释放后生效，无强滚页顶）。
+3. `PersonalVoiceLayoutTests.swift`：在 `700x460` / `820x600`、浅色/深色模式下验证顶部状态卡、三选一分段、本机音色库与 X-VC 引擎卡分离（就绪显示**转换档位**、缺失/失败显示原因/路径/**复制路径**/**重新校验**且隐藏档位）、移除模型选择器与会议偏好编辑器、零横向溢出、零控件重叠及长名称截断（`F5-AC4..AC8`、`F5-E5`、`F5-E6`、`SC6`）。
+4. `UILifecycleTests.swift`：
+   - 更新 `MeetingPreferenceEntryAtMinimumWidth` 在**通用**页验证会议偏好并跨页验证**音色选择**顶部状态卡的一次性覆盖与**取消本次偏好**（`F5-E24`）。
+   - 更新 `sharedVoiceScrollChangesOnlyOnSelection` 为稳定序无跳动勾选 + 即时搜索/清空搜索 + 来源分段切换不改选（`F5-E22`、`F5-E23`）。
+   - 保持 `settingsWindowKeepsSizesAfterLayoutAcrossSections`、`settingsSidebarClickMovesFocusFromGeneral`、`sharedVoiceSetupRetryAndReopen`、`sharedVoiceModelLayoutAndKeyReplacement`、`fnPermissionHintKeepsRecorderAlignedAtMinimumWidth` 与菜单栏测试全绿。
+5. 门禁：`swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel`、`./apps/macos/build.sh --smoke-only`、`./scripts/lint.sh` 与独立跨厂商 `verify`。
+
+---
+
 ## macOS 个人音色架构修订
 
 本节以 [已确认的产品设计](product-design.md) `5b38cc6` 为准，覆盖 F5-AC1 至 F5-AC12、F5-E1 至 F5-E21 和 SC6。保留 F1 至 F4、SC1 至 SC5。下文 PR1 至 PR3 记录原始接入过程。若旧 PR3 的交互说明与本节冲突，以本节为准。本文指定后续实现，不表示应用已具备这些行为。

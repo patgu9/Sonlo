@@ -75,24 +75,40 @@ struct PersonalVoiceLayoutTests {
                 window.setContentSize(size)
                 for overload in [true, false] {
                     let code = overload ? "sustained_overload" : "runtime_unavailable"
+                    model.personalVoice.runtime = PersonalVoiceRuntimeStatus(
+                        ready: overload,
+                        errorCode: overload ? nil : "runtime_unavailable",
+                        expectedDir: path,
+                        modelVersion: overload ? "1" : nil
+                    )
+                    model.personalVoice.runtimeFault = overload ? nil : .init(
+                        code: "runtime_unavailable",
+                        message: SessionFailureMapper.chineseMessage(forSafeCode: "runtime_unavailable"),
+                        kind: .runtimeMissing(expectedDir: path)
+                    )
                     model.personalVoice.status = .fault(.init(code: code,
                         message: SessionFailureMapper.chineseMessage(forSafeCode: code),
                         kind: overload ? .turnOverload(activeTier: .lowLatency160, recommendedTier: .steady200)
                                        : .runtimeMissing(expectedDir: path)))
                     let steady = "切换至 200 ms 稳态档"
-                    let labels = ["转换档位", "我的音色 1", "更多 我的音色 1", "录制新音色",
-                                  "对比试听 我的音色 1", "改用默认音色"]
-                        + (overload ? [steady] : ["复制路径", "重新检查"])
+                    let labels = ["前往模型", "来源：默认音色", "来源：我的音色", "来源：Gemini 预设",
+                                  "我的音色 1", "更多 我的音色 1", "录制新音色",
+                                  "对比试听 我的音色 1", "改用默认音色", "重新校验"]
+                        + (overload ? [steady, "转换档位"] : ["复制路径"])
                     let deadline = ContinuousClock.now + .seconds(1)
                     repeat {
                         window.layoutIfNeeded()
                         window.displayIfNeeded()
                         await withCheckedContinuation { continuation in RunLoop.main.perform { continuation.resume() } }
                     } while ContinuousClock.now < deadline && (measured.focus != [.voice] ||
-                        !labels.allSatisfy { measured.bounds[$0] != nil } || (measured.bounds[steady] != nil) != overload)
+                        !labels.allSatisfy { measured.bounds[$0] != nil } ||
+                        (measured.bounds[steady] != nil) != overload ||
+                        (measured.bounds["转换档位"] != nil) != overload)
                     #expect(window.frame.size == size && host.bounds.size == size)
                     #expect(window.minSize == minimum && window.contentMinSize == minimum)
                     #expect(measured.focus == [.voice])
+                    #expect(measured.bounds["会议偏好"] == nil)
+                    #expect(measured.bounds["默认翻译模型"] == nil)
                     let accessible = accessibilityLabels(host)
                     #expect(accessible.contains("故障"))
                     let scroll = try #require(formScrollView(host))
@@ -307,5 +323,57 @@ struct PersonalVoiceLayoutTests {
         #expect(model.selectedVoiceSource == .defaultVoice)
         #expect(state.profiles.isEmpty && model.selectedVoiceSource == .defaultVoice)
         #expect(model.pendingMeetingAppID == "org.call")
+    }
+
+    /// [TC-MAC-745]
+    @Test func personalEngine_standaloneRuntimeFault_showsFallbackAndVerificationFailed() async throws {
+        let defaults = EphemeralUserDefaults()
+        defer { defaults.cleanup() }
+        let engine = FakeEngineClient()
+        _ = await engine.voices.extract("fixture")
+        let model = AppModel(settingsStore: UserDefaultsSettingsStore(userDefaults: defaults.defaults),
+                             keychainStore: InMemoryKeychainStore(), hotkeyController: FakeHotkeyController(),
+                             engineClient: engine, profileKeyStore: FixtureProfileKeys())
+        model.personalVoice.profiles = [FakePersonalVoices.profile]
+        model.selectPersonalVoice(profileID: FakePersonalVoices.profile.id, version: 1)
+        let controller = SettingsWindowController(model: model, activateApplication: {})
+        let window = controller.openSettings(section: .voice)
+        defer { window.close() }
+        let original = try #require(window.contentView as? NSHostingView<SettingsRootView>)
+        let measured = Measurement()
+        let content = original.rootView.overlayPreferenceValue(SettingsControlBounds.self) { anchors in
+            GeometryReader { geometry in
+                let frames = anchors.mapValues { geometry[$0] }
+                Color.clear.allowsHitTesting(false)
+                    .onChange(of: frames, initial: true) { _, value in measured.bounds = value }
+            }
+        }
+        let host = NSHostingView(rootView: content)
+        host.safeAreaRegions = original.safeAreaRegions
+        host.sizingOptions = original.sizingOptions
+        window.orderOut(nil)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        window.setContentSize(NSSize(width: 700, height: 460))
+        await model.refreshProfiles()
+        // Trigger manual failed verification (sets runtimeFault only, status remains .selected)
+        let path = await engine.voices.runtime.expectedDir
+        model.personalVoice.runtimeFault = .init(
+            code: "checksum_mismatch",
+            message: SessionFailureMapper.chineseMessage(forSafeCode: "checksum_mismatch"),
+            kind: .runtimeMissing(expectedDir: path)
+        )
+        #expect(model.personalVoice.status == .selected)
+        await settle(window) {
+            measured.bounds["复制路径"] != nil
+                && measured.bounds["重新校验"] != nil
+                && measured.bounds["改用默认音色"] != nil
+        }
+        #expect(measured.bounds["转换档位"] == nil)
+        #expect(measured.bounds["复制路径"] != nil)
+        #expect(measured.bounds["重新校验"] != nil)
+        #expect(measured.bounds["改用默认音色"] != nil)
+        let accessible = accessibilityLabels(host)
+        #expect(accessible.contains("校验失败"))
     }
 }

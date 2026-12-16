@@ -58,9 +58,7 @@ struct OfflineVoiceTests {
         model.setAllowOfflinePassthrough(false)
         #expect(model.allowOfflinePassthrough)
         let voices = VoiceSettingsView(model: model)
-        var scrolled = false
-        voices.selectVoice(nil) { scrolled = true }
-        #expect(!scrolled)
+        #expect(!voices.selectVoice(nil))
         model.setVoice(nil)
         model.setDefaultModel(.liveTranslate)
         model.setModelEnabled(.liveTranslate, enabled: false)
@@ -81,8 +79,7 @@ struct OfflineVoiceTests {
             #expect(MenuBarPresentation.make(from: model).statusSymbolName != "waveform.badge.mic")
         }
         model.handleHotkeyReleased()
-        voices.selectVoice(kore) { scrolled = true }
-        #expect(scrolled)
+        #expect(voices.selectVoice(kore))
         model.handleHotkeyPressed()
         #expect(!model.needsFreshPress)
         #expect(!HUDCompactPillView(model: model).compactTitle.contains("松开"))

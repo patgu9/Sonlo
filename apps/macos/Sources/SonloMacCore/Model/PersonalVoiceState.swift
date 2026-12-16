@@ -19,6 +19,22 @@ public enum PersonalVoiceStatus: Equatable, Sendable {
     case fault(PersonalVoiceFault)
 }
 
+public enum PersonalVoiceRuntimeDisplayState: Equatable, Sendable {
+    case unchecked
+    case ready
+    case notInstalled
+    case verificationFailed
+
+    var title: String {
+        switch self {
+        case .unchecked: "未检查"
+        case .ready: "已就绪"
+        case .notInstalled: "未安装"
+        case .verificationFailed: "校验失败"
+        }
+    }
+}
+
 public struct PersonalVoiceFault: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case runtimeMissing(expectedDir: String)

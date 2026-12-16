@@ -15,7 +15,7 @@ struct MeetingPreferencesSection: View {
     }
 
     var body: some View {
-        Section {
+        Group {
             Button {
                 expanded.toggle()
                 draft = nil
@@ -44,6 +44,7 @@ struct MeetingPreferencesSection: View {
                     }
                     HStack {
                         Button("添加应用") {
+                            model.voicePage.loadCatalogIfNeeded(model)
                             draft = Draft(language: model.targetLanguage)
                         }
                         Spacer()
@@ -74,6 +75,7 @@ struct MeetingPreferencesSection: View {
                 .settingsControlLabel("\(action) \(id)")
                 .disabled(model.isSessionRunning || model.isPTTPressed)
             Button("编辑") {
+                model.voicePage.loadCatalogIfNeeded(model)
                 draft = Draft(bundleID: id, language: preference.targetLanguage,
                               voice: preference.voiceName.flatMap(GeminiVoice.init), editing: true)
             }
@@ -99,6 +101,18 @@ struct MeetingPreferencesSection: View {
         Picker("会议音色", selection: form.voice) {
             ForEach(VoiceListOrdering.rows(catalog: model.voicePage.entries, selected: value.voice)) { row in
                 Text(row.id?.name ?? defaultVoiceTitle).tag(row.id)
+            }
+        }
+        if model.voicePage.state == .loading {
+            ProgressView("正在载入预设音色…").controlSize(.small)
+        } else if model.voicePage.state == .failed {
+            HStack {
+                Text("无法载入预设音色，仍可保留默认音色。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Spacer()
+                Button("重试") { model.voicePage.loadCatalogIfNeeded(model) }
+                    .buttonStyle(.borderless)
+                    .settingsControlLabel("重试载入会议音色")
             }
         }
         HStack {

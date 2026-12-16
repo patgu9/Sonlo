@@ -53,8 +53,20 @@ struct GeminiVoiceCatalog {
         let nextPageToken: String?
     }
 
+    private nonisolated static let styleHints: [String: String] = [
+        "Aoede": "轻快自然",
+        "Charon": "沉稳低沉",
+        "Fenrir": "浑厚有力",
+        "Kore": "清晰干练",
+        "Leda": "温和自然",
+        "Orus": "稳重清晰",
+        "Puck": "明快活泼",
+        "Sulafat": "温暖柔和",
+        "Zephyr": "明亮清脆"
+    ]
+
     private struct Record: Decodable {
-        let id, type, displayName, languageCode, gender, pitch: String?
+        let id, type, displayName, languageCode, gender, pitch, style: String?
 
         var entry: VoiceEntry? {
             guard type == "prebuilt", languageCode == nil || languageCode == "en-US",
@@ -62,7 +74,13 @@ struct GeminiVoiceCatalog {
                   displayName.lowercased() == id else { return nil }
             let genderLabel = ["male": "男声", "female": "女声"][gender ?? ""]
             let pitchLabel = ["low": "低音", "medium": "中音", "high": "高音"][pitch ?? ""]
-            return VoiceEntry(voice: voice, hint: [genderLabel, pitchLabel].compactMap { $0 }.joined(separator: " · "))
+            let trimmedStyle = style?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let styleLabel = (trimmedStyle?.isEmpty == false ? trimmedStyle : nil)
+                ?? GeminiVoiceCatalog.styleHints[displayName]
+            return VoiceEntry(
+                voice: voice,
+                hint: [genderLabel, pitchLabel, styleLabel].compactMap { $0 }.joined(separator: " · ")
+            )
         }
     }
 

@@ -538,6 +538,91 @@ public final class AppModel: CustomDebugStringConvertible {
         }
     }
 
+    var effectiveVoiceName: String {
+        let resolved = nextVoice
+        if let id = resolved.id { return profileName(id) }
+        if let preset = resolved.preset { return preset.name }
+        return "默认音色"
+    }
+
+    var effectiveVoiceSourceLabel: String {
+        let resolved = nextVoice
+        if resolved.id != nil { return "个人音色" }
+        if resolved.preset != nil { return "Gemini 预设" }
+        return "默认"
+    }
+
+    var effectiveModelSummary: String {
+        let resolved = nextVoice
+        let modelName = resolved.model?.title ?? "未配置"
+        if let step = resolved.step {
+            let tierLabel = PersonalVoiceStepTier(rawValue: step)?.label ?? "\(step) ms"
+            return "\(modelName)（暂停备用模型）· \(tierLabel)"
+        }
+        return modelName
+    }
+
+    var activeSessionModelTitle: String {
+        if let session = confirmedSession {
+            return session.configuration?.pipeline.title ?? "配置未知"
+        }
+        if activeProfileID != nil {
+            return TranslationModel.livePrompt.title
+        }
+        return (phase.launch?.pipeline ?? defaultModel)?.title ?? "未配置"
+    }
+
+    var defaultXvcRuntimeDir: String {
+        personalVoice.runtime?.expectedDir
+            ?? PersonalVoiceClient.defaultProfileRoot
+                .deletingLastPathComponent()
+                .appendingPathComponent("xvc").path
+    }
+
+    var activePersonalVoiceSessionFault: PersonalVoiceFault? {
+        if case .fault(let fault) = personalVoice.status { return fault }
+        return nil
+    }
+
+    var effectiveXvcRuntimeFault: PersonalVoiceFault? {
+        if let fault = personalVoice.runtimeFault { return fault }
+        if case .fault(let fault) = personalVoice.status, case .runtimeMissing = fault.kind {
+            return fault
+        }
+        return nil
+    }
+
+    private var sessionProvesRuntimeReady: Bool {
+        switch personalVoice.status {
+        case .ready:
+            return true
+        case .fault(let fault):
+            if case .turnOverload = fault.kind { return true }
+            return false
+        case .idle, .selected, .preparing:
+            return false
+        }
+    }
+
+    var xvcRuntimeDisplayState: PersonalVoiceRuntimeDisplayState {
+        if let fault = effectiveXvcRuntimeFault {
+            return fault.code == "runtime_unavailable" ? .notInstalled : .verificationFailed
+        }
+        if personalVoice.runtime?.ready == true || sessionProvesRuntimeReady {
+            return .ready
+        }
+        if let runtime = personalVoice.runtime {
+            return (runtime.errorCode ?? "runtime_unavailable") == "runtime_unavailable"
+                ? .notInstalled
+                : .verificationFailed
+        }
+        return .unchecked
+    }
+
+    var isPersonalVoiceEngineReadyForTier: Bool {
+        xvcRuntimeDisplayState == .ready
+    }
+
     private var nextVoice: VoiceUse { resolveVoice(pendingMeetingAppID.flatMap { meetingPreferences[$0] }) }
     var nextVoiceTitle: String { voiceTitle(nextVoice.id, nextVoice.preset, nextVoice.model, nextVoice.step) }
     var preparingName: String? { confirmedSession == nil ? activeProfileID.map(profileName) : nil }

@@ -319,10 +319,11 @@ fn personal_voice_extract_encrypts_and_preview_returns_only_metadata() {
     );
     assert!(file.exists() && root.0.join("tasks/preview/preview.wav").exists());
     assert!(profile.get("display_name").is_none());
-    let page = h.request(json!({"cmd":"personal_voice_catalog","profile_dir":root.0,"profile_key":KEY}));
+    let page =
+        h.request(json!({"cmd":"personal_voice_catalog","profile_dir":root.0,"profile_key":KEY}));
     let page = &page["personal_voice_catalog"];
-    assert_eq!(page["rows"][0]["id"],id);
-    assert_eq!(page["rows"][0]["display_name"],"我的音色 1");
+    assert_eq!(page["rows"][0]["id"], id);
+    assert_eq!(page["rows"][0]["display_name"], "我的音色 1");
     assert_eq!(h.request(json!({"cmd":"personal_voice_delete_named","profile_id":id,"profile_dir":root.0,"profile_key":KEY,"expected_revision":page["revision"]})),json!({"ok":{}}));
     assert!(!file.exists());
     assert!(!root.0.join("tasks/preview/preview.wav").exists());
@@ -450,97 +451,146 @@ fn personal_voice_local_lease_blocks_default_start() {
 /// [TC-FFI-101] Shared v1 messages operate on real encrypted data without a runtime.
 #[test]
 fn personal_voice_fixture_round_trips_names() {
-    let fixture:Value=serde_json::from_str(include_str!("fixtures/personal_voice_names_v1.json")).expect("wire");
-    let root=TempDirGuard::new();
-    let mut h=Helper::new(&root);
-    assert_eq!(h.hello,fixture["hello"]["response"]["reply"]);
-    let req=|name:&str| {
-        let mut r=fixture[name]["request"]["req"].clone();
-        r["profile_dir"]=json!(root.0);
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/personal_voice_names_v1.json")).expect("wire");
+    let root = TempDirGuard::new();
+    let mut h = Helper::new(&root);
+    assert_eq!(h.hello, fixture["hello"]["response"]["reply"]);
+    let req = |name: &str| {
+        let mut r = fixture[name]["request"]["req"].clone();
+        r["profile_dir"] = json!(root.0);
         r
     };
-    let probe=h.request(req("catalog_probe"));
-    assert_eq!(probe["personal_voice_catalog"]["can_create_key"],true);
-    let store=ProfileStore::new(root.0.clone());
-    let key=ProfileKey::from_bytes([0;32]);
-    for _ in 0..2 {store.save(&[0;32],1,b"features",&key).expect("legacy");}
-    assert_eq!(h.request(req("catalog_probe")),fixture["catalog_probe"]["response"]["reply"]);
-    let page=h.request(req("catalog_page"))["personal_voice_catalog"].clone();
-    let id=&page["rows"][0]["id"];
-    let mut rename=req("rename");
-    rename["profile_id"]=id.clone();
-    rename["expected_revision"]=page["revision"].clone();
-    let mut duplicate=req("rename_duplicate");
-    duplicate["profile_id"]=id.clone();
-    duplicate["expected_revision"]=page["revision"].clone();
-    duplicate["display_name"]=page["rows"][1]["display_name"].clone();
-    assert_eq!(h.request(duplicate),fixture["rename_duplicate"]["response"]["reply"]);
-    let mut blank=rename.clone();
-    blank["display_name"]=json!("　");
-    assert_eq!(h.request(blank),json!({"failure":"name_empty"}));
-    assert_eq!(h.request(rename.clone()),fixture["rename"]["response"]["reply"]);
-    assert_eq!(h.request(req("catalog_changed")),fixture["catalog_changed"]["response"]["reply"]);
-    let updated=h.request(req("catalog_page"))["personal_voice_catalog"].clone();
-    assert_eq!(updated["rows"][0]["display_name"],"午后");
-    let mut last=req("catalog_last");
-    last["cursor"]["revision"]=updated["revision"].clone();
-    let tail=h.request(last);
-    assert_eq!(tail["personal_voice_catalog"]["rows"][0],updated["rows"][1]);
+    let probe = h.request(req("catalog_probe"));
+    assert_eq!(probe["personal_voice_catalog"]["can_create_key"], true);
+    let store = ProfileStore::new(root.0.clone());
+    let key = ProfileKey::from_bytes([0; 32]);
+    for _ in 0..2 {
+        store.save(&[0; 32], 1, b"features", &key).expect("legacy");
+    }
+    assert_eq!(
+        h.request(req("catalog_probe")),
+        fixture["catalog_probe"]["response"]["reply"]
+    );
+    let page = h.request(req("catalog_page"))["personal_voice_catalog"].clone();
+    let id = &page["rows"][0]["id"];
+    let mut rename = req("rename");
+    rename["profile_id"] = id.clone();
+    rename["expected_revision"] = page["revision"].clone();
+    let mut duplicate = req("rename_duplicate");
+    duplicate["profile_id"] = id.clone();
+    duplicate["expected_revision"] = page["revision"].clone();
+    duplicate["display_name"] = page["rows"][1]["display_name"].clone();
+    assert_eq!(
+        h.request(duplicate),
+        fixture["rename_duplicate"]["response"]["reply"]
+    );
+    let mut blank = rename.clone();
+    blank["display_name"] = json!("　");
+    assert_eq!(h.request(blank), json!({"failure":"name_empty"}));
+    assert_eq!(
+        h.request(rename.clone()),
+        fixture["rename"]["response"]["reply"]
+    );
+    assert_eq!(
+        h.request(req("catalog_changed")),
+        fixture["catalog_changed"]["response"]["reply"]
+    );
+    let updated = h.request(req("catalog_page"))["personal_voice_catalog"].clone();
+    assert_eq!(updated["rows"][0]["display_name"], "午后");
+    let mut last = req("catalog_last");
+    last["cursor"]["revision"] = updated["revision"].clone();
+    let tail = h.request(last);
+    assert_eq!(
+        tail["personal_voice_catalog"]["rows"][0],
+        updated["rows"][1]
+    );
     assert!(tail["personal_voice_catalog"]["next_cursor"].is_null());
-    let mut delete=req("delete_named");
-    delete["profile_id"]=id.clone();
-    delete["expected_revision"]=page["revision"].clone();
-    assert_eq!(h.request(delete.clone()),json!({"failure":"catalog_changed"}));
-    delete["expected_revision"]=updated["revision"].clone();
-    assert_eq!(h.request(delete),fixture["delete_named"]["response"]["reply"]);
+    let mut delete = req("delete_named");
+    delete["profile_id"] = id.clone();
+    delete["expected_revision"] = page["revision"].clone();
+    assert_eq!(
+        h.request(delete.clone()),
+        json!({"failure":"catalog_changed"})
+    );
+    delete["expected_revision"] = updated["revision"].clone();
+    assert_eq!(
+        h.request(delete),
+        fixture["delete_named"]["response"]["reply"]
+    );
     fs::remove_file(root.0.join("names.svpn")).expect("remove names");
-    assert_eq!(h.request(req("catalog_probe")),json!({"failure":"catalog_unreadable"}));
+    assert_eq!(
+        h.request(req("catalog_probe")),
+        json!({"failure":"catalog_unreadable"})
+    );
 }
 
 /// [TC-FFI-102] Reply size includes the envelope, cursor and escaped strings.
 #[test]
 fn personal_voice_catalog_paginates_encoded_lines() {
-    let root=TempDirGuard::new();
-    let mut h=Helper::new(&root);
-    let store=ProfileStore::new(root.0.clone());
-    let key=ProfileKey::from_bytes([0;32]);
-    for _ in 0..18 {store.save(&[0;32],1,b"x",&key).expect("seed");}
-    let page=store.catalog(&key).expect("migrate");
-    let mut rev=page.revision;
-    for (i,row) in page.rows.iter().enumerate(){
-        store.rename(row.summary.id.parse().expect("id"),rev,&format!("{i}{}", "\"".repeat(30000)),&key).expect("rename");
-        rev=store.catalog(&key).expect("revision").revision;
+    let root = TempDirGuard::new();
+    let mut h = Helper::new(&root);
+    let store = ProfileStore::new(root.0.clone());
+    let key = ProfileKey::from_bytes([0; 32]);
+    for _ in 0..18 {
+        store.save(&[0; 32], 1, b"x", &key).expect("seed");
     }
-    let mut cmd=json!({"cmd":"personal_voice_catalog","profile_key":KEY,"profile_dir":root.0});
-    let mut count=0;
-    for expected in [17,1] {
+    let page = store.catalog(&key).expect("migrate");
+    let mut rev = page.revision;
+    for (i, row) in page.rows.iter().enumerate() {
+        store
+            .rename(
+                row.summary.id.parse().expect("id"),
+                rev,
+                &format!("{i}{}", "\"".repeat(30000)),
+                &key,
+            )
+            .expect("rename");
+        rev = store.catalog(&key).expect("revision").revision;
+    }
+    let mut cmd = json!({"cmd":"personal_voice_catalog","profile_key":KEY,"profile_dir":root.0});
+    let mut count = 0;
+    for expected in [17, 1] {
         h.send(cmd.clone());
-        let line=h.lines.recv_timeout(Duration::from_secs(6)).expect("bounded");
-        assert!(line.len()<=1_048_576 && !line.contains(KEY));
-        let frame:Value=serde_json::from_str(&line).expect("json");
-        let page=&frame["reply"]["personal_voice_catalog"];
-        assert_eq!(page["rows"].as_array().expect("rows").len(),expected);
-        count+=expected;
-        cmd["cursor"]=page["next_cursor"].clone();
-        if count<18 {assert_eq!(cmd["cursor"]["offset"],count);}else{assert!(cmd["cursor"].is_null());}
+        let line = h
+            .lines
+            .recv_timeout(Duration::from_secs(6))
+            .expect("bounded");
+        assert!(line.len() <= 1_048_576 && !line.contains(KEY));
+        let frame: Value = serde_json::from_str(&line).expect("json");
+        let page = &frame["reply"]["personal_voice_catalog"];
+        assert_eq!(page["rows"].as_array().expect("rows").len(), expected);
+        count += expected;
+        cmd["cursor"] = page["next_cursor"].clone();
+        if count < 18 {
+            assert_eq!(cmd["cursor"]["offset"], count);
+        } else {
+            assert!(cmd["cursor"].is_null());
+        }
     }
 }
 
 /// [TC-FFI-103] Oversized rename is drained before the next request.
 #[test]
 fn personal_voice_rename_counts_whole_frame() {
-    let root=TempDirGuard::new();
-    let mut h=Helper::new(&root);
-    let store=ProfileStore::new(root.0.clone());
-    let key=ProfileKey::from_bytes([0;32]);
-    let p=store.save(&[0;32],1,b"x",&key).expect("legacy");
-    let page=h.request(json!({"cmd":"personal_voice_catalog","profile_dir":root.0,"profile_key":KEY}));
-    let mut req=json!({"cmd":"personal_voice_rename","profile_id":p.id.to_string(),"expected_revision":page["personal_voice_catalog"]["revision"],"profile_dir":root.0,"profile_key":KEY,"display_name":""});
-    let len=json!({"id":3,"req":req}).to_string().len();
-    req["display_name"]=json!("x".repeat(65537-len));
+    let root = TempDirGuard::new();
+    let mut h = Helper::new(&root);
+    let store = ProfileStore::new(root.0.clone());
+    let key = ProfileKey::from_bytes([0; 32]);
+    let p = store.save(&[0; 32], 1, b"x", &key).expect("legacy");
+    let page =
+        h.request(json!({"cmd":"personal_voice_catalog","profile_dir":root.0,"profile_key":KEY}));
+    let mut req = json!({"cmd":"personal_voice_rename","profile_id":p.id.to_string(),"expected_revision":page["personal_voice_catalog"]["revision"],"profile_dir":root.0,"profile_key":KEY,"display_name":""});
+    let len = json!({"id":3,"req":req}).to_string().len();
+    req["display_name"] = json!("x".repeat(65537 - len));
     h.send(req.clone());
-    assert_eq!(h.next(),json!({"failure":"invalid_command"}));
-    req["display_name"]=json!("x".repeat(65536-len));
-    assert_eq!(h.request(req),json!({"ok":{}}));
-    assert_eq!(store.catalog(&key).expect("read").rows[0].display_name.len(),65536-len);
+    assert_eq!(h.next(), json!({"failure":"invalid_command"}));
+    req["display_name"] = json!("x".repeat(65536 - len));
+    assert_eq!(h.request(req), json!({"ok":{}}));
+    assert_eq!(
+        store.catalog(&key).expect("read").rows[0]
+            .display_name
+            .len(),
+        65536 - len
+    );
 }

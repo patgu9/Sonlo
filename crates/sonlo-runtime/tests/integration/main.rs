@@ -1843,3 +1843,5 @@ async fn language_retry_first_setup_fails_emits_ready_once_after_reconnect() {
     assert_eq!(switching, ["ja"]);
     assert!(ready_rx.is_empty(), "duplicate LanguageReady");
 }
+#[cfg(unix)]
+mod xvc;

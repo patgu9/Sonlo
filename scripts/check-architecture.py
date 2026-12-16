@@ -574,7 +574,7 @@ def _check_open_call_encoding(
 
 
 def check_portability(root: Path, errors: list[str]) -> None:
-    for subdir in ("scripts", "tests"):
+    for subdir in ("scripts", "tests", "workers"):
         base = root / subdir
         if not base.is_dir():
             continue

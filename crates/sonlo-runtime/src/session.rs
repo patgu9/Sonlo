@@ -49,7 +49,11 @@ use sonlo_core::types::{ForceReleaseReason, OutputGateMode, SessionUsageMetrics,
 use crate::devices::{Capture, DeviceReason, DeviceSource, InputBinding, Output, SystemDevices};
 use crate::diagnostics::{capture_report, format_aec_status_line, speaker_echo_advisory};
 use crate::timing::{host_press, ptt_timing_enabled, TurnTiming, TurnTimingTracker};
-use crate::{voice_stage::VoiceTurn, VoiceStage};
+use crate::{
+    voice_stage::{TurnFault, VoiceStageEvent, VoiceTurn},
+    xvc::WorkerFault,
+    VoiceStage,
+};
 
 const PTT_TICK_MS: u64 = 20;
 const PTT_TICK_SAMPLES_16K: usize = (16_000 * PTT_TICK_MS as usize) / 1000;
@@ -222,6 +226,13 @@ pub struct SessionStartupInfo {
 /// Typed lifecycle and diagnostic events emitted by [`run_session`].
 #[derive(Clone)]
 pub enum SessionEvent {
+    VoiceTurnFaulted {
+        turn_gen: u64,
+        reason: TurnFault,
+    },
+    VoiceWorkerFailed {
+        reason: WorkerFault,
+    },
     PttTiming(Value),
     StartupReady(SessionStartupInfo),
     StateChanged {
@@ -455,6 +466,14 @@ impl fmt::Debug for SessionEvent {
                 .debug_struct("ScreenLockForcedRelease")
                 .field("state", state)
                 .finish(),
+            Self::VoiceTurnFaulted { turn_gen, reason } => f
+                .debug_tuple("VoiceTurnFaulted")
+                .field(turn_gen)
+                .field(reason)
+                .finish(),
+            Self::VoiceWorkerFailed { reason } => {
+                f.debug_tuple("VoiceWorkerFailed").field(reason).finish()
+            }
             Self::Stopping => f.write_str("Stopping"),
             Self::Notice { message } => f.debug_struct("Notice").field("message", message).finish(),
             Self::SessionStopped {
@@ -596,6 +615,8 @@ struct PreconnectReady<T> {
 
 struct TurnSession<T = AiLiveClient> {
     voice: Option<VoiceTurn>,
+    tag: Option<sonlo_audio::playback::PlaybackTag>,
+    voice_pending: Option<crate::voice_stage::VoiceReservation>,
     completion: Option<&'static str>,
     timing: Option<Arc<TurnTiming>>,
     turn_gen: u64,
@@ -635,7 +656,7 @@ struct Actor<T, F, I> {
     stage: Option<VoiceStage>,
     window: Duration,
     timings: TurnTimingTracker,
-    playback_queue: OrderedTurnAudioQueue,
+    playback_queue: audio::PlaybackQueue,
     active_turn: Option<TurnSession<T>>,
     draining_turns: VecDeque<TurnSession<T>>,
     final_hw_drain: Option<(u64, Instant, Option<Instant>)>,
@@ -661,6 +682,7 @@ type PreconnectResult<T> =
     Result<Result<PreconnectReady<T>, (u64, String)>, oneshot::error::RecvError>;
 
 enum ActorEvent<T> {
+    Voice(VoiceStageEvent),
     Observation(Result<Option<crate::devices::DeviceSnapshot>, ()>),
     Command(Option<SessionCommand>),
     Preconnect(PreconnectResult<T>),
@@ -747,6 +769,15 @@ where
     C: Fn(u64, u64, Zeroizing<String>, AiClientConfig, Duration) -> Fut + Send,
     Fut: Future<Output = Result<(T, SourceLangDeliveryMode), AiError>> + Send + 'static,
 {
+    if stage.is_some()
+        && (config.pipeline != TranslationPipeline::LivePrompt
+            || config.voice_name.is_some()
+            || config.backup_pipeline == Some(TranslationPipeline::LiveTranslate))
+    {
+        return Err(RuntimeError::Config(
+            "Personal voice requires LivePrompt without a preset or LiveTranslate fallback".into(),
+        ));
+    }
     if config.backup_pipeline.is_some_and(|backup| {
         backup == config.pipeline || config.provider != AiProviderKind::GeminiLive
     }) {
@@ -1006,7 +1037,7 @@ where
     let preroll = RollingPreRollEngine::new(preroll_config);
     let enabled = ptt_timing_enabled();
     let timings = TurnTimingTracker::default();
-    let playback_queue = OrderedTurnAudioQueue::new();
+    let playback_queue = audio::PlaybackQueue::default();
     let active_turn: Option<TurnSession<T>> = None;
     let draining_turns: VecDeque<TurnSession<T>> = VecDeque::new();
     let final_hw_drain: Option<(u64, Instant, Option<Instant>)> = None;
@@ -1218,6 +1249,9 @@ where
                     std::future::pending().await
                 }
             } => ActorEvent::Preconnect(pre_res),
+            voice = async {
+                if let Some(stage)=&actor.stage {stage.recv_event().await} else {std::future::pending().await}
+            }=>ActorEvent::Voice(voice),
             maybe_tagged = rx_srv.recv() => ActorEvent::Server(maybe_tagged),
             tick_input = async {
                 #[cfg(test)]
@@ -1536,6 +1570,11 @@ where
                             actor.sm.set_physical_hotkey_pressed(false);
                         }
                         actor.preroll.reset_idle();
+                        let teardown = actor
+                            .stage
+                            .as_mut()
+                            .filter(|s| s.streaming())
+                            .map(VoiceStage::invalidate_all_sync);
                         for turn in actor
                             .active_turn
                             .iter_mut()
@@ -1569,6 +1608,10 @@ where
                         (actor.on_event)(SessionEvent::ScreenLockForcedRelease {
                             state: actor.sm.state(),
                         });
+                        if let Some(handle) = teardown {
+                            handle.shutdown().await;
+                            break;
+                        }
                     }
                     SessionCommand::SetTargetLanguage(_) | SessionCommand::CycleLanguage => {
                         if offline_reason.is_none()
@@ -1667,6 +1710,11 @@ where
                     .await
                 {
                     continue;
+                }
+            }
+            ActorEvent::Voice(event) => {
+                if let Some(output) = &playback {
+                    actor.handle_voice_event(event, output, &config);
                 }
             }
             ActorEvent::Server(maybe_tagged) => {
@@ -1996,6 +2044,9 @@ where
             match actor.sm.on_ptt_down(actor.session_start.elapsed()) {
                 Ok(actions) => {
                     if actions.contains(&CoreAction::DiscardPendingAudio) {
+                        if actor.stage.as_ref().is_some_and(VoiceStage::streaming) {
+                            actor.cancel_voice(previous_turn, output_pipeline);
+                        }
                         if let Some(index) = actor
                             .draining_turns
                             .iter()
@@ -2044,6 +2095,9 @@ where
                             t
                         });
                         let mut turn = TurnSession::new(new_turn_gen, timing, actor.stage.as_ref());
+                        if turn.voice_pending.is_some() {
+                            turn.tag = output_pipeline.register_playback_turn(new_turn_gen);
+                        }
                         if let Some((cg, client, connected_at)) = actor.ready_client.take() {
                             if config.mock_local || connected_at.elapsed() < READY_CLIENT_MAX_AGE {
                                 if !turn.attach_client(cg, connected_at, client).await {
@@ -2195,6 +2249,12 @@ where
 
             if finish.decision == SpeechDecision::SilentDiscard {
                 if let Some(mut discarded) = actor.active_turn.take() {
+                    if let Some(stage) = &actor.stage {
+                        stage.cancel_turn(discarded.turn_gen);
+                    }
+                    if let Some(tag) = discarded.tag.take() {
+                        output_pipeline.cancel_tagged_turn(tag);
+                    }
                     flush_turn_to_output(
                         discarded.turn_gen,
                         PlaybackEnd::Cancel,
@@ -2272,10 +2332,19 @@ where
         }
     }
 
+    let raw_live = actor.sm.state() == TransportState::PassthroughLive;
+    if actor.stage.is_some() {
+        actor.sm.force_release_ptt(
+            ForceReleaseReason::StopSession,
+            actor.session_start.elapsed(),
+        );
+    }
     if let Some(cap) = &mut actor.mic_capture {
+        cap.set_capture_active(false);
         cap.cancel();
     }
-    let raw_live = actor.sm.state() == TransportState::PassthroughLive;
+    actor.preroll.reset_idle();
+    let teardown = actor.stage.as_mut().map(VoiceStage::invalidate_all_sync);
     actor.sm.stop_session(actor.session_start.elapsed());
     (actor.on_event)(SessionEvent::Stopping);
     if let Some(output) = &playback {
@@ -2287,12 +2356,15 @@ where
             {
                 turn.voice = None;
             }
-            output.flush_barge_in();
             actor.playback_queue.clear_all();
+            output.flush_barge_in();
         } else {
             output.wait_for_drain(Duration::from_secs(2));
         }
         pipeline_stats = output.stats();
+    }
+    if let Some(handle) = teardown {
+        handle.shutdown().await;
     }
     actor
         .timings

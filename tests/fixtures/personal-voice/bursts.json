@@ -1,0 +1,324 @@
+[
+  {
+    "name": "burst_1200",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 28800,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 9600
+          },
+          {
+            "at_ms": 0,
+            "samples": 9600
+          },
+          {
+            "at_ms": 0,
+            "samples": 9600
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "burst_1520",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 36480,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 11520
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "max_packet_560",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 13440,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 13440
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "short_180",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 4320,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 4320
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "window_240",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 5760,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 5760
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "mid_pause",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 23040,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 9600
+          },
+          {
+            "at_ms": 120,
+            "samples": 5760
+          },
+          {
+            "at_ms": 1500,
+            "samples": 7680
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "monologue",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 288000,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 9600
+          },
+          {
+            "at_ms": 400,
+            "samples": 9600
+          },
+          {
+            "at_ms": 800,
+            "samples": 9600
+          },
+          {
+            "at_ms": 1200,
+            "samples": 9600
+          },
+          {
+            "at_ms": 1600,
+            "samples": 9600
+          },
+          {
+            "at_ms": 2000,
+            "samples": 9600
+          },
+          {
+            "at_ms": 2400,
+            "samples": 9600
+          },
+          {
+            "at_ms": 2800,
+            "samples": 9600
+          },
+          {
+            "at_ms": 3200,
+            "samples": 9600
+          },
+          {
+            "at_ms": 3600,
+            "samples": 9600
+          },
+          {
+            "at_ms": 4000,
+            "samples": 9600
+          },
+          {
+            "at_ms": 4400,
+            "samples": 9600
+          },
+          {
+            "at_ms": 4800,
+            "samples": 9600
+          },
+          {
+            "at_ms": 5200,
+            "samples": 9600
+          },
+          {
+            "at_ms": 5600,
+            "samples": 9600
+          },
+          {
+            "at_ms": 6000,
+            "samples": 9600
+          },
+          {
+            "at_ms": 6400,
+            "samples": 9600
+          },
+          {
+            "at_ms": 6800,
+            "samples": 9600
+          },
+          {
+            "at_ms": 7200,
+            "samples": 9600
+          },
+          {
+            "at_ms": 7600,
+            "samples": 9600
+          },
+          {
+            "at_ms": 8000,
+            "samples": 9600
+          },
+          {
+            "at_ms": 8400,
+            "samples": 9600
+          },
+          {
+            "at_ms": 8800,
+            "samples": 9600
+          },
+          {
+            "at_ms": 9200,
+            "samples": 9600
+          },
+          {
+            "at_ms": 9600,
+            "samples": 9600
+          },
+          {
+            "at_ms": 10000,
+            "samples": 9600
+          },
+          {
+            "at_ms": 10400,
+            "samples": 9600
+          },
+          {
+            "at_ms": 10800,
+            "samples": 9600
+          },
+          {
+            "at_ms": 11200,
+            "samples": 9600
+          },
+          {
+            "at_ms": 11600,
+            "samples": 9600
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "adjacent",
+    "step_delay_ms": 120,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 17280,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 9600
+          },
+          {
+            "at_ms": 200,
+            "samples": 7680
+          }
+        ]
+      },
+      {
+        "turn_gen": 2,
+        "input_samples": 9600,
+        "packets": [
+          {
+            "at_ms": 220,
+            "samples": 5760
+          },
+          {
+            "at_ms": 360,
+            "samples": 3840
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "gpu_contention",
+    "step_delay_ms": 170,
+    "turns": [
+      {
+        "turn_gen": 1,
+        "input_samples": 74880,
+        "packets": [
+          {
+            "at_ms": 0,
+            "samples": 12480
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          },
+          {
+            "at_ms": 0,
+            "samples": 12480
+          }
+        ]
+      }
+    ]
+  }
+]

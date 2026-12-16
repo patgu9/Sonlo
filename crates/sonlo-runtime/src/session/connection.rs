@@ -272,6 +272,13 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
             if tg == self.sm.active_turn_gen() {
                 self.fault = Some((reason, backpressure));
             } else {
+                if let Some(output) = playback.filter(|_| {
+                    self.stage
+                        .as_ref()
+                        .is_some_and(crate::VoiceStage::streaming)
+                }) {
+                    self.cancel_voice(tg, output);
+                }
                 if let Some(mut turn) = self.draining_turns.remove(idx) {
                     turn.cancel(&mut accumulate_conn_usage);
                 }
@@ -279,7 +286,12 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                     turn_gen: tg,
                     reason,
                 });
-                if let Some(output) = playback {
+                if let Some(output) = playback.filter(|_| {
+                    !self
+                        .stage
+                        .as_ref()
+                        .is_some_and(crate::VoiceStage::streaming)
+                }) {
                     if self.playback_queue.head_turn_gen() == Some(tg) {
                         output.flush_barge_in();
                     }
@@ -331,6 +343,9 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
                 .into_iter()
                 .chain(self.draining_turns.drain(..))
             {
+                if let Some(stage) = &self.stage {
+                    stage.cancel_turn(turn.turn_gen);
+                }
                 turn.cancel(&mut accumulate_conn_usage);
             }
             self.state_transitions

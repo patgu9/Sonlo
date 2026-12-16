@@ -15,6 +15,7 @@ sonlo-core.workspace = true
 sonlo-audio.workspace = true
 sonlo-ai.workspace = true
 ringbuf.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

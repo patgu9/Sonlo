@@ -3,10 +3,11 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::{PlaybackCancelTable, TaggedPlaybackConsumer};
 use core_foundation_sys::base::{kCFAllocatorDefault, CFRelease, OSStatus};
 use core_foundation_sys::string::{
     kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringGetCString, CFStringGetLength,
@@ -738,9 +739,7 @@ pub(crate) fn run_loopback(
 }
 
 struct StreamWriterCtx {
-    cons: ringbuf::HeapCons<f32>,
-    flush_epoch: Arc<AtomicU64>,
-    seen_flush_epoch: u64,
+    cons: TaggedPlaybackConsumer,
     draining: Arc<AtomicBool>,
     puller: CallbackUnderrunPuller,
     underruns: Arc<AtomicUsize>,
@@ -776,13 +775,6 @@ unsafe extern "C" fn stream_writer_io_proc(
         };
         (ctx, buffers)
     };
-    let cur_epoch = ctx.flush_epoch.load(Ordering::Acquire);
-    if cur_epoch != ctx.seen_flush_epoch {
-        ctx.seen_flush_epoch = cur_epoch;
-        while ctx.cons.try_pop().is_some() {}
-        ctx.puller.reset();
-    }
-
     if buffers.is_empty() {
         return 0;
     }
@@ -800,12 +792,8 @@ unsafe extern "C" fn stream_writer_io_proc(
         }
         let ch = (b.mNumberChannels as usize).max(1);
         let total_frames = b_floats.div_ceil(ch);
-        ctx.puller.begin(
-            ctx.cons.occupied_len(),
-            draining,
-            total_frames,
-            &ctx.underruns,
-        );
+        ctx.puller
+            .begin_tagged(&mut ctx.cons, draining, total_frames, &ctx.underruns);
         // SAFETY: `b.mData` is verified non-null and `f32`-aligned, and CoreAudio grants
         // writable access to `b_floats` `f32` samples for this IOProc.
         let slice = unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b_floats) };
@@ -832,12 +820,8 @@ unsafe extern "C" fn stream_writer_io_proc(
             return 0;
         }
 
-        ctx.puller.begin(
-            ctx.cons.occupied_len(),
-            draining,
-            max_frames,
-            &ctx.underruns,
-        );
+        ctx.puller
+            .begin_tagged(&mut ctx.cons, draining, max_frames, &ctx.underruns);
 
         for frame_idx in 0..max_frames {
             let s = ctx.puller.next_sample(&mut ctx.cons, &ctx.underruns);
@@ -878,17 +862,15 @@ impl LiveHalWriter {
     pub(crate) fn start(
         writer_id: AudioDeviceID,
         sample_rate: u32,
-        cons: ringbuf::HeapCons<f32>,
-        flush_epoch: Arc<AtomicU64>,
+        cons: TaggedPlaybackConsumer,
         draining: Arc<AtomicBool>,
         underruns: Arc<AtomicUsize>,
     ) -> Result<Self, SonloError> {
         verify_output_float32_format(writer_id)?;
-        let seen_flush_epoch = flush_epoch.load(Ordering::Acquire);
+
         let ctx_ptr = Box::into_raw(Box::new(StreamWriterCtx {
             cons,
-            flush_epoch,
-            seen_flush_epoch,
+
             draining,
             puller: CallbackUnderrunPuller::new(sample_rate),
             underruns,
@@ -937,21 +919,19 @@ impl VirtualMicWriterBackend for LiveHalWriter {
 
     fn try_start(
         manifest: &DeviceManifest,
-        flush_epoch: &Arc<AtomicU64>,
+        table: &Arc<PlaybackCancelTable>,
         draining: &Arc<AtomicBool>,
         underruns: &Arc<AtomicUsize>,
-    ) -> Result<Option<(Self, u32, ringbuf::HeapProd<f32>)>, SonloError> {
+    ) -> Result<Option<(Self, u32, ringbuf::HeapProd<crate::PlaybackBlock>)>, SonloError> {
         let inspection = inspect(manifest);
         if inspection.tr24_isolation_passed {
             if let Some(writer_id) = inspection.hidden_writer_device_id {
                 let driver_rate = inspection.hidden_writer_sample_rate.unwrap_or(48_000);
-                let rb = HeapRb::<f32>::new((driver_rate as usize) * 24);
-                let (prod, cons) = rb.split();
+                let (prod, cons) = crate::playback::output_ring(driver_rate);
                 let writer = Self::start(
                     writer_id,
                     driver_rate,
-                    cons,
-                    Arc::clone(flush_epoch),
+                    TaggedPlaybackConsumer::new(cons, Arc::clone(table)),
                     Arc::clone(draining),
                     Arc::clone(underruns),
                 )?;
@@ -991,17 +971,22 @@ mod tests {
         m_buffers: [AudioBuffer; 2],
     }
 
-    fn test_ctx(cap: usize) -> (ringbuf::HeapProd<f32>, StreamWriterCtx) {
-        let (prod, cons) = HeapRb::<f32>::new(cap).split();
+    fn test_ctx(
+        cap: usize,
+    ) -> (
+        ringbuf::HeapProd<crate::PlaybackBlock>,
+        Arc<PlaybackCancelTable>,
+        StreamWriterCtx,
+    ) {
+        let (prod, cons) = HeapRb::new(cap.div_ceil(crate::PLAYBACK_BLOCK_SAMPLES)).split();
+        let table = Arc::new(PlaybackCancelTable::new());
         let ctx = StreamWriterCtx {
-            cons,
-            flush_epoch: Arc::new(AtomicU64::new(0)),
-            seen_flush_epoch: 0,
+            cons: TaggedPlaybackConsumer::new(cons, Arc::clone(&table)),
             draining: Arc::new(AtomicBool::new(false)),
             puller: CallbackUnderrunPuller::new(DST_RATE),
             underruns: Arc::new(AtomicUsize::new(0)),
         };
-        (prod, ctx)
+        (prod, table, ctx)
     }
 
     fn render_io_proc(ctx: &mut StreamWriterCtx, non_interleaved: bool) -> Vec<f32> {
@@ -1049,7 +1034,7 @@ mod tests {
     fn stream_writer_io_proc_eliminates_paced_stutter_across_both_buffer_layouts() {
         for non_interleaved in [false, true] {
             let layout = ["interleaved", "non_interleaved"][usize::from(non_interleaved)];
-            let (mut prod, mut ctx) = test_ctx((DST_RATE as usize) * 8);
+            let (mut prod, table, mut ctx) = test_ctx((DST_RATE as usize) * 8);
             let mut resampler = StreamingMonoResampler::new(SRC_RATE, DST_RATE);
             let (mut src_cursor, mut pushed) = (0usize, 0usize);
             let mut output = Vec::with_capacity(FRAMES * 50);
@@ -1071,7 +1056,11 @@ mod tests {
                         .collect();
                     src_cursor += n;
                     let mut push = |xs: Vec<f32>| {
-                        assert_eq!(prod.push_slice(&xs), xs.len());
+                        assert_eq!(
+                            crate::push_tagged_slice(&mut prod, &table, table.untagged_tag(), &xs)
+                                .0,
+                            xs.len()
+                        );
                         pushed += xs.len();
                     };
                     push(resampler.push(&pcm16_to_f32(&pcm)));
@@ -1102,7 +1091,7 @@ mod tests {
             let underruns = ctx.underruns.load(Ordering::Relaxed);
             println!("[hal_{layout}] pushed={pushed} active={first}..={last} span={span} rms={rms:.3} near_zero={near_zero} max_step={max_step:.5} underruns={underruns}");
 
-            assert_eq!(ctx.cons.occupied_len(), 0);
+            assert_eq!(ctx.cons.available_live_samples(usize::MAX), 0);
             assert!(rms > 0.3, "{layout}: rms={rms:.4}");
             assert!(first < FRAMES, "{layout}: onset={first}");
             assert!((pushed - FRAMES..=pushed + FRAMES).contains(&span));
@@ -1115,18 +1104,33 @@ mod tests {
     /// [TC-AUD-056]
     #[test]
     fn stream_writer_io_proc_flush_epoch_cutoff_clears_state_without_replay() {
-        let (mut prod, mut ctx) = test_ctx(16_384);
-        (0..FRAMES * 13 - 1).for_each(|_| assert!(prod.try_push(0.85).is_ok()));
+        let (mut prod, table, mut ctx) = test_ctx(16_384);
+        assert_eq!(
+            crate::push_tagged_slice(
+                &mut prod,
+                &table,
+                table.untagged_tag(),
+                &vec![0.85; FRAMES * 13 - 1]
+            )
+            .0,
+            FRAMES * 13 - 1
+        );
         (0..13).for_each(|_| drop(render_io_proc(&mut ctx, false)));
         assert_eq!(ctx.underruns.load(Ordering::Relaxed), 1);
 
-        (0..FRAMES).for_each(|_| assert!(prod.try_push(0.6).is_ok()));
-        ctx.flush_epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            crate::push_tagged_slice(&mut prod, &table, table.untagged_tag(), &[0.6; FRAMES]).0,
+            FRAMES
+        );
+        table.advance_epoch();
         assert!(render_io_proc(&mut ctx, true).iter().all(|&s| s == 0.0));
-        assert_eq!(ctx.cons.occupied_len(), 0);
+        assert_eq!(ctx.cons.available_live_samples(usize::MAX), 0);
 
-        (0..960).for_each(|_| assert!(prod.try_push(-0.4).is_ok()));
+        assert_eq!(
+            crate::push_tagged_slice(&mut prod, &table, table.untagged_tag(), &[-0.4; 960]).0,
+            960
+        );
         assert!(render_io_proc(&mut ctx, false).iter().all(|&s| s == 0.0));
-        assert_eq!(ctx.cons.occupied_len(), 960);
+        assert_eq!(ctx.cons.available_live_samples(usize::MAX), 960);
     }
 }

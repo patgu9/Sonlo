@@ -1,6 +1,6 @@
 //! Fallback CPAL audio backend for platforms without a native virtual microphone or AEC driver.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -83,10 +83,10 @@ pub(crate) struct LiveVirtualMicWriter;
 impl VirtualMicWriterBackend for LiveVirtualMicWriter {
     fn try_start(
         _manifest: &DeviceManifest,
-        _flush_epoch: &Arc<AtomicU64>,
+        _table: &Arc<crate::PlaybackCancelTable>,
         _draining: &Arc<AtomicBool>,
         _underruns: &Arc<AtomicUsize>,
-    ) -> Result<Option<(Self, u32, ringbuf::HeapProd<f32>)>, SonloError> {
+    ) -> Result<Option<(Self, u32, ringbuf::HeapProd<crate::PlaybackBlock>)>, SonloError> {
         Ok(None)
     }
 }

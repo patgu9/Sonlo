@@ -749,6 +749,14 @@ fn forward_runtime_event(
         }
     };
     match event {
+        SessionEvent::VoiceTurnFaulted { turn_gen, reason } => sink.on_event(FfiAppEvent::Error {
+            message: format!(
+                "第 {turn_gen} 轮音色转换失败（{reason}），请尝试 200 ms 或默认音色。"
+            ),
+        }),
+        SessionEvent::VoiceWorkerFailed { reason } => sink.on_event(FfiAppEvent::Error {
+            message: format!("本地音色引擎停止（{reason}），请重新启动会话。"),
+        }),
         SessionEvent::PttTiming(row) => eprintln!("SONLO_PTT_TIMING {row}"),
         SessionEvent::StartupReady(info) => {
             let confirmed = FfiConfirmedSession {

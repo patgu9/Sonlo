@@ -13,8 +13,10 @@ use sonlo_ai::TranslationPipeline;
 use sonlo_audio::capture::{AecConfig, MicSelector};
 pub use sonlo_runtime::PttInputMode;
 use sonlo_runtime::{
-    run_session, SessionCommand, SessionConfig, SessionEvent, SessionInputSource,
-    SessionStartupInfo,
+    run_session, run_session_with_voice_stage,
+    voice_stage::StepTier,
+    xvc::{prepare_voice, Cancellation, VoiceSource},
+    SessionCommand, SessionConfig, SessionEvent, SessionInputSource, SessionStartupInfo,
 };
 
 use crate::mock_server::{spawn_local_mock, MockBehavior};
@@ -25,6 +27,10 @@ use crate::terminal::{
 
 #[derive(Clone)]
 pub struct PttCliOptions {
+    pub personal_voice_reference: Option<PathBuf>,
+    pub xvc_runtime: Option<PathBuf>,
+    pub tier: StepTier,
+    pub voice_name: Option<sonlo_ai::GeminiVoice>,
     pub pipeline: TranslationPipeline,
     pub system_prompt: Option<String>,
     pub terms_prompt: Option<String>,
@@ -50,6 +56,13 @@ impl fmt::Debug for PttCliOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted_endpoint = self.endpoint_url.as_ref().map(|_| "<redacted>");
         f.debug_struct("PttCliOptions")
+            .field(
+                "personal_voice_reference",
+                &self.personal_voice_reference.is_some(),
+            )
+            .field("xvc_runtime", &self.xvc_runtime.is_some())
+            .field("tier", &self.tier)
+            .field("voice_name", &self.voice_name.is_some())
             .field("pipeline", &self.pipeline)
             .field(
                 "system_prompt",
@@ -136,6 +149,12 @@ fn render_session_event(
     stop_reader: &Arc<AtomicBool>,
 ) {
     match event {
+        SessionEvent::VoiceTurnFaulted { turn_gen, reason } => hud_log(&format!(
+            "第 {turn_gen} 轮音色转换失败（{reason}），请尝试 200 ms 或默认音色。"
+        )),
+        SessionEvent::VoiceWorkerFailed { reason } => {
+            hud_log(&format!("本地音色引擎停止（{reason}），请重新启动会话。"));
+        }
         SessionEvent::PttTiming(row) => eprintln!("SONLO_PTT_TIMING {row}"),
         SessionEvent::StartupReady(info) => {
             print_banner(pid, info);
@@ -340,10 +359,28 @@ fn render_session_event(
     }
 }
 
+fn reference_pcm(path: &std::path::Path) -> Result<Vec<i16>> {
+    let (rate, pcm) = sonlo_audio::wav::read_pcm16_wav(path)?;
+    anyhow::ensure!(
+        !pcm.is_empty() && (750..=768_000).contains(&rate),
+        "invalid voice reference"
+    );
+    if rate == 24000 {
+        return Ok(pcm);
+    }
+    let mut filter = sonlo_audio::resampler::StreamingMonoResampler::new(rate, 24000);
+    let mut converted = filter.push(&sonlo_audio::playback::pcm16_to_f32(&pcm));
+    converted.extend(filter.flush());
+    Ok(converted
+        .into_iter()
+        .map(|v| (v * 32768.0).round() as i16)
+        .collect())
+}
+
 pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     // Register handlers before startup work. An early SIGUSR1 or SIGUSR2 would
     // otherwise terminate the process under the default Unix signal disposition.
-    let (tx_cmd, rx_cmd) = mpsc::channel::<SessionCommand>(64);
+    let (tx_cmd, mut rx_cmd) = mpsc::channel::<SessionCommand>(64);
     spawn_signal_forwarder(tx_cmd.clone());
 
     let resolved_key = load_provider_api_key(
@@ -375,7 +412,7 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
 
     let session_cfg = SessionConfig {
         offline_voice_policy: sonlo_core::OfflineVoicePolicy::Mute,
-        voice_name: None,
+        voice_name: opts.voice_name,
         pipeline: opts.pipeline,
         backup_pipeline: None,
         system_prompt: opts.system_prompt,
@@ -401,17 +438,65 @@ pub async fn run_ptt_simulation(opts: PttCliOptions) -> Result<Value> {
     let stop_reader = Arc::new(AtomicBool::new(false));
     let mut raw_guard: Option<RawTermGuard> = None;
 
-    let report = run_session(session_cfg, rx_cmd, |ev| {
+    let mut faults = 0;
+    let on_event = |ev| {
+        if matches!(
+            ev,
+            SessionEvent::VoiceTurnFaulted { .. } | SessionEvent::VoiceWorkerFailed { .. }
+        ) {
+            faults += 1;
+        }
         render_session_event(&ev, pid, &mut raw_guard, &tx_cmd, &stop_reader);
-    })
-    .await?;
+    };
+    let mut metrics = None;
+    let report = if let Some(path) = opts.personal_voice_reference {
+        let cancel = Cancellation::default();
+        let prep = prepare_voice(
+            opts.xvc_runtime.as_deref(),
+            opts.tier,
+            VoiceSource::Reference(reference_pcm(&path)?),
+            &[],
+            &cancel,
+        );
+        tokio::pin!(prep);
+        let (stage, warmup) = loop {
+            tokio::select! {
+                biased;
+                cmd=rx_cmd.recv()=>if matches!(cmd,None|Some(SessionCommand::ScreenLock|SessionCommand::Stop)){
+                    cancel.cancel();
+                    let _=prep.await;
+                    anyhow::bail!("voice preparation cancelled");
+                },
+                result=&mut prep=>break result?,
+            }
+        };
+        metrics = stage.telemetry().map(|t| (t, warmup));
+        Box::pin(run_session_with_voice_stage(
+            session_cfg,
+            rx_cmd,
+            on_event,
+            stage,
+        ))
+        .await?
+    } else {
+        Box::pin(run_session(session_cfg, rx_cmd, on_event)).await?
+    };
 
     stop_reader.store(true, Ordering::Release);
     if let Some(guard) = raw_guard {
         RawTermGuard::restore(guard);
     }
 
-    Ok(report.to_ptt_e2e_json())
+    let mut summary = report.to_ptt_e2e_json();
+    if let Some((telemetry, warmup)) = metrics {
+        let mut times = telemetry.step_times();
+        times.sort_unstable();
+        let p95 = times
+            .get((times.len() * 95).div_ceil(100).saturating_sub(1))
+            .map(|t| t.as_secs_f64() * 1000.);
+        summary["personal_voice"] = serde_json::json!({"step_ms":opts.tier.ms(),"warmup_ms":warmup.elapsed.as_millis(),"warmup_steps":warmup.steps,"measured_steps":times.len(),"step_p95_ms":p95,"faults":faults});
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -422,6 +507,10 @@ mod tests {
     #[test]
     fn ptt_cli_options_debug_redacts_endpoint_url() {
         let opts = PttCliOptions {
+            personal_voice_reference: None,
+            xvc_runtime: None,
+            tier: StepTier::default(),
+            voice_name: None,
             pipeline: TranslationPipeline::LiveTranslate,
             system_prompt: None,
             terms_prompt: None,

@@ -636,3 +636,63 @@ impl OrderedTurnAudioQueue {
             .map_or(0, |t| t.chunks.len())
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueuePushResult {
+    Ready(Vec<Vec<i16>>),
+    Buffered,
+    Full(Vec<i16>),
+    Ignored,
+}
+impl OrderedTurnAudioQueue {
+    pub fn try_push_audio(&mut self, turn_gen: u64, pcm24k: Vec<i16>) -> QueuePushResult {
+        if pcm24k.is_empty() || self.finished_turns.contains(&turn_gen) {
+            return QueuePushResult::Ignored;
+        }
+        self.enqueue_turn(turn_gen);
+        let Some((index, turn)) = self
+            .turns
+            .iter_mut()
+            .enumerate()
+            .find(|(_, t)| t.turn_gen == turn_gen)
+        else {
+            return QueuePushResult::Ignored;
+        };
+        if turn.completed {
+            return QueuePushResult::Ignored;
+        }
+        if index == 0 {
+            return QueuePushResult::Ready(vec![pcm24k]);
+        }
+        if pcm24k.len()
+            > self
+                .max_buffered_samples_per_turn
+                .saturating_sub(turn.buffered_samples)
+        {
+            return QueuePushResult::Full(pcm24k);
+        }
+        turn.buffered_samples += pcm24k.len();
+        turn.chunks.push_back(pcm24k);
+        QueuePushResult::Buffered
+    }
+}
+
+/// [TC-AUD-106]
+#[test]
+fn tagged_follower_returns_entire_overflow_chunk() {
+    use QueuePushResult::{Buffered, Full, Ignored, Ready};
+    let mut q = OrderedTurnAudioQueue::with_max_buffered_samples_per_turn(3);
+    assert_eq!(q.try_push_audio(0, vec![1]), Ready(vec![vec![1]]));
+    assert_eq!(q.try_push_audio(1, vec![2]), Buffered);
+    assert_eq!(q.try_push_audio(1, vec![3, 4, 5]), Full(vec![3, 4, 5]));
+    assert_eq!(q.try_push_audio(1, vec![3, 4]), Buffered);
+    assert_eq!(q.try_push_audio(1, vec![5]), Full(vec![5]));
+    assert_eq!(q.try_push_audio(1, vec![]), Ignored);
+    q.mark_turn_complete(1);
+    assert_eq!(q.try_push_audio(1, vec![6]), Ignored);
+    assert_eq!(
+        q.mark_turn_complete(0),
+        vec![(1, vec![vec![2], vec![3, 4]])]
+    );
+    assert_eq!(q.try_push_audio(0, vec![7]), Ignored);
+}

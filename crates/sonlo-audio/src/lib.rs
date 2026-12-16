@@ -104,3 +104,9 @@ impl AudioBackend for CpalAudioBackend {
         self.safety_gate.sync_force_close_all();
     }
 }
+
+pub use cutoff::QueuePushResult;
+pub use playback::{
+    push_tagged_slice, PlaybackBlock, PlaybackCancelTable, PlaybackTag, PushOutcome,
+    TaggedPlaybackConsumer, MAX_PLAYBACK_CANCEL_SLOTS, PLAYBACK_BLOCK_SAMPLES,
+};

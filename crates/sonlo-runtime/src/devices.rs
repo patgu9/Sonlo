@@ -7,6 +7,7 @@ use ringbuf::HeapCons;
 use serde::{Deserialize, Serialize};
 use sonlo_audio::capture::{AecConfig, CaptureTelemetry, PhysicalMicCapture};
 use sonlo_audio::devices::{enumerate_cpal_input_devices, AudioDeviceInfo, QualifiedDevices};
+use sonlo_audio::playback::{PlaybackTag, PushOutcome};
 use sonlo_audio::virtual_mic::{
     inspect_virtual_mic_driver, StreamingPipelineStats, StreamingVirtualMicPipeline,
 };
@@ -38,6 +39,26 @@ pub trait Capture {
 }
 
 pub trait Output {
+    fn register_playback_turn(&self, _: u64) -> Option<PlaybackTag> {
+        None
+    }
+    fn push_turn_pcm24k_observed(
+        &self,
+        _: PlaybackTag,
+        _: &[i16],
+        _: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        PushOutcome::Stale
+    }
+    fn finish_tagged_turn_observed(
+        &self,
+        _: PlaybackTag,
+        _: u32,
+        _: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        PushOutcome::Stale
+    }
+    fn cancel_tagged_turn(&self, _: PlaybackTag) {}
     fn monitors_speakers(&self) -> bool {
         false
     }
@@ -215,6 +236,28 @@ impl Capture for PhysicalMicCapture {
 }
 
 impl Output for StreamingVirtualMicPipeline {
+    fn register_playback_turn(&self, id: u64) -> Option<PlaybackTag> {
+        Some(self.register_playback_turn(id))
+    }
+    fn push_turn_pcm24k_observed(
+        &self,
+        tag: PlaybackTag,
+        pcm: &[i16],
+        first: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        self.push_turn_pcm24k_observed(tag, pcm, first)
+    }
+    fn finish_tagged_turn_observed(
+        &self,
+        tag: PlaybackTag,
+        pause: u32,
+        first: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        self.finish_tagged_turn_observed(tag, pause, first)
+    }
+    fn cancel_tagged_turn(&self, tag: PlaybackTag) {
+        self.cancel_tagged_turn(tag);
+    }
     fn monitors_speakers(&self) -> bool {
         self.monitors_speakers()
     }

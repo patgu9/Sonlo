@@ -6,6 +6,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ringbuf::traits::Consumer;
 use sonlo_core::types::SonloError;
 
+mod tagged;
+pub use tagged::*;
+
+pub(crate) trait SampleSource {
+    fn pop_sample(&mut self) -> Option<f32>;
+}
+impl SampleSource for ringbuf::HeapCons<f32> {
+    fn pop_sample(&mut self) -> Option<f32> {
+        self.try_pop()
+    }
+}
+impl SampleSource for TaggedPlaybackConsumer {
+    fn pop_sample(&mut self) -> Option<f32> {
+        self.try_pop_live_sample()
+    }
+}
+
 /// Lock-free jitter pre-buffer state machine for real-time audio output callbacks.
 ///
 /// Prevents WebSocket burst jitter (e.g. 40-100 ms inter-packet gaps from Live AI models) from
@@ -240,6 +257,29 @@ impl CallbackUnderrunPuller {
         }
     }
 
+    pub(crate) fn begin_tagged(
+        &mut self,
+        cons: &mut TaggedPlaybackConsumer,
+        draining: bool,
+        frames: usize,
+        underruns: &AtomicUsize,
+    ) {
+        if cons.sync_epoch() {
+            self.reset();
+        }
+        let cap = self
+            .jitter_gate
+            .initial_prime_samples
+            .max(self.jitter_gate.rebuffer_samples)
+            .max(frames);
+        self.begin(
+            cons.available_live_samples(cap),
+            draining,
+            frames,
+            underruns,
+        );
+    }
+
     pub(crate) fn begin(
         &mut self,
         available_samples: usize,
@@ -311,11 +351,11 @@ impl CallbackUnderrunPuller {
     #[inline]
     pub(crate) fn next_sample(
         &mut self,
-        cons: &mut ringbuf::HeapCons<f32>,
+        cons: &mut impl SampleSource,
         underruns: &AtomicUsize,
     ) -> f32 {
         if self.state.playing {
-            if let Some(v) = cons.try_pop() {
+            if let Some(v) = cons.pop_sample() {
                 if self.state.fast_resume_cooldown > 0 {
                     self.state.fast_resume_cooldown -= 1;
                     if self.state.fast_resume_cooldown == 0 {

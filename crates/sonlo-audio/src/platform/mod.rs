@@ -1,6 +1,6 @@
 //! Platform-specific audio backend abstraction and capability detection.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -64,10 +64,10 @@ pub(crate) trait VirtualMicWriterBackend: Sized {
 
     fn try_start(
         manifest: &DeviceManifest,
-        flush_epoch: &Arc<AtomicU64>,
+        table: &Arc<crate::PlaybackCancelTable>,
         draining: &Arc<AtomicBool>,
         underruns: &Arc<AtomicUsize>,
-    ) -> Result<Option<(Self, u32, ringbuf::HeapProd<f32>)>, SonloError>;
+    ) -> Result<Option<(Self, u32, ringbuf::HeapProd<crate::PlaybackBlock>)>, SonloError>;
 }
 
 #[cfg(not(feature = "mock-manifest"))]

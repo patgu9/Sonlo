@@ -18,6 +18,7 @@ pub use session::{
     SessionConfig, SessionEvent, SessionInputSource, SessionReport, SessionStartupInfo,
 };
 
-mod voice_stage;
+pub mod voice_stage;
+pub mod xvc;
 pub use session::run_session_with_voice_stage;
 pub use voice_stage::{VoiceError, VoiceLimits, VoiceProcessor, VoiceStage};

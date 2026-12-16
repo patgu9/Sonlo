@@ -208,7 +208,7 @@ use crate::xvc::{FrameKind as K, PreparationError, Warmup};
 fn advance(s: &mut TurnScheduler, now: Instant, ms: u64) -> usize {
     let mut request = s.next_action(now).expect("work");
     if request.kind == K::BeginTurn {
-        s.reply(request.reply(K::Ready), now).expect("begin");
+        s.reply(&request.reply(K::Ready), now).expect("begin");
         request = s.next_action(now).expect("pcm");
     }
     let count = request.real_samples as usize;
@@ -217,10 +217,10 @@ fn advance(s: &mut TurnScheduler, now: Instant, ms: u64) -> usize {
         let mut audio = request.reply(K::Audio);
         audio.payload.clone_from(&request.payload);
         audio.real_samples = request.real_samples;
-        s.reply(audio, done).expect("audio");
+        s.reply(&audio, done).expect("audio");
     }
     s.reply(
-        request.reply(if request.kind == K::Drain {
+        &request.reply(if request.kind == K::Drain {
             K::Drained
         } else {
             K::StepDone
@@ -238,7 +238,7 @@ fn scheduler_cap_includes_dispatched_samples() {
     let mut s = TurnScheduler::new(StepTier::default());
     s.submit(1, vec![1; 84000], now).expect("3500ms");
     let begin = s.next_action(now).expect("begin");
-    s.reply(begin.reply(K::Ready), now).expect("ready");
+    s.reply(&begin.reply(K::Ready), now).expect("ready");
     let step = s.next_action(now).expect("step");
     assert_eq!((step.flags, step.real_samples), (1, 5760));
     assert_eq!(
@@ -248,8 +248,9 @@ fn scheduler_cap_includes_dispatched_samples() {
     s.submit(2, vec![1; 5760], now).expect("neighbor");
     let cancel = s.next_action(now).expect("cancel");
     assert_eq!(cancel.kind, K::CancelTurn);
-    s.reply(step.reply(K::StepDone), now).expect("stale");
-    s.reply(cancel.reply(K::Cancelled), now).expect("cancelled");
+    s.reply(&step.reply(K::StepDone), now).expect("stale");
+    s.reply(&cancel.reply(K::Cancelled), now)
+        .expect("cancelled");
     assert_eq!(s.next_action(now).expect("neighbor").turn_gen, 2);
 }
 
@@ -321,56 +322,76 @@ fn scheduler_burst_traces_preserve_samples() {
     .expect("fixtures");
     assert_eq!(traces.len(), 9);
     for trace in traces {
-        let mut s = TurnScheduler::new(StepTier::default());
-        let delay = trace["step_delay_ms"].as_u64().expect("delay");
-        let start = Instant::now();
-        let mut next = 0;
-        let mut expected = Vec::new();
-        for turn in trace["turns"].as_array().expect("turns") {
-            let id = turn["turn_gen"].as_u64().expect("id");
-            for packet in turn["packets"].as_array().expect("packets") {
-                let at = packet["at_ms"].as_u64().expect("time");
-                while next + delay <= at && s.has_work() {
-                    advance(&mut s, start + Duration::from_millis(next), delay);
-                    next += delay;
+        for tier in [StepTier::LowLatency160, StepTier::Steady200] {
+            let mut s = TurnScheduler::new(tier);
+            let delay = trace["step_delay_ms"].as_u64().expect("delay");
+            let start = Instant::now();
+            let mut next = 0;
+            let mut expected = Vec::new();
+            for turn in trace["turns"].as_array().expect("turns") {
+                let id = turn["turn_gen"].as_u64().expect("id");
+                for packet in turn["packets"].as_array().expect("packets") {
+                    let at = packet["at_ms"].as_u64().expect("time");
+                    while next + delay <= at && s.has_work() {
+                        advance(&mut s, start + Duration::from_millis(next), delay);
+                        next += delay;
+                    }
+                    next = next.max(at);
+                    s.submit(
+                        id,
+                        vec![1; packet["samples"].as_u64().expect("samples") as usize],
+                        start + Duration::from_millis(at),
+                    )
+                    .expect("burst");
                 }
-                next = next.max(at);
-                s.submit(
-                    id,
-                    vec![1; packet["samples"].as_u64().expect("samples") as usize],
-                    start + Duration::from_millis(at),
-                )
-                .expect("burst");
+                s.finish(id);
+                expected.push((id, turn["input_samples"].as_u64().expect("size")));
             }
-            s.finish(id);
-            expected.push((id, turn["input_samples"].as_u64().expect("size")));
-        }
-        for _ in 0..100 {
-            if !s.has_work() {
-                break;
+            if tier == StepTier::LowLatency160 && trace["name"] == "gpu_contention" {
+                for i in 0..3 {
+                    advance(&mut s, start + Duration::from_millis(i * delay), delay);
+                }
+                assert!(matches!(
+                    s.events.back(),
+                    Some(VoiceStageEvent::TurnFaulted(
+                        1,
+                        TurnFault::SustainedOverload
+                    ))
+                ));
+                assert_eq!(
+                    s.next_action(start + Duration::from_millis(3 * delay))
+                        .expect("cancel")
+                        .kind,
+                    K::CancelTurn
+                );
+                continue;
             }
-            advance(&mut s, start + Duration::from_millis(next), delay);
-            next += delay;
-        }
-        for (id, n) in expected {
-            assert!(s
-                .events
-                .iter()
-                .any(|e| matches!(e,VoiceStageEvent::Drained(t) if *t==id)));
-            assert_eq!(
-                s.events
+            for _ in 0..100 {
+                if !s.has_work() {
+                    break;
+                }
+                advance(&mut s, start + Duration::from_millis(next), delay);
+                next += delay;
+            }
+            for (id, n) in expected {
+                assert!(s
+                    .events
                     .iter()
-                    .map(|e| match e {
-                        VoiceStageEvent::Audio(t, p) if *t == id => p.len() as u64,
-                        _ => 0,
-                    })
-                    .sum::<u64>(),
-                n
-            );
+                    .any(|e| matches!(e,VoiceStageEvent::Drained(t) if *t==id)));
+                assert_eq!(
+                    s.events
+                        .iter()
+                        .map(|e| match e {
+                            VoiceStageEvent::Audio(t, p) if *t == id => p.len() as u64,
+                            _ => 0,
+                        })
+                        .sum::<u64>(),
+                    n
+                );
+            }
         }
     }
 }
-
 /// [TC-RT-105] A slow warmup resets the streak and the total deadline is exclusive.
 #[test]
 fn warmup_deadline_requires_consecutive_fast_steps() {
@@ -387,5 +408,52 @@ fn warmup_deadline_requires_consecutive_fast_steps() {
         } else {
             assert!(result.expect("ready"));
         }
+    }
+}
+
+/// [TC-RT-115] Late input cannot recreate a completed or cancelled turn.
+#[test]
+fn scheduler_terminal_turns_reject_late_input() {
+    let now = Instant::now();
+    let mut s = TurnScheduler::new(StepTier::default());
+    s.submit(1, vec![0; 5760], now).expect("first");
+    s.submit(2, vec![0; 1], now).expect("second");
+    s.cancel_turn(1, now);
+    assert_eq!(s.submit(1, vec![1], now), Err(TurnFault::Closed));
+    s.finish(1);
+    s.finish(2);
+    assert_eq!(advance(&mut s, now, 1), 1);
+    assert_eq!(s.submit(2, vec![2], now), Err(TurnFault::Closed));
+    assert!(matches!(s.events.pop_front(),Some(VoiceStageEvent::Audio(2,pcm)) if pcm==[0]));
+    assert_eq!(s.events.len(), 1);
+    assert!(matches!(
+        s.events.front(),
+        Some(VoiceStageEvent::Drained(2))
+    ));
+}
+
+/// [TC-RT-116] Slow streak starts again after an exact tier step.
+#[test]
+fn scheduler_equal_duration_resets_slow_streak() {
+    let mut s = TurnScheduler::new(StepTier::default());
+    let start = Instant::now();
+    s.submit(1, vec![1; 84000], start).expect("submit");
+    for (i, ms) in [170, 170, 160, 170, 170, 170].into_iter().enumerate() {
+        let now = start + Duration::from_secs(i as u64);
+        let n = advance(&mut s, now, ms);
+        if i < 5 {
+            s.submit(1, vec![1; n], now + Duration::from_millis(ms))
+                .expect("healthy");
+        }
+        assert_eq!(
+            matches!(
+                s.events.back(),
+                Some(VoiceStageEvent::TurnFaulted(
+                    1,
+                    TurnFault::SustainedOverload
+                ))
+            ),
+            i == 5
+        );
     }
 }

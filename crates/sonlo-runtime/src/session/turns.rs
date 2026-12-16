@@ -13,7 +13,11 @@ impl<T: SessionTranslator> TurnSession<T> {
         stage: Option<&VoiceStage>,
     ) -> Self {
         Self {
-            voice: stage.map(|_| VoiceTurn::default()),
+            voice: stage
+                .filter(|s| !s.streaming())
+                .map(|_| VoiceTurn::default()),
+            tag: None,
+            voice_pending: stage.and_then(|s| s.reserve(turn_gen)),
             completion: None,
             timing,
             turn_gen,
@@ -45,6 +49,9 @@ impl<T: SessionTranslator> TurnSession<T> {
     pub(super) fn complete(&mut self, reason: &'static str, stage: Option<&VoiceStage>) {
         if self.completion.is_none() {
             self.completion = Some(reason);
+            if let Some(s) = stage.filter(|_| self.voice_pending.is_some()) {
+                s.finish(self.turn_gen);
+            }
             if let (Some(voice), Some(stage)) = (&mut self.voice, stage) {
                 let _ = voice.finish(stage);
             }
@@ -323,7 +330,11 @@ impl<T: SessionTranslator, F: FnMut(SessionEvent), I: Capture> Actor<T, F, I> {
 
                             if self.sm.safety_gate().output_mode() == OutputGateMode::Translated {
                                 if let Some(voice_stage) = &self.stage {
-                                    if let Some(voice) = &mut turn.voice {
+                                    if turn.voice_pending.is_some() {
+                                        if voice_stage.submit(tg, pcm_samples).is_err() {
+                                            turn.voice_pending = None;
+                                        }
+                                    } else if let Some(voice) = &mut turn.voice {
                                         let _ = voice.submit(voice_stage, pcm_samples);
                                     }
                                 } else {

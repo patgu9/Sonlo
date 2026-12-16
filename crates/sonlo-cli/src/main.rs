@@ -174,8 +174,17 @@ enum Commands {
     /// Full-chain interactive & signal-driven Push-to-Talk simulator (Spacebar / SIGUSR1 / SIGUSR2).
     #[command(name = "ptt")]
     Ptt {
+        /// Local reference recording for personal voice conversion.
+        #[arg(long, conflicts_with = "voice", value_name = "WAV")]
+        personal_voice_reference: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        xvc_runtime: Option<PathBuf>,
+        #[arg(long,default_value="160",value_parser=["160","200"])]
+        voice_step_ms: String,
+        #[arg(long)]
+        voice: Option<String>,
         #[command(flatten)]
-        translation: TranslationArgs,
+        translation: Box<TranslationArgs>,
         /// Live AI provider identifier ("gemini", "microsoft", "openai", "custom"; honors `SONLO_AI_PROVIDER`).
         #[arg(long)]
         provider: Option<String>,
@@ -330,6 +339,10 @@ async fn main() -> Result<()> {
         Commands::Devices => probes::run_devices()?,
         Commands::Providers { env_file } => probes::run_providers(env_file.as_ref())?,
         Commands::Ptt {
+            personal_voice_reference,
+            xvc_runtime,
+            voice_step_ms,
+            voice,
             translation,
             provider,
             endpoint_url,
@@ -374,7 +387,26 @@ async fn main() -> Result<()> {
                 advanced_ducking: !no_advanced_ducking,
             };
             let translation = translation.resolve(env_file.as_deref())?;
+            if personal_voice_reference.is_some()
+                && translation.pipeline != TranslationPipeline::LivePrompt
+            {
+                anyhow::bail!("--personal-voice-reference requires --pipeline live-prompt");
+            }
             Box::pin(ptt::run_ptt_simulation(ptt::PttCliOptions {
+                personal_voice_reference,
+                xvc_runtime,
+                tier: if voice_step_ms == "200" {
+                    sonlo_runtime::voice_stage::StepTier::Steady200
+                } else {
+                    sonlo_runtime::voice_stage::StepTier::LowLatency160
+                },
+                voice_name: voice
+                    .as_deref()
+                    .map(|name| {
+                        sonlo_ai::GeminiVoice::new(name)
+                            .ok_or_else(|| anyhow::anyhow!("invalid Gemini voice"))
+                    })
+                    .transpose()?,
                 pipeline: translation.pipeline,
                 system_prompt: translation.system_prompt,
                 terms_prompt: translation.terms_prompt,

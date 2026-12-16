@@ -59,9 +59,14 @@ async fn exercise(case: Case) {
         case != Case::LocalTimeout,
         case != Case::NoAudio,
         None,
-        (case == Case::PendingLanguage).then(|| setup.clone()),
+        None,
     )
     .await;
+    let url = if case == Case::PendingLanguage {
+        gate_prompt_setup(url, setup.clone()).await
+    } else {
+        url
+    };
     let mut config = mock_session_config(url, Some(1));
     config.pipeline = sonlo_ai::TranslationPipeline::LivePrompt;
     let path = std::env::temp_dir().join(format!("sonlo-voice-{}-{case:?}", std::process::id()));
@@ -227,4 +232,43 @@ async fn voice_stage_conflicts_fail_before_connect() {
             Err(sonlo_runtime::RuntimeError::Config(_))
         ));
     }
+}
+
+// The shared server checks LiveTranslate's translationConfig. LivePrompt carries the target in the instruction.
+async fn gate_prompt_setup(upstream: String, gate: std::sync::Arc<tokio::sync::Notify>) -> String {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{accept_async, connect_async};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("ws://{}/ws", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let gate = gate.clone();
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut client = accept_async(stream).await.expect("accept");
+                let Some(Ok(setup)) = client.next().await else {
+                    return;
+                };
+                let japanese = setup.to_text().expect("setup").contains("Japanese (ja)");
+                if japanese {
+                    gate.notified().await;
+                }
+                let (mut server, _) = connect_async(upstream).await.expect("connect");
+                server.send(setup).await.expect("forward");
+                loop {
+                    tokio::select! {
+                        Some(Ok(msg))=client.next()=>{
+                            if msg.is_text() && msg.to_text().expect("text").contains("realtimeInput"){assert!(japanese);}
+                            if server.send(msg).await.is_err(){break;}
+                        }
+                        Some(Ok(msg))=server.next()=>if client.send(msg).await.is_err(){break;},
+                        else=>break
+                    }
+                }
+            });
+        }
+    });
+    url
 }

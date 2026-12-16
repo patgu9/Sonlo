@@ -41,7 +41,16 @@ struct PersonalVoiceRecordingSheet: View {
         Text("录制我的音色").font(.headline)
         Text("请独自在安静的地方自然朗读。音色在本机加密保存，处理结束后删除原始录音。")
             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        if case .extracting = state.step {
+        if case .awaitingCatalog = state.step {
+            Text("音色已保存。请重新读取目录以继续对比。")
+            Text(SessionFailureMapper.chineseMessage(forSafeCode: state.catalogError ?? "profile_failed"))
+                .foregroundStyle(.red)
+            HStack {
+                cancel
+                Spacer()
+                Button("重新读取音色") { Task { await model.refreshProfiles() } }.disabled(model.voiceAudioBusy)
+            }
+        } else if case .extracting = state.step {
             ProgressView("正在本地提取音色特征…")
             cancel
         } else {

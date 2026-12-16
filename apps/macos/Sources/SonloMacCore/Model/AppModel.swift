@@ -697,6 +697,10 @@ public final class AppModel: CustomDebugStringConvertible {
             voiceFault("session_active", .sessionActive)
             return
         }
+        if case .converted(let id, _) = mode {
+            guard let draft = personalVoice.draft, draft.target.id == id,
+                  draft.editor == .compare || draft.editor == .new else { return }
+        }
         personalVoice.preview = mode
         switch mode {
         case .original(let sample):
@@ -709,7 +713,7 @@ public final class AppModel: CustomDebugStringConvertible {
                 voiceFault("invalid_sample", .previewFailed)
             }
         case .converted(let id, let sample):
-            let version = personalVoice.profiles.first { $0.id == id }?.formatVersion ?? personalVoiceProfileVersion ?? 1
+            guard let version = personalVoice.draft?.target.summary.formatVersion else { return }
             let step = personalVoiceTier.rawValue
             let taskID = "preview-\(UUID().uuidString.prefix(12))"
             personalVoicePlayer.playConverted(isSessionRunning: isSessionRunning, isPTTPressed: isPTTPressed) {
@@ -1367,6 +1371,7 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     public func stopSession() {
+        interaction = UUID()
         guard let session = activeSession else {
             resetSessionState()
             return
@@ -1385,6 +1390,8 @@ public final class AppModel: CustomDebugStringConvertible {
     public func handleHotkeyPressed() {
         interaction = UUID()
         if personalVoiceRecorder.isRecording || extractionID != nil { cancelPersonalVoiceRecording() }
+        if case .awaitingCatalog = personalVoice.step { cancelPersonalVoiceRecording() }
+        if case .extracting = personalVoice.step { cancelPersonalVoiceRecording() }
         stopAllVoicePreviews(reason: .ptt)
         if isPreparingVoice || (activeProfileID != nil && confirmedSession == nil) {
             hotkeyState = .awaitingRelease
@@ -1874,6 +1881,13 @@ extension AppModel {
                !snapshot.rows.contains(where: { $0.id == id && $0.summary.formatVersion == personalVoiceProfileVersion }) {
                 forgetProfile(id)
             }
+            if case .awaitingCatalog(let profile) = personalVoice.step, !voiceAudioBusy {
+                if let row = snapshot.rows.first(where: { $0.summary == profile }) {
+                    editVoice(row, as: .new)
+                } else {
+                    personalVoice.catalogError = "profile_failed"
+                }
+            }
         } catch {
             guard voiceRefreshID == token, !(error is CancellationError) else { return }
             personalVoice.catalogError = voiceCode(error, fallback: "profile_failed")
@@ -2048,7 +2062,7 @@ extension AppModel {
             guard token == interaction, !voiceAudioBusy else { return false }
             guard personalVoice.catalogError == nil,
                   let row = personalVoice.snapshot?.rows.first(where: { $0.summary == profile }) else {
-                personalVoice.step = .rejected(personalVoice.catalogError ?? "profile_failed")
+                personalVoice.step = .awaitingCatalog(profile)
                 return false
             }
             editVoice(row, as: .new)

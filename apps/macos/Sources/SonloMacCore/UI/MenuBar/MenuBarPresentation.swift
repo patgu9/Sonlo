@@ -210,7 +210,10 @@ public struct MenuBarPresentation: Equatable, Sendable, CustomDebugStringConvert
         guard let config = session.configuration else { return "当前：\(language) · 其他配置未知" }
         let input = config.inputDevice ?? "输入未知"
         let monitor = config.monitorSpeakers ? "监听开" : "监听关"
-        let voice = config.personalVoiceID.map { "我的音色 · " + model.profileName($0) } ?? (config.voice?.name ?? "默认音色")
+        let voice = config.personalVoiceID.map { id in
+            let step = config.personalVoiceStepMs.map { "\($0) ms" } ?? "档位未知"
+            return "我的音色 · " + model.profileName(id) + " · " + step
+        } ?? (config.voice?.name ?? "默认音色")
         return "当前：\(config.pipeline.title) · \(language) · \(input) · \(monitor) · \(voice)" + (model.showNextVoice ? " · 下次启动：" + model.nextVoiceTitle : "")
     }
 

@@ -95,5 +95,6 @@ struct ComparisonDraft: CustomDebugStringConvertible {
     var debugDescription: String { "ComparisonDraft(<redacted>)" }
 }
 enum RecordingStep {
-    case consent, capturing(String), extracting(String), comparing, submitting, rejected(String)
+    case consent, capturing(String), extracting(String), awaitingCatalog(PersonalVoiceProfileSummary)
+    case comparing, submitting, rejected(String)
 }

@@ -956,3 +956,51 @@ impl StreamingVirtualMicPipeline {
     }
     pub fn cancel_tagged_turn(&self, _tag: PlaybackTag) {}
 }
+
+/// [TC-AUD-107]
+#[test]
+fn tagged_sink_cancel_preserves_other_resampler_tail() {
+    let pipeline = StreamingVirtualMicPipeline::start(
+        &crate::manifest::load_device_manifest().expect("manifest"),
+        false,
+        true,
+    )
+    .expect("sink");
+    let [a, b, c] = [0, 1, 2].map(|id| pipeline.register_playback_turn(id));
+    let count = || pipeline.stats().pushed_output_samples;
+    assert_eq!(
+        pipeline.push_turn_pcm24k_observed(a, &[500; 239], None),
+        PushOutcome::Accepted
+    );
+    assert_eq!(
+        pipeline.finish_tagged_turn_observed(a, 0, None),
+        PushOutcome::Accepted
+    );
+    let baseline = count();
+    assert!(baseline > 0);
+    assert_eq!(
+        pipeline.push_turn_pcm24k_observed(b, &[700; 239], None),
+        PushOutcome::Accepted
+    );
+    pipeline.cancel_tagged_turn(b);
+    assert_eq!(
+        pipeline.finish_tagged_turn_observed(b, 10, None),
+        PushOutcome::Stale
+    );
+    assert_eq!(
+        pipeline.push_turn_pcm24k_observed(c, &[500; 239], None),
+        PushOutcome::Accepted
+    );
+    assert_eq!(count(), baseline);
+    pipeline.cancel_tagged_turn(a);
+    assert_eq!(
+        pipeline.finish_tagged_turn_observed(c, 0, None),
+        PushOutcome::Accepted
+    );
+    assert_eq!(count(), baseline * 2);
+    pipeline.flush_barge_in();
+    assert_eq!(
+        pipeline.push_turn_pcm24k_observed(c, &[500; 240], None),
+        PushOutcome::Stale
+    );
+}

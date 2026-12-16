@@ -649,3 +649,23 @@ impl OrderedTurnAudioQueue {
         QueuePushResult::Ignored
     }
 }
+
+/// [TC-AUD-106]
+#[test]
+fn tagged_follower_returns_entire_overflow_chunk() {
+    use QueuePushResult::{Buffered, Full, Ignored, Ready};
+    let mut q = OrderedTurnAudioQueue::with_max_buffered_samples_per_turn(3);
+    assert_eq!(q.try_push_audio(0, vec![1]), Ready(vec![vec![1]]));
+    assert_eq!(q.try_push_audio(1, vec![2]), Buffered);
+    assert_eq!(q.try_push_audio(1, vec![3, 4, 5]), Full(vec![3, 4, 5]));
+    assert_eq!(q.try_push_audio(1, vec![3, 4]), Buffered);
+    assert_eq!(q.try_push_audio(1, vec![5]), Full(vec![5]));
+    assert_eq!(q.try_push_audio(1, vec![]), Ignored);
+    q.mark_turn_complete(1);
+    assert_eq!(q.try_push_audio(1, vec![6]), Ignored);
+    assert_eq!(
+        q.mark_turn_complete(0),
+        vec![(1, vec![vec![2], vec![3, 4]])]
+    );
+    assert_eq!(q.try_push_audio(0, vec![7]), Ignored);
+}

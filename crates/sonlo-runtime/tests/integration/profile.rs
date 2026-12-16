@@ -895,3 +895,85 @@ fn catalog_crash_images_recover_twice() {
         }
     }
 }
+
+/// [TC-RT-206] A recording and a past ordinary session are not profile artifacts.
+#[test]
+fn catalog_first_recording_distinguishes_prior_storage() {
+    let root=TempDirGuard::new();
+    let store=ProfileStore::new(root.0.clone());
+    drop(OperationLease::acquire_session(&root.0.join("leases"),None).unwrap());
+    let guard=TempRecordingGuard::new(&root.0.join("tasks"),"record").unwrap();
+    fs::write(guard.path(),b"wav").unwrap();
+    assert!(store.probe().unwrap().can_create_key);
+    fs::write(root.0.join("index.json"),b"[]").unwrap();
+    assert!(!store.probe().unwrap().can_create_key);
+    let orphan=root.0.join(format!("{}.svp",ProfileId::generate().unwrap()));
+    fs::write(&orphan,b"SVP1").unwrap();
+    let key=ProfileKey::from_bytes([3;32]);
+    assert!(store.probe().is_err());
+    assert!(store.save_named(&[0;32],1,b"x",&key,&CommitGate::default()).is_err());
+    assert_eq!(fs::read(&orphan).unwrap(),b"SVP1");
+    assert!(!root.0.join("names.svpn").exists());
+}
+
+/// [TC-RT-207] Plaintext is not available through a name's debug output.
+#[test]
+fn catalog_name_debug_redacts_value() {
+    let root=TempDirGuard::new();
+    let store=ProfileStore::new(root.0.clone());
+    let key=ProfileKey::from_bytes([3;32]);
+    let row=store.save_named(&[0;32],1,b"x",&key,&CommitGate::default()).unwrap();
+    let revision=store.catalog(&key).unwrap().revision;
+    let name=store.rename(row.summary.id.parse().unwrap(),revision,"隐私测试",&key).unwrap().display_name;
+    assert_eq!(name.as_str(),"隐私测试");
+    assert!(!format!("{name:?}").contains("隐私测试"));
+}
+
+/// [TC-RT-208] Legacy deletion also uses the session lease and cannot follow redirected leases.
+#[test]
+fn profile_legacy_delete_protects_active_identity() {
+    let root=TempDirGuard::new();
+    let store=ProfileStore::new(root.0.clone());
+    let key=ProfileKey::from_bytes([3;32]);
+    let p=store.save(&[0;32],1,b"x",&key).unwrap();
+    let leases=root.0.join("leases");
+    let session=OperationLease::acquire_session(&leases,Some(p.id)).unwrap();
+    assert!(matches!(store.delete(p.id),Err(ProfileError::SessionActive)));
+    drop(session);
+    #[cfg(unix)] {
+        let marker=leases.join("session.lease");
+        let outside=root.0.join("outside");
+        fs::write(&outside,br#"{"pid":2147483647,"profile_id":null}"#).unwrap();
+        std::os::unix::fs::symlink(&outside,&marker).unwrap();
+        assert!(store.delete(p.id).is_err());
+        assert!(marker.is_symlink());
+        fs::remove_file(marker).unwrap();
+    }
+    store.delete(p.id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+}
+
+/// [TC-RT-209] A damaged legacy store cannot be initialized under a replacement key.
+#[test]
+fn catalog_orphan_feature_prevents_initialization() {
+    let root=TempDirGuard::new();
+    let store=ProfileStore::new(root.0.clone());
+    let key=ProfileKey::from_bytes([9;32]);
+    store.save(&[0;32],1,b"x",&key).unwrap();
+    fs::write(root.0.join("index.json"),b"[]").unwrap();
+    assert!(store.save_named(&[0;32],1,b"x",&ProfileKey::from_bytes([0;32]),&CommitGate::default()).is_err());
+    assert!(!root.0.join("names.svpn").exists());
+}
+
+/// [TC-RT-210] Redirected lease files cannot be mistaken for dead owners.
+#[cfg(unix)]
+#[test]
+fn profile_lease_symlink_blocks_delete() {
+    let root=TempDirGuard::new();
+    let leases=root.0.join("leases");
+    fs::create_dir(&leases).unwrap();
+    let outside=root.0.join("outside");
+    fs::write(&outside,br#"{"pid":2147483647,"profile_id":null}"#).unwrap();
+    std::os::unix::fs::symlink(&outside,leases.join("session.lease")).unwrap();
+    assert!(OperationLease::acquire_delete(&leases,ProfileId::generate().unwrap()).is_err());
+}

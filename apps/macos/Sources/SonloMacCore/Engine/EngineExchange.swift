@@ -8,7 +8,7 @@ struct EngineExchange {
     }
 
     private enum Phase { case hello, querying, starting, preparingVoice, awaitingResult, running, closing, finished }
-    private enum Expected { case hello, devices, started, ok, profiles, runtime, terminalOK, accepted }
+    private enum Expected { case hello, devices, started, ok, profiles, catalog, runtime, terminalOK, accepted }
     private let personalSession: Bool
     private let taskID: String?
     private var resultDeadline: TimeInterval?
@@ -80,6 +80,8 @@ struct EngineExchange {
                     phase = .starting
                     expected = .started
                 case .devices: expected = .devices
+                case .catalog: expected = .catalog
+                case .renameVoice, .deleteNamed: expected = .terminalOK
                 case .personalVoiceList: expected = .profiles
                 case .personalVoiceCheck: expected = .runtime
                 case .personalVoiceDelete, .personalVoiceCancel: expected = .terminalOK
@@ -87,6 +89,7 @@ struct EngineExchange {
                 default: return fail()
                 }
                 return issue(command, expecting: expected, now: now)
+            case let (.catalog, .catalog(page)): return complete(.catalog(page))
             case let (.profiles, .personalVoices(profiles)): return complete(.personalVoices(profiles))
             case let (.runtime, .personalVoiceRuntime(status)): return complete(.personalVoiceRuntime(status))
             case (.terminalOK, .ok): return complete(.ok)
@@ -205,6 +208,11 @@ extension EngineCommand {
 
     var requirements: Set<String> {
         if self == .devices { return ["devices"] }
+        switch self {
+        case .catalog, .renameVoice, .deleteNamed, .personalVoiceExtract, .personalVoicePreview:
+            return ["personal_voice", "personal_voice_names_v1"]
+        default: break
+        }
         if isPersonalSession { return ["session", "pipeline:live-prompt", "personal_voice"] }
         guard case let .start(_, _, _, _, _, pipeline, backup, voice, _, _) = self else { return ["personal_voice"] }
         var required: Set<String> = ["session", "pipeline:\((pipeline ?? .livePrompt).rawValue)"]
@@ -221,6 +229,7 @@ enum EngineFrame {
     enum Reply {
         case hello(Int, Set<String>)
         case devices(FfiDeviceSnapshot)
+        case catalog(VoiceCatalogPage)
         case personalVoices([PersonalVoiceProfileSummary])
         case personalVoiceRuntime(PersonalVoiceRuntimeStatus)
         case accepted(String)
@@ -240,6 +249,7 @@ enum EngineFrame {
         var data = Data("{\"id\":\(id),\"req\":".utf8)
         data.append(try EngineProtocolCodec.encodeLine(command).dropLast())
         data.append(contentsOf: "}\n".utf8)
+        guard data.count <= 65_537 else { throw EngineTransportError.personalVoiceFailed(code: "name_too_long") }
         return data
     }
 
@@ -296,6 +306,7 @@ enum EngineFrame {
                 "excessive_noise", "insufficient_speech", "overlapping_speakers", "no_clean_segment",
                 "runtime_unavailable", "invalid_manifest", "incompatible_runtime", "invalid_runtime_path",
                 "invalid_interpreter", "size_mismatch", "checksum_mismatch", "profile_failed", "invalid_recording",
+                "profile_key_required", "catalog_changed", "catalog_unreadable", "cleanup_pending", "name_empty", "name_duplicate",
                 "invalid_sample", "invalid_key", "preview_failed", "lease_failed", "worker_failed", "timeout",
                 "cancelled", "step_timeout", "buffer_overflow", "sustained_overload", "invalid_wav",
             ].contains(code) else { throw invalid }
@@ -307,6 +318,9 @@ enum EngineFrame {
         }
         guard let payload = value as? [String: Any] else { throw invalid }
         switch tag {
+        case "personal_voice_catalog":
+            return .reply(id, .catalog(try decoder.decode(VoiceCatalogPage.self,
+                from: JSONSerialization.data(withJSONObject: payload))))
         case "personal_voice_runtime":
             let status = try decoder.decode(PersonalVoiceRuntimeStatus.self, from: JSONSerialization.data(withJSONObject: payload))
             return .reply(id, .personalVoiceRuntime(status))

@@ -28,6 +28,20 @@ public enum SessionFailureMapper {
             return "未能提取到连续 10 秒清晰片段，请在安静环境中重新录制。"
         case _ where voiceRuntimeCodes.contains(code):
             return "本地 X-VC 运行时未就绪或校验未通过，请检查本地安装目录后重试，或改用默认音色。"
+        case "profile_key_required":
+            return "请解锁钥匙串后重试。"
+        case "name_empty":
+            return "请输入音色名称。"
+        case "name_duplicate":
+            return "已有同名个人音色，请换一个名称。"
+        case "name_too_long":
+            return "名称超出传输上限，请缩短名称。"
+        case "catalog_changed":
+            return "音色已被修改，请核对当前名称后再次确认。"
+        case "catalog_unreadable":
+            return "无法读取个人音色，请恢复完整的音色目录后重试。"
+        case "cleanup_pending":
+            return "音色已移除，仍有文件待清理，请重新读取目录。"
         case "profile_failed":
             return "无法读写个人音色，请检查本地文件权限后重试。"
         case "invalid_recording", "invalid_wav", "recording_rejected":

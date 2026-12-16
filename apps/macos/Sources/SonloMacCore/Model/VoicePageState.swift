@@ -70,7 +70,7 @@ final class VoicePageState {
             return
         }
         model.stopAllVoicePreviews(reason: .voiceSwitch)
-        localLoad = Task { [weak model] in await model?.refreshPersonalVoice() }
+        localLoad = Task { [weak model] in await model?.refreshProfiles() }
         guard model.hasAPIKey, model.defaultModel != nil else {
             state = .needsSetup
             return
@@ -101,14 +101,14 @@ final class VoicePageState {
     }
 
     func toggle(_ voice: GeminiVoice, model: AppModel) {
-        guard windowVisible, model.selectedSection == .voice, !model.isPTTPressed else { return }
+        guard windowVisible, model.selectedSection == .voice, !model.voiceChangesBlocked else { return }
         if preview.active == voice {
             stop()
             return
         }
         model.stopAllVoicePreviews(reason: .voiceSwitch)
         playback = Task { [weak model, preview] in
-            guard !Task.isCancelled, let model, !model.isPTTPressed else { return }
+            guard !Task.isCancelled, let model, !model.voiceChangesBlocked else { return }
             await preview.toggle(voice)
         }
     }

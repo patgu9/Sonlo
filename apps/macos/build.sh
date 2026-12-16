@@ -89,7 +89,7 @@ for language in ("en", "ja", "zh"):
         sys.exit(f"Missing or invalid voice sample: {sample.name}")
 for path in contents.rglob("*"):
     name = path.name.lower()
-    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".svp")) or name in ("recording.wav", "python3"):
+    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".svp", ".svpn", ".intent", ".txn")) or name in ("recording.wav", "python3", "voice-profiles", "names.initialized", ".profile-stage"):
         sys.exit(f"Forbidden bundled voice asset: {path.name}")
 
 signal.signal(signal.SIGALRM, timeout)
@@ -100,7 +100,7 @@ with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PI
         capabilities = hello["capabilities"]
         if type(hello["version"]) is not int or hello["version"] != 1:
             raise ValueError
-        if not isinstance(capabilities, list) or not {"devices", "personal_voice"}.issubset(capabilities):
+        if not isinstance(capabilities, list) or not {"devices", "personal_voice", "personal_voice_names_v1"}.issubset(capabilities):
             raise ValueError
         devices = query(helper, 2, {"cmd": "devices"}, "devices", 10)
         if not isinstance(devices, dict) or devices.get("platform") != "mac_os":

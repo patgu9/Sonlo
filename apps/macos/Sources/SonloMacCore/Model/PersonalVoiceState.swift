@@ -64,7 +64,37 @@ public enum PersonalVoicePreviewMode: Equatable, Sendable {
 public final class PersonalVoiceState {
     public var status: PersonalVoiceStatus = .idle
     public var profiles: [PersonalVoiceProfileSummary] = []
+    var snapshot: VoiceCatalogSnapshot?
+    var draft: ComparisonDraft?
+    var step: RecordingStep?
+    var editorError: String?
+    var catalogError: String?
+    var runtimeFault: PersonalVoiceFault?
+    var focusID: String?
     public var preview: PersonalVoicePreviewMode?
     public var runtime: PersonalVoiceRuntimeStatus?
     public init() {}
+}
+
+struct VoiceCatalogSnapshot: Sendable, CustomDebugStringConvertible {
+    let revision: String
+    let rows: [NamedVoice]
+    let canCreateKey: Bool
+    var debugDescription: String { "VoiceCatalogSnapshot(<redacted>)" }
+}
+
+enum VoiceIntent { case record, compare(NamedVoice), use(NamedVoice), recheck }
+enum SaveChoice { case saveOnly, use }
+enum VoiceEditor { case new, compare, rename, delete }
+struct ComparisonDraft: CustomDebugStringConvertible {
+    let target: NamedVoice
+    let editor: VoiceEditor
+    var expected: String
+    var input: String
+    var sample = PersonalVoicePreviewSample.en
+    var debugDescription: String { "ComparisonDraft(<redacted>)" }
+}
+enum RecordingStep {
+    case consent, capturing(String), extracting(String), awaitingCatalog(PersonalVoiceProfileSummary)
+    case comparing, submitting, rejected(String)
 }

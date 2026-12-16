@@ -58,9 +58,9 @@ struct PackagingSmokeTests {
         }
         try expectRequest(["id": 1, "req": ["cmd": "hello", "version": 1]])
         #if LEGACY
-        print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices"]}}}"#)
-        #else
         print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","personal_voice"]}}}"#)
+        #else
+        print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","personal_voice","personal_voice_names_v1"]}}}"#)
         #endif
         fflush(stdout)
         try expectRequest(["id": 2, "req": ["cmd": "devices"]])
@@ -153,7 +153,7 @@ struct PackagingSmokeTests {
         try Self.runProcess("/usr/bin/env", arguments: ["bash", Self.buildScriptURL.path, "--smoke-only", bundleURL.path])
     }
 
-    @Test(arguments: ["en.wav", "ja.wav", "zh.wav", "legacy", "model.safetensors", "worker.py", "recording.wav", "python3"])
+    @Test(arguments: ["en.wav", "ja.wav", "zh.wav", "legacy", ".intent", ".profile-stage", "names.svpn", "names.initialized", "voice-profiles", "model.safetensors", "worker.py", "recording.wav", "python3"])
     func smokeRejectsMissingSamplesLegacyEngineAndPrivateAssets(_ defect: String) throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

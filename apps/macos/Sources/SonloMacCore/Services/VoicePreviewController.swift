@@ -6,6 +6,8 @@ final class VoicePreviewController {
     typealias Play = @MainActor (Data, @escaping @MainActor (Bool) -> Void) throws -> () -> Void
     private(set) var active: GeminiVoice?
     private(set) var failed = false
+    private let coordinator: PreviewPlaybackCoordinator
+    private let owner = UUID()
     private let request: VoiceRequest
     private let play: Play
     private var generation = UUID()
@@ -14,6 +16,7 @@ final class VoicePreviewController {
 
     init(request: @escaping VoiceRequest = VoiceDownload.fetch, play: @escaping Play = SamplePlayer.start,
          coordinator: PreviewPlaybackCoordinator = .shared) {
+        self.coordinator = coordinator
         self.request = request
         self.play = play
     }
@@ -24,6 +27,7 @@ final class VoicePreviewController {
         guard !wasActive, !Task.isCancelled,
               let url = URL(string: "https://www.gstatic.com/aistudio/voices/samples/\(voice.name).wav")
         else { return }
+        coordinator.claim(owner) { [weak self] in self?.stop() }
         active = voice
         let current = generation
         let task = Task { [request] in try await request(URLRequest(url: url)) }
@@ -45,6 +49,7 @@ final class VoicePreviewController {
     }
 
     func stop() {
+        coordinator.release(owner)
         generation = UUID()
         download?.cancel()
         download = nil

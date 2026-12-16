@@ -228,6 +228,8 @@ extension EngineExchangeTests {
             let action = exchange.control(control, now: 2)
             if control == .lock || control == .stop {
                 #expect(action == [.send(3, control)])
+                let late = exchange.receive(early, now: 3)
+                #expect(late.isEmpty)
             } else {
                 #expect(action.isEmpty)
                 let ready = exchange.receive(early, now: 3)
@@ -276,5 +278,35 @@ extension EngineExchangeTests {
             let actions = try exchange.receive(VoiceFixture.line(name == "busy" ? name : name + "_reply", id: 2), now: 2)
             #expect(actions == [.message(message)])
         }
+    }
+}
+
+extension EngineExchangeTests {
+    /// [TC-MAC-711]
+    @Test func personalVoice_failedPreparation_ignoresLateReady() throws {
+        for terminal in [try VoiceFixture.line("failed"), Data(#"{"SessionStopped":{"turns_completed":0}}"#.utf8)] {
+            var exchange = EngineExchange(command: VoiceFixture.commands[0].1, now: 0)
+            _ = try exchange.receive(VoiceFixture.line("compatible"), now: 1)
+            _ = try exchange.receive(VoiceFixture.line("started"), now: 2)
+            let finished = exchange.receive(terminal, now: 3)
+            #expect(try finished == [.message(EngineProtocolCodec.decodeLine(terminal))])
+            let ready = exchange.receive(early, now: 4)
+            let down = exchange.control(.down, now: 5)
+            #expect(ready.isEmpty && down.isEmpty)
+        }
+    }
+
+    /// [TC-MAC-712]
+    @Test func personalVoice_acceptedTask_enforcesDeadlineAndIdentity() throws {
+        var exchange = EngineExchange(command: VoiceFixture.commands[3].1, now: 0)
+        _ = try exchange.receive(VoiceFixture.line("compatible"), now: 1)
+        var mismatch = exchange
+        let wrong = try mismatch.receive(VoiceFixture.line("preview_reply", id: 2), now: 2)
+        #expect(wrong == [invalid])
+        _ = try exchange.receive(VoiceFixture.line("extract_reply", id: 2), now: 2)
+        let expired = exchange.expire(now: 37)
+        let late = try exchange.receive(VoiceFixture.line("record_result"), now: 38)
+        #expect(expired == [timeout])
+        #expect(late.isEmpty)
     }
 }

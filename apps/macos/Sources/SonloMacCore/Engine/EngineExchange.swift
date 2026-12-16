@@ -7,8 +7,12 @@ struct EngineExchange {
         case cancel
     }
 
-    private enum Phase { case hello, devices, starting, running, closing, finished }
-    private enum Expected { case hello, devices, started, ok }
+    private enum Phase { case hello, querying, starting, preparingVoice, awaitingResult, running, closing, finished }
+    private enum Expected { case hello, devices, started, ok, profiles, runtime, terminalOK, accepted }
+    private let personalSession: Bool
+    private let taskID: String?
+    private var resultDeadline: TimeInterval?
+    var finished: Bool { phase == .finished }
     private var phase = Phase.hello
     private var initial: EngineCommand?
     private var pending: [UInt64: (kind: Expected, deadline: TimeInterval)]
@@ -19,9 +23,11 @@ struct EngineExchange {
     private(set) var started = false
     private var stopped = false
 
-    var deadline: TimeInterval? { pending.values.map(\.deadline).min() }
+    var deadline: TimeInterval? { (pending.values.map(\.deadline) + [resultDeadline].compactMap { $0 }).min() }
 
     init(command: EngineCommand, now: TimeInterval) {
+        personalSession = command.isPersonalSession
+        taskID = command.voiceTaskID
         initial = command
         pending = [1: (.hello, now + 3)]
     }
@@ -35,11 +41,21 @@ struct EngineExchange {
             return fail(code == "invalid_command" && phase == .hello ? "engine_incompatible" :
                 code == "engine_init_failed" ? code : "engine_protocol_error")
         case let .event(event):
+            if personalSession && phase == .closing {
+                switch event {
+                case .preparingVoice, .sessionReady, .voicePreparationFailed: return []
+                default: break
+                }
+            }
+            if case let .personalVoiceTaskResult(result) = event {
+                guard phase == .awaitingResult, result.taskID == taskID else { return [] }
+                return complete(.event(event))
+            }
             if case .sessionStopped = event, phase == .starting || phase == .running {
                 stopped = true
             }
             let action = Action.message(.event(event))
-            if started { return [action] }
+            if started { return deliver(action) }
             if phase == .starting {
                 earlyBytes += line.count
                 guard early.count < 256, earlyBytes <= EngineFrame.maxBytes else { return fail() }
@@ -56,16 +72,39 @@ struct EngineExchange {
                     return fail("engine_incompatible")
                 }
                 initial = nil
-                phase = command == .devices ? .devices : .starting
-                return issue(command, expecting: phase == .devices ? .devices : .started, now: now)
+                phase = .querying
+                let expected: Expected
+                switch command {
+                case let .start(_, _, _, _, _, pipeline, _, _, _, _):
+                    guard !personalSession || pipeline == .livePrompt else { return fail("invalid_config") }
+                    phase = .starting
+                    expected = .started
+                case .devices: expected = .devices
+                case .personalVoiceList: expected = .profiles
+                case .personalVoiceCheck: expected = .runtime
+                case .personalVoiceDelete, .personalVoiceCancel: expected = .terminalOK
+                case .personalVoiceExtract, .personalVoicePreview: expected = .accepted
+                default: return fail()
+                }
+                return issue(command, expecting: expected, now: now)
+            case let (.profiles, .personalVoices(profiles)): return complete(.personalVoices(profiles))
+            case let (.runtime, .personalVoiceRuntime(status)): return complete(.personalVoiceRuntime(status))
+            case (.terminalOK, .ok): return complete(.ok)
+            case let (.accepted, .accepted(id)) where id == taskID:
+                phase = .awaitingResult
+                resultDeadline = now + 35
+                return []
             case let (.devices, .devices(snapshot)):
                 phase = .finished
                 return [.message(.devices(snapshot))]
             case (.started, .started):
-                phase = .running
+                phase = personalSession ? .preparingVoice : .running
                 started = true
-                let events = early
+                if personalSession { held = nil }
+                let buffered = early
                 early.removeAll()
+                var events: [Action] = []
+                for event in buffered where !finished { events += deliver(event) }
                 guard let held, !stopped else { return events }
                 return events + issue(held, expecting: .ok, now: now)
             case (.ok, .ok):
@@ -74,6 +113,24 @@ struct EngineExchange {
                 return fail()
             }
         }
+    }
+
+    private mutating func deliver(_ action: Action) -> [Action] {
+        if phase == .preparingVoice, case let .message(.event(event)) = action {
+            switch event {
+            case .sessionReady: phase = .running
+            case .voicePreparationFailed, .sessionStopped: return complete(.event(event))
+            default: break
+            }
+        }
+        return [action]
+    }
+
+    private mutating func complete(_ message: EngineIncomingMessage) -> [Action] {
+        phase = .finished
+        pending.removeAll()
+        resultDeadline = nil
+        return [.message(message)]
     }
 
     mutating func control(_ command: EngineCommand, now: TimeInterval) -> [Action] {
@@ -90,6 +147,11 @@ struct EngineExchange {
             return issue(command, expecting: .ok, now: now)
         }
         if let failure = expire(now: now).first { return [failure] }
+        if case let .personalVoiceCancel(id) = command {
+            guard id == taskID, phase == .awaitingResult || phase == .querying else { return [] }
+            return issue(command, expecting: .ok, now: now)
+        }
+        if personalSession && phase != .running { return [] }
         switch command {
         case .down, .timedDown: held = command
         case .up: held = nil
@@ -106,7 +168,7 @@ struct EngineExchange {
 
     mutating func eof(now: TimeInterval) -> [Action] {
         if let failure = expire(now: now).first { return [failure] }
-        if !pending.isEmpty || (phase == .running && !stopped) { return fail() }
+        if !pending.isEmpty || phase == .preparingVoice || phase == .awaitingResult || (phase == .running && !stopped) { return fail() }
         phase = .finished
         return []
     }
@@ -119,6 +181,7 @@ struct EngineExchange {
     }
 
     private mutating func fail(_ code: String = "engine_protocol_error") -> [Action] {
+        resultDeadline = nil
         phase = .finished
         pending.removeAll()
         initial = nil
@@ -127,9 +190,23 @@ struct EngineExchange {
     }
 }
 
-private extension EngineCommand {
+extension EngineCommand {
+    var voiceTaskID: String? {
+        switch self {
+        case let .personalVoiceExtract(id, _, _, _, _), let .personalVoicePreview(id, _, _, _, _, _, _, _, _): id
+        default: nil
+        }
+    }
+
+    var isPersonalSession: Bool {
+        if case .start(_, _, _, _, _, _, _, _, _, .some) = self { return true }
+        return false
+    }
+
     var requirements: Set<String> {
-        guard case let .start(_, _, _, _, _, pipeline, backup, voice, _, _) = self else { return ["devices"] }
+        if self == .devices { return ["devices"] }
+        if isPersonalSession { return ["session", "pipeline:live-prompt", "personal_voice"] }
+        guard case let .start(_, _, _, _, _, pipeline, backup, voice, _, _) = self else { return ["personal_voice"] }
         var required: Set<String> = ["session", "pipeline:\((pipeline ?? .livePrompt).rawValue)"]
         if let backup { required.insert("pipeline:\(backup.rawValue)") }
         if voice != nil { required.insert("voice_name") }
@@ -144,6 +221,9 @@ enum EngineFrame {
     enum Reply {
         case hello(Int, Set<String>)
         case devices(FfiDeviceSnapshot)
+        case personalVoices([PersonalVoiceProfileSummary])
+        case personalVoiceRuntime(PersonalVoiceRuntimeStatus)
+        case accepted(String)
         case started
         case ok
         case failure(String)
@@ -212,11 +292,27 @@ enum EngineFrame {
             guard let code = value as? String, [
                 "already_running", "not_running", "invalid_config", "runtime_error", "audio_error",
                 "engine_incompatible", "engine_init_failed", "invalid_command",
+                "session_active", "consent_required", "too_short", "too_long", "clipping_detected",
+                "excessive_noise", "insufficient_speech", "overlapping_speakers", "no_clean_segment",
+                "runtime_unavailable", "invalid_manifest", "incompatible_runtime", "invalid_runtime_path",
+                "invalid_interpreter", "size_mismatch", "checksum_mismatch", "profile_failed", "invalid_recording",
+                "invalid_sample", "invalid_key", "preview_failed", "lease_failed", "worker_failed", "timeout",
+                "cancelled", "step_timeout", "buffer_overflow", "sustained_overload", "invalid_wav",
             ].contains(code) else { throw invalid }
             return .reply(id, .failure(code))
         }
+        if tag == "personal_voices", let list = value as? [Any] {
+            let profiles = try decoder.decode([PersonalVoiceProfileSummary].self, from: JSONSerialization.data(withJSONObject: list))
+            return .reply(id, .personalVoices(profiles))
+        }
         guard let payload = value as? [String: Any] else { throw invalid }
         switch tag {
+        case "personal_voice_runtime":
+            let status = try decoder.decode(PersonalVoiceRuntimeStatus.self, from: JSONSerialization.data(withJSONObject: payload))
+            return .reply(id, .personalVoiceRuntime(status))
+        case "accepted" where payload.count == 1:
+            guard let task = payload["task_id"] as? String else { throw invalid }
+            return .reply(id, .accepted(task))
         case "ok" where payload.isEmpty: return .reply(id, .ok)
         case "started" where payload.isEmpty: return .reply(id, .started)
         case "hello" where payload.count == 2:

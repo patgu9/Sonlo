@@ -33,6 +33,7 @@ private final class Output: AudioSamplePlaying {
 @MainActor
 private final class Capture: PersonalVoiceAudioCapturing {
     var started = false
+    var isRecording: Bool { started }
     var seconds = 20.0
     var duration: Double { seconds }
     func start(at url: URL) throws {
@@ -147,5 +148,52 @@ struct PhysicalPreviewTests {
         #expect(stopped)
         #expect(gemini.active == nil)
         player.stop()
+    }
+}
+
+extension PhysicalPreviewTests {
+    /// [TC-MAC-714]
+    @Test func recorder_limitAndRelease_cleanTaskDirectory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let capture = Capture()
+        capture.seconds = 30
+        let directory = root.appendingPathComponent("tasks/record")
+        do {
+            let recorder = PersonalVoiceRecorder(profileRoot: root, capture: capture)
+            #expect(throws: (any Error).self) { try recorder.start(taskID: "../bad", consentConfirmed: true) }
+            try recorder.start(taskID: "record", consentConfirmed: true)
+            recorder.updateDuration()
+            #expect(!recorder.isRecording && !capture.started)
+            #expect(recorder.duration == 30)
+            #expect(FileManager.default.fileExists(atPath: directory.path))
+        }
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        capture.seconds = 30.1
+        let recorder = PersonalVoiceRecorder(profileRoot: root, capture: capture)
+        try recorder.start(taskID: "record", consentConfirmed: true)
+        recorder.updateDuration()
+        #expect(recorder.errorCode == "too_long")
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    /// [TC-MAC-715]
+    @Test func preview_cancelledGeneration_discardsLateFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("tasks/test")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("preview.wav")
+        try Data([1]).write(to: file)
+        let output = Output()
+        let player = PhysicalPreviewPlayer(routeChecker: Route(), player: output, coordinator: PreviewPlaybackCoordinator())
+        player.playConverted(isSessionRunning: false, isPTTPressed: false) { file }
+        player.stop()
+        for _ in 0..<100 {
+            if !FileManager.default.fileExists(atPath: file.path) { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        #expect(output.destinations.isEmpty)
     }
 }

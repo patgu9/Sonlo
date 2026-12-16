@@ -1014,34 +1014,41 @@ fn check_index_omission(case: &str) {
     let root = TempDirGuard::new();
     let store = ProfileStore::new(root.0.clone());
     let key = ProfileKey::from_bytes([3; 32]);
-    let a = store.save(&[1; 32], 1, b"a", &key).unwrap();
-    let b = store.save(&[1; 32], 1, b"b", &key).unwrap();
-    let rev = store.catalog(&key).unwrap().revision;
-    store.rename(a.id, rev, "work", &key).unwrap();
+    let a = store.save(&[1; 32], 1, b"a", &key).expect("save A");
+    let b = store.save(&[1; 32], 1, b"b", &key).expect("save B");
+    let rev = store.catalog(&key).expect("initial catalog").revision;
+    store.rename(a.id, rev, "work", &key).expect("rename A");
     let index = root.0.join("index.json");
-    let full = fs::read(&index).unwrap();
+    let full = fs::read(&index).expect("read index");
     let marker = root.0.join("names.initialized");
     let intent = root.0.join(".intent");
-    let partial = serde_json::to_vec(&store.list().unwrap()[1..]).unwrap();
+    let partial = serde_json::to_vec(&store.list().expect("list profiles")[1..])
+        .expect("encode partial index");
     if case == "partial" {
-        fs::write(&index, partial).unwrap();
+        fs::write(&index, partial).expect("omit A");
     } else {
-        fs::write(&index, b"[]").unwrap();
+        fs::write(&index, b"[]").expect("empty index");
     }
     if case == "unmarked" {
-        fs::remove_file(&marker).unwrap();
+        fs::remove_file(&marker).expect("remove marker");
     }
     if matches!(case, "create" | "delete" | "unmarked") {
         let op = if case == "create" { "create" } else { "delete" };
-        fs::write(&intent, json!({"op":op,"id":b.id.to_string()}).to_string()).unwrap();
+        fs::write(&intent, json!({"op":op,"id":b.id.to_string()}).to_string())
+            .expect("write intent");
     }
-    fs::write(root.0.join(".profile-stage"), b"pending").unwrap();
+    fs::write(root.0.join(".profile-stage"), b"pending").expect("stage write");
     let snapshot = || {
         fs::read_dir(&root.0)
-            .unwrap()
-            .map(Result::unwrap)
+            .expect("list files")
+            .map(|entry| entry.expect("directory entry"))
             .filter(|entry| entry.path().is_file())
-            .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
+            .map(|entry| {
+                (
+                    entry.file_name(),
+                    fs::read(entry.path()).expect("read file"),
+                )
+            })
             .collect::<std::collections::BTreeMap<_, _>>()
     };
     let before = snapshot();
@@ -1050,8 +1057,10 @@ fn check_index_omission(case: &str) {
         "{case}"
     );
     assert!(before == snapshot(), "{case}");
-    fs::write(&index, full).unwrap();
-    let page = ProfileStore::new(root.0.clone()).catalog(&key).unwrap();
+    fs::write(&index, full).expect("restore index");
+    let page = ProfileStore::new(root.0.clone())
+        .catalog(&key)
+        .expect("recover catalog");
     assert_eq!(page.rows.len(), 2);
     assert!(page
         .rows

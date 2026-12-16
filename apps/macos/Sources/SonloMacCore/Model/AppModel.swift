@@ -1724,7 +1724,7 @@ public final class AppModel: CustomDebugStringConvertible {
 
     private func handleIncomingMessage(_ message: EngineIncomingMessage) {
         switch message {
-        case .personalVoices, .personalVoiceRuntime, .accepted, .ok: break
+        case .catalog, .personalVoices, .personalVoiceRuntime, .accepted, .ok: break
         case let .devices(snapshot):
             deviceSnapshot = snapshot
             reconcileMicrophone()

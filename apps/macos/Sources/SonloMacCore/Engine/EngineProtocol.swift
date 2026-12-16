@@ -249,6 +249,7 @@ public enum FfiAppEvent: Equatable, Sendable, CustomDebugStringConvertible {
 public enum EngineIncomingMessage: Equatable, Sendable, CustomDebugStringConvertible {
     public var debugDescription: String { "EngineIncomingMessage(<redacted>)" }
 
+    case catalog(VoiceCatalogPage)
     case personalVoices([PersonalVoiceProfileSummary])
     case personalVoiceRuntime(PersonalVoiceRuntimeStatus)
     case accepted(taskID: String)
@@ -273,6 +274,9 @@ public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
                monitorSpeakers: Bool, pipeline: TranslationModel? = nil, backupPipeline: TranslationModel? = nil,
                voice: GeminiVoice? = nil, allowOfflinePassthrough: Bool = false,
                personalVoice: PersonalVoiceStartConfiguration? = nil)
+    case catalog(dir: String?, profileKeySecret: String?, cursor: VoiceCursor?)
+    case renameVoice(dir: String?, profileKeySecret: String, id: String, revision: String, name: String)
+    case deleteNamed(dir: String?, profileKeySecret: String, id: String, revision: String)
     case personalVoiceList(profileDir: String? = nil)
     case personalVoiceCheck(runtimeDir: String? = nil)
     case personalVoiceExtract(taskID: String, consentConfirmed: Bool, profileKeySecret: String,
@@ -290,7 +294,7 @@ public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         switch self {
-        case .personalVoiceList, .personalVoiceCheck, .personalVoiceExtract, .personalVoicePreview,
+        case .catalog, .renameVoice, .deleteNamed, .personalVoiceList, .personalVoiceCheck, .personalVoiceExtract, .personalVoicePreview,
              .personalVoiceCancel, .personalVoiceDelete:
             return "EngineCommand.personalVoice(<redacted>)"
         case .setTargetLanguage:
@@ -614,6 +618,18 @@ public enum EngineProtocolCodec {
         encoder.outputFormatting = [.withoutEscapingSlashes]
         var data: Data
         switch command {
+        case let .catalog(dir, key, cursor):
+            var fields: [String: Any] = ["cmd": "personal_voice_catalog"]
+            fields["profile_dir"] = dir
+            fields["profile_key"] = key
+            if let cursor { fields["cursor"] = ["revision": cursor.revision, "offset": cursor.offset] }
+            data = try JSONSerialization.data(withJSONObject: fields)
+        case let .renameVoice(dir, key, id, revision, name):
+            data = try encoder.encode(["cmd": "personal_voice_rename", "profile_key": key, "profile_dir": dir,
+                "profile_id": id, "expected_revision": revision, "display_name": name].compactMapValues { $0 })
+        case let .deleteNamed(dir, key, id, revision):
+            data = try encoder.encode(["cmd": "personal_voice_delete_named", "profile_key": key, "profile_dir": dir,
+                "profile_id": id, "expected_revision": revision].compactMapValues { $0 })
         case let .personalVoiceList(dir):
             data = try encoder.encode(["cmd": "personal_voice_list", "profile_dir": dir].compactMapValues { $0 })
         case let .personalVoiceCheck(dir):
@@ -838,4 +854,35 @@ public struct PersonalVoiceTaskResult: Codable, Equatable, Sendable {
         case previewArtifactID = "preview_artifact_id"
         case durationMs = "duration_ms"
     }
+}
+
+public struct VoiceCursor: Codable, Equatable, Sendable {
+    let revision: String
+    let offset: Int
+}
+
+public struct NamedVoice: Decodable, Equatable, Sendable, Identifiable, CustomDebugStringConvertible {
+    let summary: PersonalVoiceProfileSummary
+    let name: String
+    public var id: String { summary.id }
+    public var debugDescription: String { "NamedVoice(<redacted>)" }
+
+    init(summary: PersonalVoiceProfileSummary, name: String) {
+        self.summary = summary
+        self.name = name
+    }
+
+    enum CodingKeys: String, CodingKey { case name = "display_name" }
+    public init(from decoder: Decoder) throws {
+        summary = try PersonalVoiceProfileSummary(from: decoder)
+        name = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .name)
+    }
+}
+
+public struct VoiceCatalogPage: Decodable, Equatable, Sendable, CustomDebugStringConvertible {
+    let revision: String
+    let rows: [NamedVoice]
+    let next_cursor: VoiceCursor?
+    let can_create_key: Bool?
+    public var debugDescription: String { "VoiceCatalogPage(<redacted>)" }
 }

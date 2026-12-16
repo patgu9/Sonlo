@@ -73,7 +73,9 @@ struct PersonalVoiceTests {
         #expect(store.load().selectedVoiceSource == .gemini(kore))
         #expect(model.selectedGeminiVoiceForCheckmark == kore)
         model.cancelPersonalVoiceRecording()
-        await model.deletePersonalVoice(profileID: id)
+        let target = try #require(model.personalVoice.snapshot?.rows.first)
+        model.editVoice(target, as: .delete)
+        await model.finishComparison(.saveOnly)
         #expect(model.personalVoice.profiles.isEmpty)
         #expect(store.load().selectedVoiceSource == .gemini(kore))
         #expect(store.load().personalVoiceProfileID == nil)
@@ -127,6 +129,8 @@ struct PersonalVoiceTests {
     func preparingBlocksSpeechAndManagementUntilStopped(_ lock: Bool) async throws {
         defer { defaults.cleanup() }
         let model = makeModel()
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
         model.selectPersonalVoice(profileID: id, version: 1)
         model.startSession()
         try await emit(.preparingVoice(stepMs: 160))
@@ -137,7 +141,9 @@ struct PersonalVoiceTests {
         #expect(!ok)
         model.togglePersonalVoicePreview(.original(.en))
         #expect(model.personalVoice.preview == nil)
-        await model.deletePersonalVoice(profileID: id)
+        #expect(model.deletionBlocked(id))
+        model.editVoice(NamedVoice(summary: FakePersonalVoices.profile, name: "会议"), as: .delete)
+        #expect(model.personalVoice.draft == nil)
         #expect(model.lastErrorMessage == SessionFailureMapper.chineseMessage(forSafeCode: "session_active"))
         #expect(model.personalVoiceProfileID == id)
         if lock { model.handleSystemSafetyEvent(.screenLocked) } else { model.stopSession() }
@@ -182,6 +188,7 @@ struct PersonalVoiceTests {
         defer { defaults.cleanup() }
         let model = makeModel()
         _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
         model.selectPersonalVoice(profileID: id, version: 1)
         model.startSession()
         try await emit(.preparingVoice(stepMs: 160))
@@ -193,7 +200,9 @@ struct PersonalVoiceTests {
         model.handleHotkeyReleased()
         #expect(engine.snapshotState().sessions.first?.commands().isEmpty == true)
         model.selectPersonalVoice(profileID: String(repeating: "b", count: 32), version: 1)
-        await model.deletePersonalVoice(profileID: id)
+        #expect(model.deletionBlocked(id))
+        model.editVoice(NamedVoice(summary: FakePersonalVoices.profile, name: "会议"), as: .delete)
+        #expect(model.personalVoice.draft == nil)
         let profiles = await engine.voices.profiles
         #expect(profiles == [FakePersonalVoices.profile])
         #expect(model.isSessionRunning && model.needsSessionRestart)
@@ -451,5 +460,70 @@ extension PersonalVoiceTests {
         model.personalVoice.draft?.input = "日常 聊天"
         #expect(model.nameError == nil)
         #expect(await engine.voices.checks == 1)
+    }
+
+    /// [TC-MAC-731]
+    @Test(arguments: [0, 1, 2])
+    func pendingChange_duringUse_preservesGlobal(_ change: Int) async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        let row = try #require(model.personalVoice.snapshot?.rows.first)
+        let app = "org.call"
+        model.setVoice(GeminiVoice("Kore"))
+        model.saveMeetingPreference(bundleID: app, language: "ja", voice: GeminiVoice("Puck"))
+        model.selectMeetingApps([app])
+        try #require(model.pendingMeetingAppID == app)
+        await engine.voices.holdCheck()
+        let use = Task { await model.perform(.use(row)) }
+        for _ in 0..<1000 {
+            if await engine.voices.checking { break }
+            await Task.yield()
+        }
+        #expect(await engine.voices.checking)
+        switch change {
+        case 0: model.saveMeetingPreference(bundleID: app, language: "en", voice: nil)
+        case 1: model.removeMeetingPreference(bundleID: app)
+        default: model.clearMeetingPreferences()
+        }
+        await engine.voices.releaseCheck()
+        await use.value
+        #expect(model.pendingMeetingAppID == nil)
+        #expect(model.selectedGeminiVoiceForCheckmark?.name == "Kore")
+        await model.perform(.use(row))
+        #expect(model.selectedVoiceSource == .personal(profileID: id, version: 1))
+    }
+
+    /// [TC-MAC-732]
+    @Test func preview_missingSample_keepsFaultLocalAndRetries() async throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let model = makeModel()
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        let row = try #require(model.personalVoice.snapshot?.rows.first)
+        await model.perform(.compare(row))
+        model.personalVoice.draft?.input = "保留草稿"
+        let output = PreviewOutput()
+        let player = PhysicalPreviewPlayer(routeChecker: output, player: output)
+        model.personalVoicePlayer = player
+        let status = model.personalVoice.status
+        let previous = model.lastErrorMessage
+        model.togglePersonalVoicePreview(.original(.en), sampleDirectory: { root })
+        #expect(player.errorMessage != nil)
+        #expect(model.personalVoice.status == status && model.lastErrorMessage == previous)
+        model.togglePersonalVoicePreview(.original(.en))
+        #expect(output.playing && player.errorMessage == nil)
+        for _ in 0..<2 {
+            model.togglePersonalVoicePreview(.converted(profileID: id, sample: .en))
+            #expect(player.active && player.errorMessage == nil)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while player.active && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(player.errorMessage != nil && !output.playing)
+            #expect(model.personalVoice.draft?.target == row && model.personalVoice.draft?.input == "保留草稿")
+            #expect(model.personalVoice.status == status && model.lastErrorMessage == previous)
+        }
+        model.stopAllVoicePreviews(reason: .voiceSwitch)
+        #expect(player.errorMessage == nil && model.personalVoice.preview == nil)
     }
 }

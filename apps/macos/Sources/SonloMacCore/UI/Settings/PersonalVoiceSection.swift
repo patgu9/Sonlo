@@ -2,143 +2,129 @@ import SwiftUI
 
 struct PersonalVoiceSection: View {
     let model: AppModel
-    @State private var showingRecorder = false
-    @State private var sample = PersonalVoicePreviewSample.en
-
     private var state: PersonalVoiceState { model.personalVoice }
-    private var held: Bool { model.isPTTPressed || model.hotkeyHeld }
-    private var busy: Bool { model.isSessionRunning || model.isPreparingVoice || held }
+    private var selected: Bool {
+        if case .personal = model.selectedVoiceSource { return true }
+        return false
+    }
 
-    private var status: String {
+    private var status: String? {
+        if state.runtimeFault != nil { return "故障" }
         switch state.status {
-        case .idle: "未选择"
-        case .selected: "已选择"
-        case .preparing: "准备中"
-        case .ready: "已就绪"
-        case .fault: "故障"
+        case .idle: return nil
+        case .selected: return "已选择"
+        case .preparing: return "准备中"
+        case .ready: return "已就绪"
+        case .fault: return "故障"
         }
     }
 
     var body: some View {
         Section("我的音色") {
-            LabeledContent("状态") {
-                if case .preparing = state.status { ProgressView().controlSize(.small) }
-                Text(status).foregroundStyle(.secondary)
+            if let status {
+                LabeledContent("状态") { Text(status).foregroundStyle(.secondary) }
             }
-            if case .fault(let fault) = state.status { recovery(fault) }
-            Picker("转换延迟档位", selection: Binding(
-                get: { model.personalVoiceTier }, set: { model.setPersonalVoiceTier($0) }
-            )) {
-                ForEach(PersonalVoiceStepTier.allCases, id: \.self) { Text($0.label).tag($0) }
+            if let fault = state.runtimeFault { recovery(fault) }
+            if case .fault(let fault) = state.status, fault != state.runtimeFault { recovery(fault) }
+            if let code = state.catalogError {
+                Text(SessionFailureMapper.chineseMessage(forSafeCode: code)).foregroundStyle(.red)
+                Button("重新读取音色") { Task { await model.refreshProfiles() } }
             }
-            .disabled(held)
-            .settingsControlLabel("转换延迟档位")
-            ForEach(state.profiles) { profileRow($0) }
-            HStack {
-                if state.profiles.isEmpty {
-                    Text("录制 20–30 秒单人语音，仅在本机处理。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Spacer()
-                }
+            if state.profiles.isEmpty {
+                Text("让译文听起来像你本人。录制 20–30 秒单人语音，仅在本机处理。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if model.isSessionRunning || model.isPreparingVoice {
+                Text("停止会话后可录制或试听我的音色。").foregroundStyle(.secondary)
+            } else {
                 let title = state.profiles.isEmpty ? "录制我的音色" : "录制新音色"
-                Button(title) {
-                    model.stopAllVoicePreviews(reason: .voiceSwitch)
-                    showingRecorder = true
+                Button(title) { Task { await model.perform(.record) } }
+                    .settingsControlLabel(title).disabled(model.voiceAudioBusy)
+            }
+            if !state.profiles.isEmpty {
+                Text("使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(state.snapshot?.rows ?? []) { row in
+                profileRow(row).id(row.id)
+            }
+            if selected {
+                Picker("转换档位", selection: Binding(
+                    get: { model.personalVoiceTier }, set: { model.setPersonalVoiceTier($0) }
+                )) {
+                    ForEach(PersonalVoiceStepTier.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
-                .settingsControlLabel(title)
-                .disabled(busy)
-            }
-            if let profile = state.profiles.first(where: { $0.id == model.personalVoiceProfileID }) ?? state.profiles.first {
-                comparison(profile)
-            }
-            if let error = model.personalVoicePlayer.errorMessage {
-                Text(error).font(.footnote).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                .disabled(model.voiceChangesBlocked)
+                .settingsControlLabel("转换档位")
             }
         }
-        .sheet(isPresented: $showingRecorder) {
-            PersonalVoiceRecordingSheet(model: model, isPresented: $showingRecorder)
-        }
+        .sheet(isPresented: Binding(get: { state.step != nil }, set: {
+            if !$0 { model.cancelPersonalVoiceRecording() }
+        })) { PersonalVoiceRecordingSheet(model: model) }
     }
 
-    private func profileRow(_ profile: PersonalVoiceProfileSummary) -> some View {
-        let selected = model.selectedVoiceSource == .personal(profileID: profile.id, version: profile.formatVersion)
-        let name = "我的音色 \(profile.id.prefix(6))"
+    private func profileRow(_ voice: NamedVoice) -> some View {
+        let checked = model.selectedVoiceSource == .personal(profileID: voice.id, version: voice.summary.formatVersion)
         return HStack {
-            Button {
-                model.selectPersonalVoice(profileID: profile.id, version: profile.formatVersion)
-            } label: {
+            Button { Task { await model.perform(.use(voice)) } } label: {
                 HStack {
                     Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                        .opacity(selected ? 1 : 0).accessibilityHidden(true)
-                    Text(name)
-                    Text("版本 \(profile.formatVersion)").font(.footnote).foregroundStyle(.secondary)
+                        .opacity(checked ? 1 : 0).accessibilityHidden(true)
+                    Text(voice.name).lineLimit(1).help(voice.name)
                     Spacer()
-                }
-                .contentShape(Rectangle())
+                }.contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .disabled(held)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .settingsControlLabel(name)
-            Button("删除", role: .destructive) {
-                Task { await model.deletePersonalVoice(profileID: profile.id) }
+            .buttonStyle(.plain).disabled(model.voiceChangesBlocked)
+            .settingsControlLabel(voice.name)
+            .accessibilityAddTraits(checked ? .isSelected : [])
+            .accessibilityValue(checked ? "已选择" : "未选择")
+            if !model.isSessionRunning && !model.isPreparingVoice {
+                Button("对比试听") { Task { await model.perform(.compare(voice)) } }
+                    .settingsControlLabel("对比试听 " + voice.name).disabled(model.voiceAudioBusy).fixedSize()
             }
-            .buttonStyle(.borderless)
-            .disabled(model.deletionBlocked(profile.id))
-            .settingsControlLabel("删除\(name)")
-        }
-    }
-
-    private func comparison(_ profile: PersonalVoiceProfileSummary) -> some View {
-        HStack {
-            Picker("试听语种", selection: Binding(get: { sample }, set: {
-                model.stopAllVoicePreviews(reason: .voiceSwitch)
-                sample = $0
-            })) {
-                ForEach(PersonalVoicePreviewSample.allCases) { Text($0.label).tag($0) }
-            }
-            .settingsControlLabel("试听语种")
-            Spacer()
-            preview("试听原声", mode: .original(sample))
-            preview("试听我的音色", mode: .converted(profileID: profile.id, sample: sample))
-        }
-        .disabled(busy)
-    }
-
-    private func preview(_ title: String, mode: PersonalVoicePreviewMode) -> some View {
-        let active = state.preview == mode && model.personalVoicePlayer.active
-        return Button(active ? "停止" : title) { model.togglePersonalVoicePreview(mode) }
-            .buttonStyle(.borderless)
-            .settingsControlLabel(active ? "停止" + title : title)
+            Menu {
+                Button("重命名") { model.editVoice(voice, as: .rename) }
+                Button("删除", role: .destructive) { model.editVoice(voice, as: .delete) }
+                    .disabled(model.deletionBlocked(voice.id))
+            } label: { Image(systemName: "ellipsis") }
+            .menuStyle(.borderlessButton).fixedSize().settingsControlLabel("更多 " + voice.name)
+        }.buttonStyle(.borderless)
     }
 
     private func recovery(_ fault: PersonalVoiceFault) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(fault.message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-            if case .runtimeMissing(let dir) = fault.kind {
-                Text(dir).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
-                    .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            Text(fault.message).fixedSize(horizontal: false, vertical: true)
+            if case .runtimeMissing(let path) = fault.kind {
+                Text(path).font(.system(.footnote, design: .monospaced)).lineLimit(2)
+                    .truncationMode(.middle).textSelection(.enabled).help(path)
+                HStack {
+                    Button("复制路径") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(path, forType: .string)
+                    }.settingsControlLabel("复制路径")
+                    Button("重新检查") { Task { await model.perform(.recheck) } }
+                        .disabled(model.voiceChangesBlocked).settingsControlLabel("重新检查")
+                }
             }
-            HStack(spacing: 12) {
-                if fault.offersRetry {
-                    Button("重试") {
-                        if fault.kind == .extractionFailed { showingRecorder = true }
-                        else { Task { await model.retryPersonalVoice(fault) } }
+            HStack {
+                switch fault.kind {
+                case .runtimeMissing: EmptyView()
+                case .turnOverload:
+                    if fault.offersSteadyTierSwitch && model.personalVoiceTier != .steady200 {
+                        Button("切换至 200 ms 稳态档") { model.switchToSteadyTierAndRecover() }
+                            .settingsControlLabel("切换至 200 ms 稳态档")
                     }
-                    .disabled(fault.kind == .extractionFailed && busy)
-                    .settingsControlLabel("重试个人音色")
+                default:
+                    if fault.offersRetry {
+                        Button(model.isSessionRunning ? "重启会话" : "重试") {
+                            Task { await model.retryPersonalVoice(fault) }
+                        }
+                    }
                 }
-                if fault.offersSteadyTierSwitch {
-                    Button("切换至 200 ms 稳态档") { model.switchToSteadyTierAndRecover() }
-                        .settingsControlLabel("切换至 200 ms 稳态档")
+                if selected && fault.offersDefaultVoiceFallback {
+                    Button("改用默认音色") { model.fallbackToDefaultVoice() }.settingsControlLabel("改用默认音色")
                 }
-                if fault.offersDefaultVoiceFallback {
-                    Button("改用默认音色") { model.fallbackToDefaultVoice() }
-                        .settingsControlLabel("改用默认音色")
-                }
-            }
-            .disabled(held)
-            .buttonStyle(.borderless)
-        }
+            }.disabled(model.voiceChangesBlocked)
+        }.buttonStyle(.borderless)
     }
 }

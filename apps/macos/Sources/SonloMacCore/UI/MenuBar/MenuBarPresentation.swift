@@ -185,7 +185,7 @@ public struct MenuBarPresentation: Equatable, Sendable {
         }
 
         return MenuBarPresentation(
-            configurationHeaderTitle: configurationTitle(model.confirmedSession),
+            configurationHeaderTitle: configurationTitle(model),
             statusHeaderTitle: statusHeaderTitle,
             statusToolTip: "\(statusHeaderTitle) · \(languageRootTitle)",
             primarySessionSymbolName: model.isSessionRunning ? "stop.fill" : "play.fill",
@@ -199,14 +199,17 @@ public struct MenuBarPresentation: Equatable, Sendable {
         )
     }
 
-    private static func configurationTitle(_ session: ConfirmedSession?) -> String {
+    @MainActor
+    private static func configurationTitle(_ model: AppModel) -> String {
+        let session = model.confirmedSession
+        if let name = model.preparingName { return "正在准备「\(name)」…" }
         guard let session else { return "翻译配置" }
         let language = LanguageCatalog.shortDisplayName(for: session.targetLanguage)
         guard let config = session.configuration else { return "当前：\(language) · 其他配置未知" }
         let input = config.inputDevice ?? "输入未知"
         let monitor = config.monitorSpeakers ? "监听开" : "监听关"
-        let voice = config.personalVoiceID != nil ? "我的音色" : (config.voice?.name ?? "默认音色")
-        return "当前：\(config.pipeline.title) · \(language) · \(input) · \(monitor) · \(voice)"
+        let voice = config.personalVoiceID.map { "我的音色 · " + model.profileName($0) } ?? (config.voice?.name ?? "默认音色")
+        return "当前：\(config.pipeline.title) · \(language) · \(input) · \(monitor) · \(voice)" + (model.showNextVoice ? " · 下次启动：" + model.nextVoiceTitle : "")
     }
 
     static func formatAlertSummary(_ raw: String?) -> String? {

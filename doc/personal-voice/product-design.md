@@ -1,6 +1,6 @@
 # Product design: Local personal voice conversion (X-VC)
 
-- Status: Draft
+- Status: Agreed
 - Mode: Builder
 - Date: 2026-12-16
 - Phase: Stage 1 of 3
@@ -76,13 +76,12 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
   - Delivery plan: unified three-stage contract, implement and verify Stage 1 (M1) first, report Stage 1 results, then proceed to Stage 2 (M2) and Stage 3 (M3).
   - Runtime distribution: independent local data directory (`~/Library/Application Support/Sonlo/xvc/`, with explicit CLI and development path override) checked by manifest and SHA256; not bundled in `Sonlo.app`; in-app downloader UI deferred past v1.
   - Step tiers: support both `160 ms` (low latency, default) and `200 ms` (steady); on overload, stop only the affected turn and prompt the user to switch to `200 ms` or default voice without mid-sentence voice switching or raw microphone passthrough.
-- **Proposed defaults requiring confirmation.**
-  - Proposed default (TBD): delete the temporary reference recording immediately after extracting the local voice profile, requiring re-recording if a future model version is incompatible. Reason: minimizes stored raw biometric audio on disk while keeping profile extraction reproducible by the user.
-  - Proposed default (TBD): require 20 s to 30 s inclusive of single-speaker reference audio and extract one clean 10 s segment for profile creation. Reason: matches the prior X-VC architecture guideline and avoids short noisy clips.
-  - Proposed default (TBD): cap buffered unprocessed audio per turn at 3,500 ms inclusive (reject or trip turn overload above 3,500 ms). Reason: accommodates the measured 1,200 ms to 1,520 ms `LivePrompt` initial burst lead with headroom while preventing unbounded latency growth.
-  - Proposed default (TBD): set the single conversion step watchdog timeout to 700 ms (steps strictly below 700 ms pass; 700 ms or longer fail the turn) and trip sustained-overload protection when queued audio exceeds 2,500 ms while 3 consecutive steps each exceed the active step duration (`> 160 ms` or `> 200 ms`). Reason: isolates wedged or heavily contended GPU steps without falsely failing normal burst arrival.
-  - Proposed default (TBD): consider worker warm-up converged after 3 consecutive warm-up steps each complete below the active step duration, and fail session preparation if startup plus warm-up reaches 30 s. Reason: prior measurements showed 3 fixed warm-up steps were insufficient because early steps still jittered.
-  - Proposed default (TBD): reject local profile creation, extraction, deletion of the active profile, and local voice preview while a translation session is active. Reason: avoids loading a second ~7.3 GiB model instance or contending with live meeting GPU inference.
+  - Raw reference recording retention: delete the temporary reference recording immediately after extracting the local voice profile (or on extraction failure or cancellation), requiring re-recording if a future model version is incompatible.
+  - Reference recording and clip bounds: require 20 s to 30 s inclusive of single-speaker reference audio and extract one clean 10 s segment for profile creation.
+  - Per-turn buffered unprocessed audio cap: cap buffered unprocessed audio per turn at 3,500 ms inclusive (trip turn overload immediately above 3,500 ms).
+  - Single-step watchdog and sustained overload: set single conversion step watchdog to `< 700 ms` (`>= 700 ms` faults the turn) and trip sustained-overload protection when buffered audio exceeds `2,500 ms` while `3` consecutive steps each exceed the active step duration (`> 160 ms` or `> 200 ms`).
+  - Worker warm-up convergence and preparation timeout: consider warm-up converged after `3` consecutive warm-up steps each finish below the active step duration, and fail session preparation if startup plus warm-up reaches `30 s`.
+  - Active-session exclusivity: reject local profile creation, extraction, deletion of the active profile, and local voice preview while a translation session is preparing or running.
 - **Riskiest assumption and validation plan.** On macOS under real meeting load with screen sharing enabled, `160 ms` step execution on Apple Silicon MPS had only ~24% latency margin in prior tests (131.1 ms P95) and rose to 155 ms to 165 ms under concurrent GPU load. Validate during Stage 1 with synthetic burst and contention replay tests plus a 30-minute real `LivePrompt` meeting run with screen sharing enabled, measuring P50, P95, queue depth, underruns, and peak memory for both `160 ms` and `200 ms`.
 
 ### Success criteria
@@ -140,8 +139,8 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 #### Rules
 
-- **F2-AC1.** Streaming conversion supports two selectable step tiers: `160 ms` (default) and `200 ms`. Input submission for a turn is non-blocking and buffers incoming 24 kHz PCM bursts up to a per-turn unprocessed audio cap of `<= 3,500 ms` (Proposed default (TBD): 3,500 ms). Submitting audio that would push a turn's buffered duration `> 3,500 ms` trips turn overload immediately instead of blocking the session loop.
-- **F2-AC2.** Conversion runs one step at a time per scheduled turn with a per-step watchdog limit of `< 700 ms` (Proposed default (TBD): 700 ms). If a single step reaches `>= 700 ms`, or if buffered audio exceeds `2,500 ms` while 3 consecutive steps each exceed the active step duration (`> 160 ms` for the `160 ms` tier, `> 200 ms` for the `200 ms` tier) (Proposed default (TBD): 2,500 ms and 3 consecutive steps), Sonlo faults that turn.
+- **F2-AC1.** Streaming conversion supports two selectable step tiers: `160 ms` (default) and `200 ms`. Input submission for a turn is non-blocking and buffers incoming 24 kHz PCM bursts up to a per-turn unprocessed audio cap of `<= 3,500 ms`. Submitting audio that would push a turn's buffered duration `> 3,500 ms` trips turn overload immediately instead of blocking the session loop.
+- **F2-AC2.** Conversion runs one step at a time per scheduled turn with a per-step watchdog limit of `< 700 ms`. If a single step reaches `>= 700 ms`, or if buffered audio exceeds `2,500 ms` while 3 consecutive steps each exceed the active step duration (`> 160 ms` for the `160 ms` tier, `> 200 ms` for the `200 ms` tier), Sonlo faults that turn.
 - **F2-AC3.** When a turn finishes (including turns shorter than 240 ms), Sonlo flushes remaining buffered input by padding to a valid step, trimming output to the exact input sample count (0 sample drift), draining resampler state, and completing the turn only after the final converted chunk enters the ordered playback queue.
 - **F2-AC4.** A single-turn timeout or overload cancels only that turn's unplayed output, stops emitting further chunks for that turn, keeps all other active or queued turns intact, and emits a structured turn-fault notice recommending the `200 ms` tier or **默认音色**. Sonlo never switches voices mid-sentence and never outputs raw microphone audio on a conversion fault.
 - **F2-AC5.** If the shared worker exits unexpectedly or fails a fatal protocol frame check, Sonlo cancels all unfinished turns tied to that worker instance, emits a worker-failure notice, and refuses late output from that worker.
@@ -189,11 +188,11 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 #### Rules
 
 - **F3-AC1.** Profile creation requires an explicit user confirmation that the voice belongs to the user or is explicitly authorized for this use. Without confirmation, recording and extraction cannot proceed.
-- **F3-AC2.** Reference recording accepts single-speaker audio between `20 s` and `30 s` inclusive (Proposed default (TBD): 20 s to 30 s). Recordings shorter than `20 s`, longer than `30 s`, or failing quality checks (excessive background noise, audio clipping, insufficient active speech, or overlapping speakers) are rejected with a specific reason telling the user why to re-record.
-- **F3-AC3.** From a passing recording, Sonlo selects one clean `10 s` segment (Proposed default (TBD): 10 s), extracts speaker features locally, and writes the profile encrypted with authenticated encryption (AEAD) using a master key stored only in macOS Keychain. Plain preferences store only the profile ID and profile format version.
-- **F3-AC4.** Immediately after feature extraction succeeds (or fails or cancels), Sonlo deletes the temporary raw reference recording from disk (Proposed default (TBD): immediate deletion after extraction).
+- **F3-AC2.** Reference recording accepts single-speaker audio between `20 s` and `30 s` inclusive. Recordings shorter than `20 s`, longer than `30 s`, or failing quality checks (excessive background noise, audio clipping, insufficient active speech, or overlapping speakers) are rejected with a specific reason telling the user why to re-record.
+- **F3-AC3.** From a passing recording, Sonlo selects one clean `10 s` segment, extracts speaker features locally, and writes the profile encrypted with authenticated encryption (AEAD) using a master key stored only in macOS Keychain. Plain preferences store only the profile ID and profile format version.
+- **F3-AC4.** Immediately after feature extraction succeeds (or fails or cancels), Sonlo deletes the temporary raw reference recording from disk.
 - **F3-AC5.** Deleting a voice profile removes its encrypted files and cached artifacts, clears any active selection referencing that profile (reverting to **默认音色** for future sessions), and prevents future sessions from loading it.
-- **F3-AC6.** Profile creation, feature extraction, local voice preview, and deletion of the active profile are rejected while a translation session is running or preparing (Proposed default (TBD): mutually exclusive with active sessions).
+- **F3-AC6.** Profile creation, feature extraction, local voice preview, and deletion of the active profile are rejected while a translation session is running or preparing.
 
 #### Key examples
 
@@ -223,7 +222,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 - **F4-AC1.** During the `hello` handshake, `sonlo-engine` advertises a `personal_voice` capability. If personal voice is requested and the peer lacks `personal_voice`, the client rejects launch before sending any API key or profile decryption key and tells the user to update or reinstall a matching app bundle.
 - **F4-AC2.** When starting a session with a personal voice profile, the client passes the profile ID, profile version, step tier, and decryption key via zeroized secret handling, and omits Gemini `speechConfig` (sending no prebuilt voice name to Gemini while keeping any previously saved prebuilt voice in app settings for switching back).
-- **F4-AC3.** Upon accepting a personal-voice `Start` command, `sonlo-engine` acknowledges launch immediately and enters `PreparingVoice` while verifying the runtime, loading the profile, and warming up the worker until 3 consecutive warm-up steps finish below the active step duration (`< 160 ms` or `< 200 ms`), with an overall preparation limit of `< 30 s` (Proposed default (TBD): 3 consecutive steps and 30 s timeout). During `PreparingVoice`, personal-voice speaking stays disabled, and `Stop` or `ScreenLock` cancels preparation immediately.
+- **F4-AC3.** Upon accepting a personal-voice `Start` command, `sonlo-engine` acknowledges launch immediately and enters `PreparingVoice` while verifying the runtime, loading the profile, and warming up the worker until 3 consecutive warm-up steps finish below the active step duration (`< 160 ms` or `< 200 ms`), with an overall preparation limit of `< 30 s`. During `PreparingVoice`, personal-voice speaking stays disabled, and `Stop` or `ScreenLock` cancels preparation immediately.
 - **F4-AC4.** If preparation succeeds, the session transitions to `Ready`. If runtime verification, profile decryption, version compatibility, or warm-up fails (or reaches `>= 30 s`), `sonlo-engine` tears down the worker and emits a structured preparation error so the user can retry or switch to **默认音色**.
 
 #### Session preparation state transitions

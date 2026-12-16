@@ -932,3 +932,27 @@ mod timing_tests {
         assert_eq!(consumer.try_pop(), Some(0.5));
     }
 }
+
+use crate::{PlaybackTag, PushOutcome};
+impl StreamingVirtualMicPipeline {
+    pub fn register_playback_turn(&self, _turn_gen: u64) -> PlaybackTag {
+        PlaybackTag::default()
+    }
+    pub fn push_turn_pcm24k_observed(
+        &self,
+        _tag: PlaybackTag,
+        _samples: &[i16],
+        _first: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        PushOutcome::Stale
+    }
+    pub fn finish_tagged_turn_observed(
+        &self,
+        _tag: PlaybackTag,
+        _pause_ms: u32,
+        _first: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        PushOutcome::Stale
+    }
+    pub fn cancel_tagged_turn(&self, _tag: PlaybackTag) {}
+}

@@ -636,3 +636,16 @@ impl OrderedTurnAudioQueue {
             .map_or(0, |t| t.chunks.len())
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueuePushResult {
+    Ready(Vec<Vec<i16>>),
+    Buffered,
+    Full(Vec<i16>),
+    Ignored,
+}
+impl OrderedTurnAudioQueue {
+    pub fn try_push_audio(&mut self, _turn_gen: u64, _pcm24k: Vec<i16>) -> QueuePushResult {
+        QueuePushResult::Ignored
+    }
+}

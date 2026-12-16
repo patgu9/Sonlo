@@ -455,3 +455,6 @@ mod tests {
         assert!(out[132..].iter().all(|&v| v == 0.0));
     }
 }
+
+mod tagged;
+pub use tagged::*;

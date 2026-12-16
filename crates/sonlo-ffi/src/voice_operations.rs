@@ -176,7 +176,6 @@ fn local_lease(root: &Path) -> TaskResult<OperationLease> {
 
 const PCM16_MONO_24K: [u8; 16] = [1, 0, 1, 0, 192, 93, 0, 0, 128, 187, 0, 0, 2, 0, 16, 0];
 
-// Read from the unlinked recording handle. Accept padded RIFF chunks, mono PCM16 at 24 kHz.
 fn read_wav(file: File) -> TaskResult<Zeroizing<Vec<i16>>> {
     const LIMIT: u64 = 2 * 1024 * 1024;
     let mut bytes = Zeroizing::new(Vec::new());

@@ -16,7 +16,6 @@ use sonlo_ffi::{
 };
 use sonlo_ffi::{FfiDiagnostic, RuntimeCategory};
 
-// Default sessions share one per-user operation lease across all engines.
 static DEFAULT_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct RecordingSink {

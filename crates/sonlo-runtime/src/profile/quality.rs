@@ -80,7 +80,6 @@ pub fn validate_and_select_clean_10s(
     {
         return Err(ExcessiveNoise);
     }
-    // Compare sustained 400 ms regions to avoid flagging isolated consonants.
     let regions: Vec<_> = frames
         .chunks_exact(20)
         .map(|group| {

@@ -8,7 +8,6 @@ def _profile(samples):
     if not energy:
         return None
     crossings = sum((a < 0) != (b < 0) for a, b in zip(samples, samples[1:], strict=False))
-    # Normalized autocorrelation samples the power spectrum at several time scales.
     spectrum = [
         sum(a * b for a, b in zip(samples, samples[lag:], strict=False)) / energy
         for lag in (1, 4, 8, 16, 32, 48, 64, 96, 128)

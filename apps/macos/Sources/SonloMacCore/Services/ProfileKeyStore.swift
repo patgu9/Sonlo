@@ -70,7 +70,6 @@ public final class SystemProfileKeyStore: ProfileKeyStoring, CustomDebugStringCo
         do {
             try items.add(attributes)
         } catch KeychainError.unexpectedStatus(errSecDuplicateItem) {
-            // Another process created the master key between the lookup and the add.
             guard let existing = try loadProfileKey() else {
                 throw KeychainError.unexpectedStatus(errSecItemNotFound)
             }

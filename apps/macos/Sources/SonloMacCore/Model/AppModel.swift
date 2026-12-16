@@ -630,6 +630,15 @@ public final class AppModel: CustomDebugStringConvertible {
         } onCancel: { task.cancel() }
     }
 
+    func refreshProfiles() async {}
+    func perform(_ intent: VoiceIntent) async {}
+    func editVoice(_ voice: NamedVoice, as editor: VoiceEditor) {}
+    func finishComparison(_ choice: SaveChoice) async {}
+    var voiceChangesBlocked: Bool { false }
+    var nextVoiceTitle: String { "" }
+    var currentVoiceTitle: String? { nil }
+    var nameError: String? { nil }
+
     func refreshPersonalVoice() async {
         guard !Task.isCancelled else { return }
         let token = UUID()

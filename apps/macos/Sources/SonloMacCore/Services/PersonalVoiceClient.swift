@@ -49,6 +49,10 @@ public actor PersonalVoiceClient: CustomDebugStringConvertible {
         try Self.taskDirectory(root: profileRoot, id: artifactID).appendingPathComponent("preview.wav")
     }
 
+    func catalog() async throws -> VoiceCatalogSnapshot { throw EngineTransportError.unexpectedEOF }
+    func rename(_ voice: NamedVoice, input: String, expected: String) async throws {}
+    func delete(_ voice: NamedVoice, expected: String) async throws {}
+
     public func listProfiles() async throws -> [PersonalVoiceProfileSummary] {
         try await engine.listPersonalVoices(profileDir: profileRoot.path)
     }

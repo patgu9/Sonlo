@@ -123,15 +123,20 @@ struct PersonalVoiceRecordingSheet: View {
                 Text("下次启动会话时将使用默认音色。")
             }
         } else if new {
-            Text("已在本机保存新音色。仅保存会保留当前选择。")
+            let previous = "已在本机保存新音色。原选择仍是" + model.globalVoiceTitle
+            Text(previous).lineLimit(1).help(previous).settingsControlLabel(previous)
+            let saved = "当前保存的名称：" + draft.target.name
+            Text(saved).lineLimit(1).help(saved).settingsControlLabel(saved)
         } else {
             Text(draft.target.name).lineLimit(1).help(draft.target.name)
         }
         if new || draft.editor == .rename {
             TextField("音色名称", text: Binding(get: { state.draft?.input ?? "" }, set: {
+                guard state.draft?.input.utf8.elementsEqual($0.utf8) != true else { return }
                 state.draft?.input = $0
                 state.editorError = nil
             })).settingsControlLabel("音色名称").focused($naming).onAppear { naming = true }.disabled(submitting)
+                .onChange(of: submitting) { _, busy in naming = !busy }
         }
         if let code = model.nameError ?? state.editorError {
             Text(SessionFailureMapper.chineseMessage(forSafeCode: code))
@@ -150,7 +155,7 @@ struct PersonalVoiceRecordingSheet: View {
             }.disabled(model.voiceAudioBusy || submitting)
             Text("同一句内置样音，仅在耳机或扬声器播放。实际译音可能不同。")
                 .font(.footnote).foregroundStyle(.secondary)
-            if let error = model.personalVoicePlayer.errorMessage { Text(error).foregroundStyle(.red) }
+            if let error = model.personalVoicePlayer.errorMessage { Text(error).foregroundStyle(.red).settingsControlLabel(error) }
             Text("使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。")
                 .font(.footnote).foregroundStyle(.secondary)
         }

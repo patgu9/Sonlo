@@ -530,6 +530,14 @@ public final class AppModel: CustomDebugStringConvertible {
         personalVoice.snapshot?.rows.first { $0.id == id }?.name ?? "我的音色"
     }
 
+    var globalVoiceTitle: String {
+        switch selectedVoiceSource {
+        case .defaultVoice: "默认音色"
+        case .gemini(let voice): "Gemini 预设 · " + voice.name
+        case .personal(let id, _): "个人音色 · " + profileName(id)
+        }
+    }
+
     private var nextVoice: VoiceUse { resolveVoice(pendingMeetingAppID.flatMap { meetingPreferences[$0] }) }
     var nextVoiceTitle: String { voiceTitle(nextVoice.id, nextVoice.preset, nextVoice.model, nextVoice.step) }
     var preparingName: String? { confirmedSession == nil ? activeProfileID.map(profileName) : nil }

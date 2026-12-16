@@ -1710,4 +1710,17 @@ mod tests {
         let cmd: HelperCommand = serde_json::from_value(json!({"cmd":"start","api_key":"CANARY","target_lang":"CANARY","input_device":"CANARY","voice_name":"CANARY"})).unwrap();
         assert!(!format!("{cmd:?}").contains("CANARY"));
     }
+
+    /// [TC-FFI-057] Secret-bearing commands never expose credential contents.
+    #[test]
+    fn personal_voice_command_debug_redacts_both_keys() {
+        for request in [
+            json!({"cmd":"start","api_key":"API_CANARY","target_lang":"en","personal_voice":{"profile_id":"abc","profile_version":1,"step_ms":160,"profile_key":"PROFILE_CANARY"}}),
+            json!({"cmd":"personal_voice_extract","task_id":"a","consent_confirmed":true,"profile_key":"PROFILE_CANARY"}),
+            json!({"cmd":"personal_voice_preview","task_id":"b","profile_id":"abc","profile_version":1,"step_ms":160,"sample_id":"en","profile_key":"PROFILE_CANARY"}),
+        ] {
+            let command: HelperCommand = serde_json::from_value(request).unwrap();
+            assert!(!format!("{command:?}").contains("CANARY"));
+        }
+    }
 }

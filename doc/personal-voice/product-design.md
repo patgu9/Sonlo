@@ -1,11 +1,11 @@
 # Product design: Local personal voice conversion (X-VC)
 
-- Status: Draft
+- Status: Agreed
 - Mode: Builder
 - Date: 2026-12-17
-- Phase: Voice IA & X-VC Installer (Phase 1 of 2: Voice IA; Phase 2 of 2: Built-in X-VC Installer)
+- Phase: Voice IA & X-VC Installer (Phase 1 of 2: Voice IA [Agreed]; Phase 2 of 2: Built-in X-VC Installer [Draft, pending Core ML / MLX prototype])
 
-本次修订更新 F5 与 SC6（重构**音色选择**信息架构并迁移**会议偏好**），并新增 F6 与 SC7（内置 X-VC 本地组件安装与全生命周期管理）。F1 至 F4、SC1 至 SC5 仍以已确认约定为准。[查看新版音色选择与 X-VC 安装界面稿](voice-settings.html)。
+本次确认锁定 Phase 1（更新 F5 与 SC6：重构**音色选择**信息架构、移除页内模型选择器并将**会议偏好**迁至**通用**页）。Phase 2（F6 与 SC7：内置 X-VC 安装器）保持 `Draft`，待 `.tmp/` 原型实测 Core ML / MLX-Swift 零 Python 路线的权重瘦身幅度、算子兼容、音质与步长延迟后再定案（原生路线或 `uv` 路线）。F1 至 F4、SC1 至 SC5 仍以已确认约定为准。[查看音色选择与未来安装扩展界面稿](voice-settings.html)。
 
 ## Glossary
 
@@ -102,10 +102,9 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 ### Assumptions and limits
 
 - **本次已确认方向（2026-12-17）。**
-  - 采用清晰标准方案，同一产品契约下分两阶段连续落地：阶段 1 完成音色页 IA 重构与会议偏好迁移，阶段 2 完成内置 X-VC 安装器与全生命周期管理。
-  - 从**音色选择**移除**默认翻译模型**选择器（统一归回**模型**页，音色页顶部摘要只读显示当前生效模型并提供**前往模型**链接）；将**会议偏好**迁至**通用**页。
-  - 内置 X-VC 安装器采用在线一键组装（固定版本与 SHA-256 校验，提供官方源与国内镜像切换）并保留次级**导入本地目录**兜底。
-- **待确认默认策略（Proposed defaults）。**
+  - **Phase 1（已确认，可直接进入架构与 TDD）**：采用清晰标准方案重构**音色选择**信息架构（顶部当前生效状态卡 + 中部三选一来源分段切换 + Gemini 预设稳定排序/搜索/就地勾选 + 我的音色拆分为本机音色库与本地转换引擎卡片），移除页内**默认翻译模型**选择器（统一归回**模型**页），并将**会议偏好**迁至**通用**页。
+  - **Phase 2（先原型后定案）**：在落地 Phase 1 的同时，先在 `.tmp/` 运行短周期 `prototype`，实测 X-VC 走向 Core ML 或 MLX-Swift 零 Python 原生路线的权重瘦身幅度、算子兼容性、音质与 160 ms 步长延迟（含并发负载表现）；根据实测结论再最终冻结 `F6`（选择零 Python 原生权重安装器，或 `uv` 最小推理环境安装器）。
+- **Phase 2 待确认默认策略（`F6` 仍为 Draft，原型定案后再确认）。**
   - Proposed default (TBD): 安装前检查目标卷可用磁盘空间 `>= 12 GB`（约 7 至 9 GB 运行时与权重外预留解压与暂存余量）；空间不足时阻止开始并显示当前可用与所需空间。
   - Proposed default (TBD): 安装取消或失败时默认保留暂存目录中已下载的权重缓存，方便点**重试**续传避免重下约 5 GB 的 `xvc.pt`，并提供**清理缓存**按钮；安装校验通过并原子切换成功后自动删除暂存目录。
   - Proposed default (TBD): 卸载 X-VC 仅删除 `~/Library/Application Support/Sonlo/xvc/` 与安装缓存以释放磁盘空间，保留 `voice-profiles/` 中已加密的个人音色档案（重装后无需重录）；若当前选中了个人音色，则自动改回**默认音色**并在确认框明确告知。
@@ -312,11 +311,11 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 #### Rules
 
 - **F5-AC1.** On **音色选择**, the user maintains exactly one saved global voice across **默认音色**, **我的音色**, and **Gemini 预设**. Switching the three-way source tab changes only the visible panel and never mutates the saved global choice. Internally, Sonlo preserves the selected Gemini preset separately from the selected personal voice profile ID and version. Switching voice while PTT is held is blocked; switching voice during an active idle session saves immediately and takes effect at the next session start.
-- **F5-AC2.** **我的音色** appears as a dedicated source tab on **音色选择** that lets the user install X-VC, create, preview, select, rename, or delete local profiles even when no Google API key is configured.
-- **F5-AC3.** Built-in multilingual sample comparison (original translated voice vs personal-voice converted output) routes audio strictly to the user's headphones or system speakers and never writes to `Sonlo Virtual Mic`. Preview is blocked while PTT is held, while X-VC installation is running, or while a translation session is active, and stops immediately on page exit, window close, voice switch, PTT press, or safety events (`ScreenLock`, sleep, quit).
-- **F5-AC4.** **我的音色** isolates X-VC runtime status (**未安装**, **安装中**, **已就绪**, **校验失败**), step-tier selection (`160 ms` 低延迟 default, `200 ms` 稳态), and engine management inside the **本地转换引擎（X-VC）** card; active session states (**准备中**, **已就绪**, **故障**) and session recovery actions (**重试**, **切换至 200 ms 稳态档**, **改用默认音色**, **停止会话**) appear in the top current-voice summary card.
+- **F5-AC2.** **我的音色** appears as a dedicated source tab on **音色选择** that lets the user inspect X-VC runtime status and create, preview, select, rename, or delete local profiles even when no Google API key is configured.
+- **F5-AC3.** Built-in multilingual sample comparison (original translated voice vs personal-voice converted output) routes audio strictly to the user's headphones or system speakers and never writes to `Sonlo Virtual Mic`. Preview is blocked while PTT is held or while a translation session is active, and stops immediately on page exit, window close, voice switch, PTT press, or safety events (`ScreenLock`, sleep, quit).
+- **F5-AC4.** **我的音色** isolates X-VC runtime status (**未检查** / **未安装** / **已就绪** / **校验失败**), step-tier selection (`160 ms` 低延迟 default, `200 ms` 稳态), and engine path/recheck controls inside the **本地转换引擎（X-VC）** card (leaving a clean slot for Phase 2 `F6` installer actions without dead placeholder buttons in Phase 1); active session states (**准备中**, **已就绪**, **故障**) and session recovery actions (**重试**, **切换至 200 ms 稳态档**, **改用默认音色**, **停止会话**) appear in the top current-voice summary card.
 - **F5-AC5.** All controls on **音色选择** and relocated **会议偏好** on **通用** fit cleanly without clipping or horizontal overflow at both default (`820x600 pt`) and minimum (`700x460 pt`) Settings window sizes and expose descriptive Chinese accessibility labels for VoiceOver.
-- **F5-AC6.** 仅浏览**默认音色**或**Gemini 预设**时，不启动 X-VC 检查。打开**音色选择**只读取本地档案列表，不触发重量级 SHA-256 校验。用户主动点**录制我的音色**、**对比试听**、选用个人音色或**重新校验**时，才检查所需组件。组件缺失或校验失败时，在**本地转换引擎（X-VC）**卡片内给出原因、实际目录、**一键安装 X-VC…**（或**修复安装…**）、**导入本地目录…**与**重新校验**。禁止开始录制或转换，也不弹麦克风授权。已有档案和全局勾选保持不变。启动会话仍按 F1 独立校验。
+- **F5-AC6.** 仅浏览**默认音色**或**Gemini 预设**时，不启动 X-VC 检查。打开**音色选择**只读取本地档案列表，不触发重量级 SHA-256 校验。用户主动点**录制我的音色**、**对比试听**、选用个人音色或**重新校验**时，才检查所需组件。Phase 1 中组件缺失或校验失败时，在**本地转换引擎（X-VC）**卡片内给出原因、实际目录、**复制路径**与**重新校验**（Phase 2 `F6` 落地后再接入一键安装与导入入口）。禁止开始录制或转换，也不弹麦克风授权。已有档案和全局勾选保持不变。启动会话仍按 F1 独立校验。
 - **F5-AC7.** 按 F3 授权和录制。提供可选朗读稿、计时和 20 秒标记。录满 20 秒可点**完成录制**，到 30 秒自动结束。提取成功后保存档案，保留原勾选。在原弹窗内切到对比页。首次试听和返回列表遵循下表。已有档案可从对应行重新对比，点名称即可选用。转换档位位于**本地转换引擎（X-VC）**卡片内（仅在组件已就绪时显示）。档位数值表示处理步长，不承诺端到端延迟。
 - **F5-AC8.** **音色选择**页不再提供默认翻译模型选择器，顶部状态卡只读显示当前生效模型并提供**前往模型**链接；默认模型与备用模型继续在**模型**页与菜单栏管理，保持原有重启规则。选用个人音色时，**我的音色**分组提示“使用我的音色时，翻译由 Gemini Live 完成，备用模型暂停使用。”不改写默认或备用模型。下次已指定应用且其预设有效时，在顶部状态卡明确显示应用、预设和**取消本次偏好**。该预设仅覆盖这一次启动。跟随我的音色时沿用全局个人档案。会话期间只用已确认的运行配置显示**本次会话**。音色、模型或档位有差异时再显示**下次启动**。个人音色显示对应档案的名称。准备中禁止说话，停止后不补发按键。
 - **F5-AC9.** 故障提示说明受影响的是录制、试听、安装、单句还是整个会话。试听失败可重新试听，准备失败可重试启动。单句过载不自动重启。160 ms 过载时可选稳态或默认音色，200 ms 过载时不再推荐同一档。更改只影响下次启动。会话中若恢复操作会重启，按钮明确写**重启会话**。按住说话键时禁止改选、切档、删除、安装、卸载和重启，松开后不补执行。
@@ -382,7 +381,7 @@ Tradeoff: isolating X-VC in a local out-of-process runtime adds process supervis
 
 ---
 
-### Feature 6: Built-in X-VC runtime installation and lifecycle management
+### Feature 6: Built-in X-VC runtime installation and lifecycle management [Draft — pending Core ML / MLX prototype]
 
 #### User story
 

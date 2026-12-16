@@ -58,7 +58,7 @@ pub struct ProfileRef {
     pub id: ProfileId,
     pub format_version: u16,
 }
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileSummary {
     pub id: String,
@@ -86,12 +86,44 @@ pub(super) fn private_file() -> OpenOptions {
     options
 }
 pub(super) fn exclusive(path: &Path) -> io::Result<File> {
+    regular(path)?;
     let file = private_file().create(true).truncate(false).open(path)?;
     FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
-fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProfileError> {
-    let tmp = path.with_extension(format!("{}.tmp", ProfileId::generate()?));
+
+pub(super) fn regular(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProfileError> {
+    regular(path)?;
+    let dir = path.parent().ok_or(ProfileError::InvalidId)?;
+    // All replacements run under the same index lock, including crash recovery.
+    let tmp = dir.join(".profile-stage");
+    if regular(&tmp)? {
+        fs::remove_file(&tmp)?;
+    }
     let mut file = private_file().create_new(true).open(&tmp)?;
     let result = file
         .write_all(data)
@@ -100,7 +132,8 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProfileError> {
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    Ok(result?)
+    result?;
+    Ok(sync_dir(dir)?)
 }
 
 pub fn default_profile_store_root() -> Result<PathBuf, ProfileError> {
@@ -111,28 +144,59 @@ pub fn default_profile_store_root() -> Result<PathBuf, ProfileError> {
 }
 
 pub struct ProfileStore {
-    root: PathBuf,
+    pub(super) root: PathBuf,
 }
 impl ProfileStore {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
     pub fn list(&self) -> Result<Vec<ProfileSummary>, ProfileError> {
-        let data = match fs::read(self.root.join("index.json")) {
-            Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(e.into()),
-        };
-        let rows: Vec<ProfileSummary> = serde_json::from_slice(&data)?;
+        if self
+            .root
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(vec![]);
+        }
+        let _lock = self.lock()?;
+        self.list_locked()
+    }
+    pub(super) fn lock(&self) -> Result<File, ProfileError> {
+        private_dir(&self.root)?;
+        Ok(exclusive(&self.root.join(".index.lock"))?)
+    }
+    pub(super) fn list_locked(&self) -> Result<Vec<ProfileSummary>, ProfileError> {
+        let path = self.root.join("index.json");
+        if !regular(&path)? {
+            for item in fs::read_dir(&self.root)? {
+                let name = item?.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".svp")
+                    || matches!(
+                        name.as_ref(),
+                        "names.svpn" | "names.initialized" | ".intent" | ".profile-stage"
+                    )
+                {
+                    return Err(ProfileError::CatalogUnreadable);
+                }
+            }
+            return Ok(vec![]);
+        }
+        let rows: Vec<ProfileSummary> = serde_json::from_slice(&fs::read(path)?)?;
+        let mut seen = std::collections::HashSet::new();
         for row in &rows {
-            row.id.parse::<ProfileId>()?;
+            if row.format_version != SVP_FORMAT_VERSION
+                || !seen.insert(row.id.parse::<ProfileId>()?)
+            {
+                return Err(ProfileError::CatalogUnreadable);
+            }
         }
         Ok(rows)
     }
-    fn path(&self, id: ProfileId) -> PathBuf {
+    pub(super) fn path(&self, id: ProfileId) -> PathBuf {
         self.root.join(format!("{id}.svp"))
     }
-    fn write_index(&self, entries: &[ProfileSummary]) -> Result<(), ProfileError> {
+    pub(super) fn write_index(&self, entries: &[ProfileSummary]) -> Result<(), ProfileError> {
         atomic_write(&self.root.join("index.json"), &serde_json::to_vec(entries)?)
     }
     pub fn save(
@@ -144,9 +208,9 @@ impl ProfileStore {
     ) -> Result<ProfileRef, ProfileError> {
         let id = ProfileId::generate()?;
         let envelope = seal_profile_envelope(&id, model_hash, feature_version, features, key)?;
-        private_dir(&self.root)?;
-        let _lock = exclusive(&self.root.join(".index.lock"))?;
-        let mut entries = self.list()?;
+        let _lock = self.lock()?;
+        self.require_legacy()?;
+        let mut entries = self.list_locked()?;
         let profile = ProfileRef {
             id,
             format_version: SVP_FORMAT_VERSION,
@@ -160,9 +224,17 @@ impl ProfileStore {
                 .as_secs(),
         });
         let path = self.path(id);
+        if !regular(&self.root.join("index.json"))? {
+            self.write_index(&[])?;
+        }
         atomic_write(&path, &envelope)?;
         if let Err(e) = self.write_index(&entries) {
-            let _ = fs::remove_file(path);
+            if self
+                .list_locked()
+                .is_ok_and(|rows| !rows.iter().any(|r| r.id == id.to_string()))
+            {
+                let _ = fs::remove_file(path);
+            }
             return Err(e);
         }
         Ok(profile)
@@ -176,7 +248,21 @@ impl ProfileStore {
         if profile.format_version != SVP_FORMAT_VERSION {
             return Err(ProfileError::IncompatibleVersion);
         }
-        let file = File::open(self.path(profile.id)).map_err(|e| {
+        let _lock = self.lock()?;
+        if !self
+            .list_locked()?
+            .iter()
+            .any(|r| r.id == profile.id.to_string() && r.format_version == profile.format_version)
+        {
+            return Err(ProfileError::Missing);
+        }
+        self.recover_if_needed(key)?;
+        let data = self.envelope(profile.id)?;
+        open_profile_envelope(&data, &profile.id, expected_model_hash, key)
+    }
+    pub(super) fn envelope(&self, id: ProfileId) -> Result<Vec<u8>, ProfileError> {
+        regular(&self.path(id))?;
+        let file = File::open(self.path(id)).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 ProfileError::Missing
             } else {
@@ -185,19 +271,17 @@ impl ProfileStore {
         })?;
         let mut data = Vec::new();
         file.take(MAX_ENVELOPE as u64 + 1).read_to_end(&mut data)?;
-        open_profile_envelope(&data, &profile.id, expected_model_hash, key)
+        Ok(data)
     }
     pub fn delete(&self, id: ProfileId) -> Result<(), ProfileError> {
-        private_dir(&self.root)?;
-        let _lock = exclusive(&self.root.join(".index.lock"))?;
-        let mut entries = self.list()?;
-        entries.retain(|row| row.id != id.to_string());
-        if let Err(e) = fs::remove_file(self.path(id)) {
-            if e.kind() != io::ErrorKind::NotFound {
-                return Err(e.into());
-            }
+        let _lock = self.lock()?;
+        self.require_legacy()?;
+        let mut entries = self.list_locked()?;
+        if !entries.iter().any(|row| row.id == id.to_string()) {
+            return Ok(());
         }
-        self.write_index(&entries)
+        entries.retain(|row| row.id != id.to_string());
+        self.delete_legacy_locked(id, &entries)
     }
 }
 

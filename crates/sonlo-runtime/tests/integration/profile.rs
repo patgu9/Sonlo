@@ -649,53 +649,84 @@ async fn preparation_press_during_live_setup_is_discarded() {
 fn catalog_legacy_migration_preserves_identity() {
     let root = TempDirGuard::new();
     let store = ProfileStore::new(root.0.clone());
-    let key = ProfileKey::from_bytes([3;32]);
-    let bad = ProfileKey::from_bytes([4;32]);
+    let key = ProfileKey::from_bytes([3; 32]);
+    let bad = ProfileKey::from_bytes([4; 32]);
     assert!(store.probe().unwrap().can_create_key);
-    let a = store.save(&[8;32],1,b"a",&key).unwrap();
-    let b = store.save(&[7;32],1,b"b",&key).unwrap();
+    let a = store.save(&[8; 32], 1, b"a", &key).unwrap();
+    let b = store.save(&[7; 32], 1, b"b", &key).unwrap();
     let names = root.0.join("names.svpn");
     let marker = root.0.join("names.initialized");
-    assert!(matches!(store.probe(),Err(ProfileError::KeyRequired)));
+    assert!(matches!(store.probe(), Err(ProfileError::KeyRequired)));
     assert!(store.catalog(&bad).is_err());
     assert!(!names.exists() && !marker.exists());
-    let before = fs::read(root.0.join(format!("{}.svp",a.id))).unwrap();
+    let before = fs::read(root.0.join(format!("{}.svp", a.id))).unwrap();
     let first = store.catalog(&key).unwrap();
-    assert_eq!(first.rows[0].display_name.as_str(),"我的音色 1");
-    assert_eq!(first.rows[1].display_name.as_str(),"我的音色 2");
-    assert_eq!(fs::read(&marker).unwrap(),b"SVN1");
-    let lease = OperationLease::acquire_session(&root.0.join("leases"),Some(a.id)).unwrap();
-    assert!(matches!(store.delete_named(a.id,first.revision,&key),Err(ProfileError::SessionActive)));
-    assert!(matches!(store.rename(a.id,first.revision,"　\n",&key),Err(ProfileError::NameEmpty)));
+    assert_eq!(first.rows[0].display_name.as_str(), "我的音色 1");
+    assert_eq!(first.rows[1].display_name.as_str(), "我的音色 2");
+    assert_eq!(fs::read(&marker).unwrap(), b"SVN1");
+    let lease = OperationLease::acquire_session(&root.0.join("leases"), Some(a.id)).unwrap();
+    assert!(matches!(
+        store.delete_named(a.id, first.revision, &key),
+        Err(ProfileError::SessionActive)
+    ));
+    assert!(matches!(
+        store.rename(a.id, first.revision, "　\n", &key),
+        Err(ProfileError::NameEmpty)
+    ));
     let name = "测试唯一名 é";
-    store.rename(a.id,first.revision,&format!(" {name}　"),&key).unwrap();
+    store
+        .rename(a.id, first.revision, &format!(" {name}　"), &key)
+        .unwrap();
     drop(lease);
-    assert!(matches!(store.rename(b.id,first.revision,"other",&key),Err(ProfileError::CatalogChanged)));
+    assert!(matches!(
+        store.rename(b.id, first.revision, "other", &key),
+        Err(ProfileError::CatalogChanged)
+    ));
     let rev = store.catalog(&key).unwrap().revision;
-    assert!(matches!(store.rename(b.id,rev,name,&key),Err(ProfileError::NameDuplicate)));
-    store.rename(b.id,rev,"测试唯一名 e\u{301}",&key).unwrap();
-    assert_eq!(before,fs::read(root.0.join(format!("{}.svp",a.id))).unwrap());
+    assert!(matches!(
+        store.rename(b.id, rev, name, &key),
+        Err(ProfileError::NameDuplicate)
+    ));
+    store
+        .rename(b.id, rev, "测试唯一名 e\u{301}", &key)
+        .unwrap();
+    assert_eq!(
+        before,
+        fs::read(root.0.join(format!("{}.svp", a.id))).unwrap()
+    );
     assert!(store.delete(a.id).is_err());
-    for entry in fs::read_dir(&root.0).unwrap().flatten().filter(|e|e.path().is_file()) {
-        assert!(!fs::read(entry.path()).unwrap().windows(name.len()).any(|w|w==name.as_bytes()));
+    for entry in fs::read_dir(&root.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file())
+    {
+        assert!(!fs::read(entry.path())
+            .unwrap()
+            .windows(name.len())
+            .any(|w| w == name.as_bytes()));
     }
     let data = fs::read(&names).unwrap();
     assert!(data.starts_with(b"SVN1"));
     fs::remove_file(&marker).unwrap();
     assert!(store.catalog(&bad).is_err());
     assert!(!marker.exists());
-    assert!(store.catalog(&key).unwrap().rows.iter().any(|r|r.display_name.as_str()==name));
-    assert_eq!(fs::read(&names).unwrap(),data);
+    assert!(store
+        .catalog(&key)
+        .unwrap()
+        .rows
+        .iter()
+        .any(|r| r.display_name.as_str() == name));
+    assert_eq!(fs::read(&names).unwrap(), data);
     fs::remove_file(&names).unwrap();
     assert!(store.catalog(&key).is_err());
     assert!(!names.exists());
-    fs::write(&names,b"SVN1").unwrap();
+    fs::write(&names, b"SVN1").unwrap();
     assert!(store.catalog(&key).is_err());
-    assert_eq!(fs::read(&names).unwrap(),b"SVN1");
-    fs::write(&names,data).unwrap();
-    fs::write(&marker,b"oops").unwrap();
+    assert_eq!(fs::read(&names).unwrap(), b"SVN1");
+    fs::write(&names, data).unwrap();
+    fs::write(&marker, b"oops").unwrap();
     assert!(store.probe().is_err());
-    fs::write(&marker,b"SVN1").unwrap();
+    fs::write(&marker, b"SVN1").unwrap();
     fs::remove_file(root.0.join("index.json")).unwrap();
     assert!(store.catalog(&key).is_err());
     assert!(store.probe().is_err());
@@ -706,30 +737,42 @@ fn catalog_legacy_migration_preserves_identity() {
 fn catalog_interrupted_delete_revokes_access() {
     let root = TempDirGuard::new();
     let store = ProfileStore::new(root.0.clone());
-    let key = ProfileKey::from_bytes([3;32]);
+    let key = ProfileKey::from_bytes([3; 32]);
     let cancelled = CommitGate::default();
     assert!(cancelled.cancel());
-    assert!(matches!(store.save_named(&[0;32],1,b"x",&key,&cancelled),Err(ProfileError::Cancelled)));
+    assert!(matches!(
+        store.save_named(&[0; 32], 1, b"x", &key, &cancelled),
+        Err(ProfileError::Cancelled)
+    ));
     assert!(store.list().unwrap().is_empty());
     let gate = CommitGate::default();
-    let row = store.save_named(&[0;32],1,b"x",&key,&gate).unwrap();
+    let row = store.save_named(&[0; 32], 1, b"x", &key, &gate).unwrap();
     assert!(!gate.cancel());
-    assert_eq!(row.display_name.as_str(),"我的音色 1");
+    assert_eq!(row.display_name.as_str(), "我的音色 1");
     let id = row.summary.id.parse().unwrap();
-    let profile = ProfileRef{id,format_version:1};
+    let profile = ProfileRef {
+        id,
+        format_version: 1,
+    };
     let dir = root.0.join("tasks/test");
     fs::create_dir_all(dir.join("preview.wav")).unwrap();
-    fs::write(dir.join(format!(".preview-{id}")),[]).unwrap();
+    fs::write(dir.join(format!(".preview-{id}")), []).unwrap();
     let rev = store.catalog(&key).unwrap().revision;
-    assert!(matches!(store.delete_named(id,rev,&key),Err(ProfileError::CleanupPending)));
+    assert!(matches!(
+        store.delete_named(id, rev, &key),
+        Err(ProfileError::CleanupPending)
+    ));
     assert!(store.list().unwrap().is_empty());
-    assert!(matches!(store.load(&profile,&[0;32],&key),Err(ProfileError::Missing)));
+    assert!(matches!(
+        store.load(&profile, &[0; 32], &key),
+        Err(ProfileError::Missing)
+    ));
     fs::remove_dir(dir.join("preview.wav")).unwrap();
     for _ in 0..2 {
         let reopened = ProfileStore::new(root.0.clone());
         assert!(reopened.catalog(&key).unwrap().rows.is_empty());
         assert!(!reopened.probe().unwrap().can_create_key);
-        assert!(reopened.catalog(&ProfileKey::from_bytes([5;32])).is_err());
+        assert!(reopened.catalog(&ProfileKey::from_bytes([5; 32])).is_err());
     }
     assert!(!root.0.join(format!("{id}.svp")).exists());
 }
@@ -738,38 +781,64 @@ fn catalog_interrupted_delete_revokes_access() {
 #[test]
 fn catalog_concurrent_writers_preserve_unique_names() {
     let root = TempDirGuard::new();
-    let key = ProfileKey::from_bytes([2;32]);
+    let key = ProfileKey::from_bytes([2; 32]);
     let store = ProfileStore::new(root.0.clone());
     std::thread::scope(|s| {
         for _ in 0..2 {
-            s.spawn(||ProfileStore::new(root.0.clone()).save_named(&[0;32],1,b"x",&key,&CommitGate::default()).unwrap());
+            s.spawn(|| {
+                ProfileStore::new(root.0.clone())
+                    .save_named(&[0; 32], 1, b"x", &key, &CommitGate::default())
+                    .unwrap()
+            });
         }
     });
     let page = store.catalog(&key).unwrap();
-    assert_eq!(page.rows.len(),2);
-    assert_ne!(page.rows[0].display_name.as_str(),page.rows[1].display_name.as_str());
-    let ids = page.rows.iter().map(|row|row.summary.id.parse().unwrap()).collect::<Vec<ProfileId>>();
+    assert_eq!(page.rows.len(), 2);
+    assert_ne!(
+        page.rows[0].display_name.as_str(),
+        page.rows[1].display_name.as_str()
+    );
+    let ids = page
+        .rows
+        .iter()
+        .map(|row| row.summary.id.parse().unwrap())
+        .collect::<Vec<ProfileId>>();
     let results = std::thread::scope(|s| {
-        let jobs = ids.iter().map(|id|s.spawn(||ProfileStore::new(root.0.clone()).rename(*id,page.revision,"same",&key))).collect::<Vec<_>>();
-        jobs.into_iter().map(|j|j.join().unwrap()).collect::<Vec<_>>()
+        let jobs = ids
+            .iter()
+            .map(|id| {
+                s.spawn(|| {
+                    ProfileStore::new(root.0.clone()).rename(*id, page.revision, "same", &key)
+                })
+            })
+            .collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap())
+            .collect::<Vec<_>>()
     });
-    assert_eq!(results.iter().filter(|r|r.is_ok()).count(),1);
-    assert!(results.iter().any(|r|matches!(r,Err(ProfileError::CatalogChanged))));
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(results
+        .iter()
+        .any(|r| matches!(r, Err(ProfileError::CatalogChanged))));
 }
 
 /// [TC-RT-204] Residual features do not grant access after index publication.
 #[test]
 fn profile_unindexed_feature_blocks_load() {
     let root = TempDirGuard::new();
-    let key = ProfileKey::from_bytes([1;32]);
+    let key = ProfileKey::from_bytes([1; 32]);
     let store = ProfileStore::new(root.0.clone());
-    let p = store.save(&[0;32],1,b"x",&key).unwrap();
-    fs::write(root.0.join("index.json"),b"[]").unwrap();
-    assert!(matches!(store.load(&p,&[0;32],&key),Err(ProfileError::Missing)));
-    #[cfg(unix)] {
+    let p = store.save(&[0; 32], 1, b"x", &key).unwrap();
+    fs::write(root.0.join("index.json"), b"[]").unwrap();
+    assert!(matches!(
+        store.load(&p, &[0; 32], &key),
+        Err(ProfileError::Missing)
+    ));
+    #[cfg(unix)]
+    {
         let lock = root.0.join(".index.lock");
         fs::remove_file(&lock).unwrap();
-        std::os::unix::fs::symlink(root.0.join("index.json"),lock).unwrap();
+        std::os::unix::fs::symlink(root.0.join("index.json"), lock).unwrap();
         assert!(store.list().is_err());
     }
 }
@@ -777,16 +846,26 @@ fn profile_unindexed_feature_blocks_load() {
 /// [TC-RT-205] Reopen actual files at each create and delete publication boundary.
 #[test]
 fn catalog_crash_images_recover_twice() {
-    for (op,indexed,feature,named) in [
-        ("create",false,false,false),("create",false,true,false),
-        ("create",false,true,true),("create",true,true,true),
-        ("delete",true,true,true),("delete",false,true,true),
-        ("delete",false,false,true),("delete",false,false,false)
+    for (op, indexed, feature, named) in [
+        ("create", false, false, false),
+        ("create", false, true, false),
+        ("create", false, true, true),
+        ("create", true, true, true),
+        ("delete", true, true, true),
+        ("delete", false, true, true),
+        ("delete", false, false, true),
+        ("delete", false, false, false),
     ] {
         let root = TempDirGuard::new();
         let store = ProfileStore::new(root.0.clone());
-        let key = ProfileKey::from_bytes([1;32]);
-        let save = ||store.save_named(&[1;32],1,b"x",&key,&CommitGate::default()).unwrap().summary.id;
+        let key = ProfileKey::from_bytes([1; 32]);
+        let save = || {
+            store
+                .save_named(&[1; 32], 1, b"x", &key, &CommitGate::default())
+                .unwrap()
+                .summary
+                .id
+        };
         let other = save();
         let index = root.0.join("index.json");
         let names = root.0.join("names.svpn");
@@ -794,18 +873,24 @@ fn catalog_crash_images_recover_twice() {
         let old_names = fs::read(&names).unwrap();
         let id = save();
         let path = root.0.join(format!("{id}.svp"));
-        if !indexed {fs::write(&index,old_index).unwrap();}
-        if !feature {fs::remove_file(&path).unwrap();}
-        if !named {fs::write(&names,old_names).unwrap();}
+        if !indexed {
+            fs::write(&index, old_index).unwrap();
+        }
+        if !feature {
+            fs::remove_file(&path).unwrap();
+        }
+        if !named {
+            fs::write(&names, old_names).unwrap();
+        }
         let intent = root.0.join(".intent");
-        fs::write(&intent,json!({"op":op,"id":id}).to_string()).unwrap();
-        assert!(store.catalog(&ProfileKey::from_bytes([0;32])).is_err());
+        fs::write(&intent, json!({"op":op,"id":id}).to_string()).unwrap();
+        assert!(store.catalog(&ProfileKey::from_bytes([0; 32])).is_err());
         assert!(intent.exists());
         for _ in 0..2 {
             let page = ProfileStore::new(root.0.clone()).catalog(&key).unwrap();
-            assert_eq!(page.rows.len(),1+usize::from(indexed));
-            assert!(page.rows.iter().any(|r|r.summary.id==other));
-            assert_eq!(path.exists(),indexed);
+            assert_eq!(page.rows.len(), 1 + usize::from(indexed));
+            assert!(page.rows.iter().any(|r| r.summary.id == other));
+            assert_eq!(path.exists(), indexed);
             assert!(!intent.exists());
         }
     }

@@ -2571,7 +2571,7 @@ extension UILifecycleTests {
     @MainActor private static var clickNumber = 0
 
     @MainActor
-    private func clickControl(in window: NSWindow, frame: NSRect) throws {
+    func clickControl(in window: NSWindow, frame: NSRect) throws {
         let root = try #require(window.contentView)
         let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
         try #require(root.bounds.contains(point))

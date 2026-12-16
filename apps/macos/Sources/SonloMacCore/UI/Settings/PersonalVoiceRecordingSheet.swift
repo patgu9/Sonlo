@@ -34,7 +34,7 @@ struct PersonalVoiceRecordingSheet: View {
     }
 
     private var cancel: some View {
-        Button("取消") { model.cancelPersonalVoiceRecording() }.keyboardShortcut(.cancelAction)
+        Button("取消") { model.cancelPersonalVoiceRecording() }.keyboardShortcut(.cancelAction).settingsControlLabel("取消")
     }
 
     @ViewBuilder private var recording: some View {
@@ -116,7 +116,7 @@ struct PersonalVoiceRecordingSheet: View {
         let comparing = new || draft.editor == .compare
         Text(deleting ? "删除个人音色？" : comparing ? "听听你的译音" : "重命名个人音色").font(.headline)
         if deleting {
-            ScrollView { Text(draft.target.name).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+            ScrollView { Text(draft.target.name).settingsControlLabel(draft.target.name).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 .frame(height: 70)
             Text("删除后需要重新录制。")
             if case .personal(let id, _) = model.selectedVoiceSource, id == draft.target.id {
@@ -131,7 +131,7 @@ struct PersonalVoiceRecordingSheet: View {
             TextField("音色名称", text: Binding(get: { state.draft?.input ?? "" }, set: {
                 state.draft?.input = $0
                 state.editorError = nil
-            })).focused($naming).onAppear { naming = true }.disabled(submitting)
+            })).settingsControlLabel("音色名称").focused($naming).onAppear { naming = true }.disabled(submitting)
         }
         if let code = model.nameError ?? state.editorError {
             Text(SessionFailureMapper.chineseMessage(forSafeCode: code))
@@ -160,14 +160,17 @@ struct PersonalVoiceRecordingSheet: View {
             if submitting { ProgressView().controlSize(.small) }
             if deleting {
                 Button("删除", role: .destructive) { save(.saveOnly) }
+                    .settingsControlLabel("删除")
                     .disabled(submitting || model.deletionBlocked(draft.target.id))
             } else {
                 if draft.editor != .compare {
                     Button(new ? "仅保存" : "保存") { save(.saveOnly) }
+                        .settingsControlLabel(new ? "仅保存" : "保存")
                         .disabled(submitting || model.nameError != nil)
                 }
                 if comparing {
                     Button("使用此音色") { save(.use) }.buttonStyle(.borderedProminent)
+                        .settingsControlLabel("使用此音色")
                         .disabled(submitting || model.nameError != nil || model.voiceChangesBlocked)
                 }
             }
@@ -180,6 +183,6 @@ struct PersonalVoiceRecordingSheet: View {
         let playing = state.preview == mode && model.personalVoicePlayer.active
         return Button { model.togglePersonalVoicePreview(mode) } label: {
             Label(label, systemImage: playing ? "stop.fill" : "play.fill")
-        }.accessibilityLabel((playing ? "停止" : "试听") + label)
+        }.settingsControlLabel((playing ? "停止" : "试听") + label)
     }
 }

@@ -993,3 +993,15 @@ fn profile_lease_symlink_blocks_delete() {
     std::os::unix::fs::symlink(&outside, leases.join("session.lease")).unwrap();
     assert!(OperationLease::acquire_delete(&leases, ProfileId::generate().unwrap()).is_err());
 }
+
+/// [TC-RT-214] An old preview proves that the directory is not a fresh recording store.
+#[test]
+fn catalog_preview_artifact_blocks_key_creation() {
+    let root=TempDirGuard::new();
+    let store=ProfileStore::new(root.0.clone());
+    let task=root.0.join("tasks/interrupted");
+    fs::create_dir_all(&task).unwrap();
+    fs::write(task.join(format!(".preview-{}",ProfileId::generate().unwrap())),[]).unwrap();
+    fs::write(task.join("preview.wav"),b"audio").unwrap();
+    assert!(!store.probe().unwrap().can_create_key);
+}

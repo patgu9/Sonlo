@@ -63,6 +63,7 @@ async fn exercise(case: Case) {
     )
     .await;
     let mut config = mock_session_config(url, Some(1));
+    config.pipeline = sonlo_ai::TranslationPipeline::LivePrompt;
     let path = std::env::temp_dir().join(format!("sonlo-voice-{}-{case:?}", std::process::id()));
     std::fs::create_dir(&path).expect("new dump directory");
     let dumps = Dumps(path);
@@ -198,4 +199,32 @@ async fn voice_stage_factory_failure_suppresses_original() {
 #[tokio::test]
 async fn voice_stage_lock_discards_inflight_and_recovers() {
     exercise(Case::Lock).await;
+}
+
+/// [TC-RT-106] Personal voice rejects preset, translation and fallback conflicts before connection.
+#[tokio::test]
+async fn voice_stage_conflicts_fail_before_connect() {
+    use sonlo_ai::TranslationPipeline::{LivePrompt, LiveTranslate};
+    for (pipeline, backup_pipeline, voice_name) in [
+        (LiveTranslate, None, None),
+        (LivePrompt, Some(LiveTranslate), None),
+        (
+            LivePrompt,
+            None,
+            Some(sonlo_ai::GeminiVoice::new("Kore").expect("voice")),
+        ),
+    ] {
+        let config = sonlo_runtime::SessionConfig {
+            pipeline,
+            backup_pipeline,
+            voice_name,
+            ..mock_session_config(String::new(), Some(1))
+        };
+        let stage = VoiceStage::new(|| Err(VoiceError), VoiceLimits::default());
+        let (_, rx) = tokio::sync::mpsc::channel(1);
+        assert!(matches!(
+            run_session_with_voice_stage(config, rx, |_| {}, stage).await,
+            Err(sonlo_runtime::RuntimeError::Config(_))
+        ));
+    }
 }

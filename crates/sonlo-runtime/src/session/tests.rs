@@ -163,7 +163,10 @@ async fn buffered_playback(close_on_finish: bool) -> (Vec<i16>, bool) {
     let report = tokio::time::timeout(
         Duration::from_secs(12),
         Box::pin(run_actor(
-            server::mock_session_config(url, Some(turns)),
+            SessionConfig {
+                pipeline: sonlo_ai::TranslationPipeline::LivePrompt,
+                ..server::mock_session_config(url, Some(turns))
+            },
             rx,
             on_event,
             SystemDevices::new(load_device_manifest().unwrap()),
@@ -197,4 +200,39 @@ async fn voice_stage_next_turn_failure_preserves_pending_audio() {
         buffered_playback(false).await,
         (vec![101, 102, 201, 202], false)
     );
+}
+
+/// [TC-RT-114] A preset and the default voice never inspect or launch X-VC.
+#[tokio::test]
+async fn ordinary_sessions_skip_personal_runtime() {
+    for voice_name in [
+        None,
+        Some(sonlo_ai::GeminiVoice::new("Kore").expect("voice")),
+    ] {
+        let (tx, rx) = mpsc::channel(8);
+        let url = server::spawn_controlled_server(None, true, true, None, None).await;
+        let cfg = SessionConfig {
+            voice_name,
+            pipeline: sonlo_ai::TranslationPipeline::LivePrompt,
+            ..server::mock_session_config(url, None)
+        };
+        let mut started = false;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            run_session(cfg, rx, |ev| {
+                if matches!(ev, SessionEvent::StartupReady(_)) {
+                    started = true;
+                    tx.try_send(SessionCommand::Stop).expect("stop");
+                }
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("session");
+        assert!(started);
+        assert_eq!(
+            crate::xvc::RUNTIME_ACCESSES.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
 }

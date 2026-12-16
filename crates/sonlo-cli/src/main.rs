@@ -402,3 +402,27 @@ async fn main() -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
+
+/// [TC-CLI-080] Reference mode is exclusive and accepts only supported step sizes.
+#[test]
+fn personal_voice_options_reject_conflicts() {
+    let args = [
+        "sonlo-cli",
+        "ptt",
+        "--personal-voice-reference",
+        "ref.wav",
+        "--xvc-runtime",
+        "runtime",
+    ];
+    for (key, value, ok) in [
+        ("--voice", "Kore", false),
+        ("--voice-step-ms", "180", false),
+        ("--voice-step-ms", "160", true),
+        ("--voice-step-ms", "200", true),
+    ] {
+        assert_eq!(
+            Cli::try_parse_from(args.into_iter().chain([key, value])).is_ok(),
+            ok
+        );
+    }
+}

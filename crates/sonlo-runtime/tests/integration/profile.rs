@@ -597,7 +597,7 @@ fn crashed_helper_releases_stale_artifacts() {
     assert!(!root.0.join("orphan").exists());
 }
 
-/// [TC-RT-136] The preparation phase lasts through Live setup until StartupReady.
+/// [TC-RT-136] The preparation phase lasts through Live setup until `StartupReady`.
 #[tokio::test]
 async fn preparation_press_during_live_setup_is_discarded() {
     use futures_util::StreamExt;

@@ -350,3 +350,29 @@ extension PersonalVoiceTests {
         #expect(model.selectedVoiceSource == .defaultVoice)
     }
 }
+
+extension PersonalVoiceTests {
+    /// [TC-MAC-726]
+    @Test func session_rename_refreshesActualAndRedactsPresentation() async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        let row = try #require(model.personalVoice.snapshot?.rows.first)
+        await model.perform(.use(row))
+        model.startSession()
+        try await emit(.sessionReady(targetLang: "en", route: "", aecStatus: "", confirmed:
+            .init(pipeline: .livePrompt, modelID: "live", inputDevice: nil, monitorSpeakers: false,
+                  voice: nil, personalVoiceID: id, personalVoiceStepMs: 160)))
+        model.setPersonalVoiceTier(.steady200)
+        model.editVoice(row, as: .rename)
+        model.personalVoice.draft?.input = "隐私名称"
+        await model.finishComparison(.saveOnly)
+        #expect(model.currentVoiceTitle?.contains("160") == true && model.nextVoiceTitle.contains("200"))
+        let menu = MenuBarPresentation.make(from: model)
+        #expect(menu.configurationHeaderTitle.contains("隐私名称"))
+        #expect(!String(reflecting: menu).contains("隐私名称"))
+        #expect(engine.snapshotState().configs.count == 1)
+        #expect(model.deletionBlocked(id))
+    }
+}

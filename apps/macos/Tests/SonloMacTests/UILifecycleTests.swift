@@ -2728,9 +2728,14 @@ extension UILifecycleTests {
         let second = try #require(measured.bounds["Zephyr"])
         let third = try #require(measured.bounds["Voicea"])
         #expect(first.midY < second.midY && second.midY < third.midY)
+        let local = try #require(measured.bounds["录制我的音色"])
+        #expect(second.midY < local.midY && local.midY < third.midY)
         try click("默认音色")
-        await layout(window) { measured.bounds["Voicea"]?.midY == second.midY }
+        await layout(window) { (measured.bounds["Voicea"]?.midY ?? .infinity) < third.midY }
         #expect(model.geminiVoice == nil)
-        #expect(try #require(measured.bounds["Voicea"]).midY == second.midY)
+        let unpinned = try #require(measured.bounds["Voicea"])
+        let record = try #require(measured.bounds["录制我的音色"])
+        #expect(first.midY < record.midY && record.midY < unpinned.midY && unpinned.midY < third.midY)
+        #expect(abs(scroll.documentVisibleRect.minY - top) <= 1)
     }
 }

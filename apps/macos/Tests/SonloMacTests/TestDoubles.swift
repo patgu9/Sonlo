@@ -380,6 +380,8 @@ actor FakePersonalVoices {
     static let profile = PersonalVoiceProfileSummary(id: String(repeating: "a", count: 32),
                                                       formatVersion: 1, createdAtUnix: 1)
     var profiles: [PersonalVoiceProfileSummary] = []
+    private var pages: [VoiceCatalogPage] = []
+    func enqueue(_ pages: [VoiceCatalogPage]) { self.pages = pages }
     var checks = 0
     func check() -> PersonalVoiceRuntimeStatus { checks += 1; return runtime }
     var name = "我的音色 1"
@@ -389,6 +391,7 @@ actor FakePersonalVoices {
         let revision = String(repeating: "a", count: 63) + String(generation)
         switch command {
         case .catalog:
+            if !pages.isEmpty { return .catalog(pages.removeFirst()) }
             return .catalog(.init(revision: revision, rows: profiles.map { NamedVoice(summary: $0, name: name) },
                                   next_cursor: nil, can_create_key: nil))
         case let .renameVoice(_, _, _, expected, new):

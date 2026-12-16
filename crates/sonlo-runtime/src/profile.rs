@@ -11,6 +11,23 @@ pub use store::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
+    #[error("CatalogUnreadable")]
+    CatalogUnreadable,
+    #[error("CatalogChanged")]
+    CatalogChanged,
+    #[error("NameEmpty")]
+    NameEmpty,
+    #[error("NameDuplicate")]
+    NameDuplicate,
+    #[error("CleanupPending")]
+    CleanupPending,
+    #[error("KeyRequired")]
+    KeyRequired,
+    #[error("Cancelled")]
+    Cancelled,
+    #[error("SessionActive")]
+    SessionActive,
+
     #[error("invalid profile or task identifier")]
     InvalidId,
     #[error("invalid profile key")]
@@ -30,3 +47,6 @@ pub enum ProfileError {
     #[error("profile storage unavailable")]
     Io(#[from] std::io::Error),
 }
+
+mod names;
+pub use names::*;

@@ -128,7 +128,7 @@ pub fn delete_personal_voice(profile_id: &str, profile_dir: Option<&Path>) -> Re
     })
 }
 
-pub fn profile_code(error: ProfileError) -> &'static str {
+pub fn profile_code(error: &ProfileError) -> &'static str {
     match error {
         ProfileError::KeyRequired => "profile_key_required",
         ProfileError::NameEmpty => "name_empty",
@@ -290,7 +290,7 @@ pub async fn extract_personal_voice(
             gate,
         )
         .map(|row| row.summary.into())
-        .map_err(profile_code)
+        .map_err(|e| profile_code(&e))
 }
 
 fn sample_path(dir: Option<&Path>, id: &str) -> TaskResult<PathBuf> {

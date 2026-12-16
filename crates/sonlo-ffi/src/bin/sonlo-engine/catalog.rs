@@ -116,13 +116,13 @@ fn page(
     Ok(Reply::PersonalVoiceCatalog(result))
 }
 
-fn store(dir: Option<String>) -> Result<ProfileStore, &'static str> {
-    profile_root(dir.as_deref().map(Path::new))
+fn store(dir: Option<&str>) -> Result<ProfileStore, &'static str> {
+    profile_root(dir.map(Path::new))
         .map(ProfileStore::new)
         .map_err(|_| "catalog_unreadable")
 }
 fn key(secret: &Zeroizing<String>) -> Result<ProfileKey, &'static str> {
-    ProfileKey::from_base64(secret).map_err(profile_code)
+    ProfileKey::from_base64(secret).map_err(|e| profile_code(&e))
 }
 pub(super) fn handle(id: NonZeroU64, command: HelperCommand) -> Result<Reply, &'static str> {
     match command {
@@ -131,12 +131,12 @@ pub(super) fn handle(id: NonZeroU64, command: HelperCommand) -> Result<Reply, &'
             profile_key,
             cursor,
         } => {
-            let store = store(profile_dir)?;
+            let store = store(profile_dir.as_deref())?;
             let catalog = match profile_key {
                 Some(secret) => store.catalog(&key(&secret)?),
                 None => store.probe(),
             }
-            .map_err(profile_code)?;
+            .map_err(|e| profile_code(&e))?;
             page(id, catalog, cursor)
         }
         HelperCommand::PersonalVoiceRename {
@@ -146,14 +146,14 @@ pub(super) fn handle(id: NonZeroU64, command: HelperCommand) -> Result<Reply, &'
             expected_revision,
             display_name,
         } => {
-            store(profile_dir)?
+            store(profile_dir.as_deref())?
                 .rename(
                     profile_id.parse().map_err(|_| "invalid_config")?,
                     revision(&expected_revision)?,
                     &display_name,
                     &key(&profile_key)?,
                 )
-                .map_err(profile_code)?;
+                .map_err(|e| profile_code(&e))?;
             Ok(Reply::Ok {})
         }
         HelperCommand::PersonalVoiceDeleteNamed {
@@ -162,13 +162,13 @@ pub(super) fn handle(id: NonZeroU64, command: HelperCommand) -> Result<Reply, &'
             profile_key,
             expected_revision,
         } => {
-            store(profile_dir)?
+            store(profile_dir.as_deref())?
                 .delete_named(
                     profile_id.parse().map_err(|_| "invalid_config")?,
                     revision(&expected_revision)?,
                     &key(&profile_key)?,
                 )
-                .map_err(profile_code)?;
+                .map_err(|e| profile_code(&e))?;
             Ok(Reply::Ok {})
         }
         _ => Err("invalid_command"),

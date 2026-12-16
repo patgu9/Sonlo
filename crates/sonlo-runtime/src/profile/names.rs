@@ -214,18 +214,18 @@ impl ProfileStore {
     fn files(&self) -> Result<(bool, bool, bool), ProfileError> {
         let marker = self.root.join(MARKER);
         let initialized = regular(&marker)?;
-        let named = regular(&self.root.join(NAMES))?;
+        let has_ciphertext = regular(&self.root.join(NAMES))?;
         let pending = regular(&self.root.join(INTENT))?;
-        if initialized && (!named || fs::read(marker)? != MAGIC) {
+        if initialized && (!has_ciphertext || fs::read(marker)? != MAGIC) {
             return Err(Invalid);
         }
-        if named {
+        if has_ciphertext {
             let file = self.root.join(NAMES);
             if fs::metadata(&file)?.len() < 44 || !fs::read(file)?.starts_with(MAGIC) {
                 return Err(Invalid);
             }
         }
-        Ok((initialized, named, pending))
+        Ok((initialized, has_ciphertext, pending))
     }
     pub(super) fn require_legacy(&self) -> Result<(), ProfileError> {
         if self.files()? != (false, false, false) {
@@ -236,8 +236,8 @@ impl ProfileStore {
     pub fn probe(&self) -> Result<NamedCatalog, ProfileError> {
         let _lock = self.lock()?;
         let rows = self.list_locked()?;
-        let (initialized, named, pending) = self.files()?;
-        if !rows.is_empty() || pending || named && !initialized {
+        let (initialized, has_ciphertext, pending) = self.files()?;
+        if !rows.is_empty() || pending || has_ciphertext && !initialized {
             return Err(ProfileError::KeyRequired);
         }
         let mut fresh = true;
@@ -300,9 +300,9 @@ impl ProfileStore {
     fn state(&self, key: &ProfileKey, creating: bool) -> Result<State, ProfileError> {
         let mut rows = self.list_locked()?;
         rows.sort_by(|a, b| (a.created_at_unix, &a.id).cmp(&(b.created_at_unix, &b.id)));
-        let (initialized, named, pending) = self.files()?;
+        let (initialized, has_ciphertext, pending) = self.files()?;
         let path = self.root.join(NAMES);
-        let mut names = if named {
+        let mut names = if has_ciphertext {
             open(&fs::read(&path)?, key)?
         } else {
             Names::new()
@@ -323,7 +323,7 @@ impl ProfileStore {
                 open_profile_envelope(&data, &id, hash, key)?;
             }
         }
-        if !named && !pending {
+        if !has_ciphertext && !pending {
             for entry in fs::read_dir(&self.root)? {
                 let entry = entry?;
                 let file = entry.file_name();
@@ -338,7 +338,7 @@ impl ProfileStore {
         if pending {
             let intent: Intent = serde_json::from_slice(&fs::read(self.root.join(INTENT))?)?;
             let id = intent.id.parse()?;
-            if !named && intent.op == Op::Create {
+            if !has_ciphertext && intent.op == Op::Create {
                 return Err(Invalid);
             }
             if !ids.contains(intent.id.as_str()) {
@@ -361,10 +361,10 @@ impl ProfileStore {
         if creating && !regular(&self.root.join("index.json"))? {
             self.write_index(&[])?;
         }
-        if changed || creating && !named {
+        if changed || creating && !has_ciphertext {
             atomic_write(&path, &seal(&names, key)?)?;
         }
-        if !initialized && (named || creating || changed) {
+        if !initialized && (has_ciphertext || creating || changed) {
             atomic_write(&self.root.join(MARKER), MAGIC)?;
         }
         if pending || regular(&self.root.join(".profile-stage"))? {

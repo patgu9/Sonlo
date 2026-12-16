@@ -798,23 +798,18 @@ fn catalog_concurrent_writers_preserve_unique_names() {
         page.rows[0].display_name.as_str(),
         page.rows[1].display_name.as_str()
     );
-    let ids = page
-        .rows
-        .iter()
-        .map(|row| row.summary.id.parse().unwrap())
-        .collect::<Vec<ProfileId>>();
     let results = std::thread::scope(|s| {
-        let jobs = ids
-            .iter()
-            .map(|id| {
-                s.spawn(|| {
-                    ProfileStore::new(root.0.clone()).rename(*id, page.revision, "same", &key)
-                })
+        let jobs = [&page.rows[0], &page.rows[1]].map(|row| {
+            s.spawn(|| {
+                ProfileStore::new(root.0.clone()).rename(
+                    row.summary.id.parse().unwrap(),
+                    page.revision,
+                    "same",
+                    &key,
+                )
             })
-            .collect::<Vec<_>>();
-        jobs.into_iter()
-            .map(|j| j.join().unwrap())
-            .collect::<Vec<_>>()
+        });
+        jobs.map(|j| j.join().unwrap())
     });
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     assert!(results

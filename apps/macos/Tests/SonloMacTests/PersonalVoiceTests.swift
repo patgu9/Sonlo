@@ -17,6 +17,17 @@ private final class PreviewOutput: AudioOutputRouteChecking, AudioSamplePlaying 
 }
 
 @MainActor
+private final class RecordingCapture: PersonalVoiceAudioCapturing {
+    var isRecording = false
+    var duration: Double { 1 }
+    func start(at url: URL) throws {
+        try Data([1]).write(to: url)
+        isRecording = true
+    }
+    func stop() { isRecording = false }
+}
+
+@MainActor
 struct PersonalVoiceTests {
     let defaults = EphemeralUserDefaults()
     let engine = FakeEngineClient()
@@ -88,6 +99,7 @@ struct PersonalVoiceTests {
             .init(pipeline: .livePrompt, modelID: "live", inputDevice: nil, monitorSpeakers: false,
                   voice: nil, personalVoiceID: id, personalVoiceStepMs: 160)))
         #expect(model.personalVoice.status == .ready(profileID: id, stepMs: 160))
+        #expect(MenuBarPresentation.make(from: model).configurationHeaderTitle.contains("我的音色"))
         model.handleHotkeyPressed()
         model.setVoice(kore)
         model.setPersonalVoiceTier(.steady200)
@@ -145,7 +157,7 @@ struct PersonalVoiceTests {
         #expect(missing.kind == .runtimeMissing(expectedDir: runtime.expectedDir))
         #expect(missing.offersRetry && missing.offersDefaultVoiceFallback)
         await engine.voices.setReady(true)
-        await model.refreshPersonalVoice()
+        await model.retryPersonalVoice(missing)
         #expect(model.personalVoice.status == .selected)
         model.startSession()
         try await emit(.voicePreparationFailed(code: "timeout", message: "opaque"))
@@ -164,6 +176,62 @@ struct PersonalVoiceTests {
         #expect(engine.snapshotState().configs.last?.voice == nil)
     }
 
+    @Test func liveProfileRemainsProtectedAfterIdleSelectionChange() async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        _ = await engine.voices.extract("fixture")
+        model.selectPersonalVoice(profileID: id, version: 1)
+        model.startSession()
+        try await emit(.preparingVoice(stepMs: 160))
+        model.handleHotkeyPressed()
+        try await emit(.sessionReady(targetLang: "en", route: "", aecStatus: "", confirmed:
+            .init(pipeline: .livePrompt, modelID: "live", inputDevice: nil, monitorSpeakers: false,
+                  voice: nil, personalVoiceID: id, personalVoiceStepMs: 160)))
+        model.handleHotkeyPressed()
+        model.handleHotkeyReleased()
+        #expect(engine.snapshotState().sessions.first?.commands().isEmpty == true)
+        model.selectPersonalVoice(profileID: String(repeating: "b", count: 32), version: 1)
+        await model.deletePersonalVoice(profileID: id)
+        let profiles = await engine.voices.profiles
+        #expect(profiles == [FakePersonalVoices.profile])
+        #expect(model.isSessionRunning && model.needsSessionRestart)
+        try await emit(.voiceWorkerFailed(code: "exited", message: "opaque"))
+        #expect(model.lastErrorMessage == SessionFailureMapper.chineseMessage(forSafeCode: "worker_failed"))
+        model.stopSession()
+        guard case .fault(let fault) = model.personalVoice.status else { Issue.record("Lost worker fault"); return }
+        #expect(fault.kind == .workerFailed)
+    }
+
+    @Test func meetingPresetOverridesOnlyTheNextPersonalLaunch() throws {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        model.selectPersonalVoice(profileID: id, version: 1)
+        let voice = try #require(GeminiVoice("Kore"))
+        #expect(model.saveMeetingPreference(bundleID: "org.call", language: "ja", voice: voice))
+        model.selectMeetingApps(["org.call"])
+        model.startSession()
+        let config = try #require(engine.snapshotState().configs.last)
+        #expect(config.voice == voice && config.personalVoice == nil)
+        model.stopSession()
+        model.startSession()
+        #expect(engine.snapshotState().configs.last?.personalVoice?.profileID == id)
+        timer.fire()
+        #expect(!model.isSessionRunning && !timer.hasPendingTimer)
+        #expect(model.lastErrorMessage == SessionFailureMapper.chineseMessage(forSafeCode: "timeout"))
+    }
+
+    @Test func missingProfileRevertsWithoutReactivatingSavedGeminiVoice() async {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        model.setVoice(GeminiVoice("Kore"))
+        model.selectPersonalVoice(profileID: id, version: 1)
+        await model.refreshPersonalVoice()
+        let restored = makeModel()
+        #expect(restored.selectedVoiceSource == .defaultVoice && restored.personalVoiceProfileID == nil)
+        #expect(restored.geminiVoice == GeminiVoice("Kore") && restored.selectedGeminiVoiceForCheckmark == nil)
+        #expect(String(reflecting: restored) == "AppModel(<redacted>)")
+    }
+
     @Test func missingKeyStopsBeforeLaunch() {
         defer { defaults.cleanup() }
         let model = makeModel(keyed: false)
@@ -171,6 +239,21 @@ struct PersonalVoiceTests {
         model.startSession()
         #expect(engine.snapshotState().configs.isEmpty)
         #expect(model.lastErrorMessage == SessionFailureMapper.chineseMessage(forSafeCode: "invalid_key"))
+    }
+
+    @Test func safetyEventCancelsCaptureAndRemovesRawAudio() throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let capture = RecordingCapture()
+        let recorder = PersonalVoiceRecorder(profileRoot: root, capture: capture)
+        let model = AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(),
+                             hotkeyController: FakeHotkeyController(), engineClient: engine,
+                             personalVoiceRecorder: recorder)
+        try recorder.start(taskID: "test", consentConfirmed: true)
+        let file = root.appendingPathComponent("tasks/test/recording.wav")
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        model.handleSystemSafetyEvent(.screenLocked)
+        #expect(!capture.isRecording && !recorder.isRecording)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
     @Test func previewStopsOnEveryBoundary() {

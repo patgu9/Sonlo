@@ -10,6 +10,31 @@ struct PersonalVoiceLayoutTests {
         var focus: [SettingsSection] = []
     }
 
+    private func formScrollView(_ view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        for child in view.subviews {
+            if let scroll = formScrollView(child) { return scroll }
+        }
+        return nil
+    }
+
+    private func accessibilityLabels(_ root: NSView) -> Set<String> {
+        var labels = Set<String>()
+        var seen = Set<ObjectIdentifier>()
+        func collect(_ element: any NSAccessibilityProtocol) {
+            guard seen.insert(ObjectIdentifier(element)).inserted else { return }
+            if let value = element.accessibilityValue() as? String { labels.insert(value) }
+            if let label = element.accessibilityLabel() { labels.insert(label) }
+            if let title = element.accessibilityTitle() { labels.insert(title) }
+            for view in (element as? NSView)?.subviews ?? [] { collect(view) }
+            for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                collect(child)
+            }
+        }
+        collect(root)
+        return labels
+    }
+
     @Test func personalControlsKeepWindowAndSidebarInBothAppearances() async throws {
         let defaults = EphemeralUserDefaults()
         defer { defaults.cleanup() }
@@ -68,6 +93,11 @@ struct PersonalVoiceLayoutTests {
                     #expect(window.frame.size == size && host.bounds.size == size)
                     #expect(window.minSize == minimum && window.contentMinSize == minimum)
                     #expect(measured.focus == [.voice])
+                    let accessible = accessibilityLabels(host)
+                    #expect(accessible.contains("故障"))
+                    let scroll = try #require(formScrollView(host))
+                    let document = try #require(scroll.documentView)
+                    #expect(document.bounds.width <= scroll.contentSize.width + 1)
                     var frames: [NSRect] = []
                     for label in labels {
                         let frame = try #require(measured.bounds[label], "Missing accessibility label \(label)")

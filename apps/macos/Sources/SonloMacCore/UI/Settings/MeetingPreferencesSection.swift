@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MeetingPreferencesSection: View {
     let model: AppModel
+    private var defaultVoiceTitle: String { MeetingPreference.defaultVoiceTitle(for: model.selectedVoiceSource) }
     @State private var expanded = false
     @State private var draft: Draft?
     @State private var invalidID = false
@@ -65,7 +66,7 @@ struct MeetingPreferencesSection: View {
         return HStack {
             VStack(alignment: .leading) {
                 Text(id).lineLimit(1).truncationMode(.middle).help(id)
-                Text("\(language) · \(preference.voiceName ?? "默认音色")")
+                Text("\(language) · \(preference.voiceName ?? defaultVoiceTitle)")
                     .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
@@ -97,7 +98,7 @@ struct MeetingPreferencesSection: View {
         }
         Picker("会议音色", selection: form.voice) {
             ForEach(VoiceListOrdering.rows(catalog: model.voicePage.entries, selected: value.voice)) { row in
-                Text(row.id?.name ?? "默认音色").tag(row.id)
+                Text(row.id?.name ?? defaultVoiceTitle).tag(row.id)
             }
         }
         HStack {

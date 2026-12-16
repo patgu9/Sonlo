@@ -60,6 +60,7 @@ import json
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 
 def timeout(*_):
@@ -80,6 +81,17 @@ def query(helper, identifier, request, tag, seconds):
     return frame["reply"][tag]
 
 
+contents = Path(sys.argv[1]).parent.parent
+samples = contents / "Resources" / "voice-samples"
+for language in ("en", "ja", "zh"):
+    sample = samples / f"{language}.wav"
+    if sample.is_symlink() or not sample.is_file() or not sample.stat().st_size:
+        sys.exit(f"Missing or invalid voice sample: {sample.name}")
+for path in contents.rglob("*"):
+    name = path.name.lower()
+    if name.endswith((".py", ".pt", ".pth", ".safetensors", ".onnx", ".svp")) or name in ("recording.wav", "python3"):
+        sys.exit(f"Forbidden bundled voice asset: {path.name}")
+
 signal.signal(signal.SIGALRM, timeout)
 with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL, encoding="utf-8") as helper:
@@ -88,7 +100,7 @@ with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PI
         capabilities = hello["capabilities"]
         if type(hello["version"]) is not int or hello["version"] != 1:
             raise ValueError
-        if not isinstance(capabilities, list) or "devices" not in capabilities:
+        if not isinstance(capabilities, list) or not {"devices", "personal_voice"}.issubset(capabilities):
             raise ValueError
         devices = query(helper, 2, {"cmd": "devices"}, "devices", 10)
         if not isinstance(devices, dict) or devices.get("platform") != "mac_os":
@@ -168,6 +180,8 @@ cp -X "${SCRIPT_DIR}/Info.plist" "${CONTENTS_DIR}/Info.plist"
 cp -X "${APP_BIN}" "${MACOS_DIR}/Sonlo"
 cp -X "${ENGINE_BIN}" "${MACOS_DIR}/sonlo-engine"
 cp -X "${MANIFEST_SRC}" "${RESOURCES_DIR}/device-manifest.json"
+mkdir -p "${RESOURCES_DIR}/voice-samples"
+cp -X "${SCRIPT_DIR}/Sources/SonloMacCore/Resources/voice-samples/"{en,ja,zh}.wav "${RESOURCES_DIR}/voice-samples/"
 chmod +x "${MACOS_DIR}/Sonlo" "${MACOS_DIR}/sonlo-engine"
 
 echo "[sonlo-macos] 4/5 Ad-hoc signing staged Sonlo.app..."

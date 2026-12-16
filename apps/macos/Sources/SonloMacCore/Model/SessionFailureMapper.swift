@@ -1,8 +1,61 @@
 import Foundation
 
 public enum SessionFailureMapper {
+    static let voiceRuntimeCodes: Set<String> = [
+        "runtime_unavailable", "invalid_manifest", "incompatible_runtime", "invalid_runtime_path",
+        "invalid_interpreter", "size_mismatch", "checksum_mismatch"
+    ]
+
     public static func chineseMessage(forSafeCode code: String) -> String {
         switch code {
+        case "session_active":
+            return "当前翻译会话正在运行或准备中，请先停止会话后再管理或试听我的音色。"
+        case "consent_required":
+            return "请先勾选本人或明确授权确认，再开始录制个人音色。"
+        case "too_short":
+            return "录音时长不足 20 秒，请重新录制 20–30 秒单人清晰语音。"
+        case "too_long":
+            return "录音时长超过 30 秒，请控制在 20–30 秒内重新录制。"
+        case "clipping_detected":
+            return "检测到录音爆音或削波，请降低麦克风增益或稍远离麦克风后重录。"
+        case "excessive_noise":
+            return "背景噪声过高，请在安静环境中重新录制。"
+        case "insufficient_speech":
+            return "有效人声过少，请连续自然朗读 20–30 秒后重试。"
+        case "overlapping_speakers":
+            return "检测到多人声音重叠，请仅保留单人语音重新录制。"
+        case "no_clean_segment":
+            return "未能提取到连续 10 秒清晰片段，请在安静环境中重新录制。"
+        case _ where voiceRuntimeCodes.contains(code):
+            return "本地 X-VC 运行时未就绪或校验未通过，请检查本地安装目录后重试，或改用默认音色。"
+        case "profile_failed":
+            return "无法读写个人音色，请检查本地文件权限后重试。"
+        case "invalid_recording", "invalid_wav", "recording_rejected":
+            return "录音无效，请检查麦克风后重新录制。"
+        case "invalid_sample":
+            return "试听样本不可用，请重新安装完整的 Sonlo 应用。"
+        case "invalid_key":
+            return "无法读取个人音色密钥，请解锁钥匙串后重试，或改用默认音色。"
+        case "preview_failed":
+            return "无法生成试听音频，请重新选择音色后重试。"
+        case "lease_failed":
+            return "个人音色正在使用中，请结束其他音色任务后重试。"
+        case "worker_failed", "protocol", "exited", "unresponsive", "sample_count_mismatch":
+            return "本地音色转换进程已停止，请重新启动会话。"
+        case "timeout":
+            return "个人音色处理超时，请关闭占用资源的应用后重试。"
+        case "cancelled":
+            return "个人音色任务已取消，可重新开始。"
+        case "preparation_failed":
+            return "个人音色准备失败，请重试或改用默认音色。"
+        case "closed", "turn_failed":
+            return "本次音色转换已中断，请松开快捷键后重试。"
+        case "step_timeout":
+            return "本次音色转换超时，请松开快捷键后重试。"
+        case "buffer_overflow", "buffer_cap_exceeded", "playback_full":
+            return "本次语音积压过多，请松开快捷键后分段说话。"
+        case "sustained_overload":
+            return "音色转换持续过载，请降低设备负载或改用默认音色。"
         case "missing_api_key", "api_key_missing":
             return "缺少 Gemini API 密钥，请前往「设置」的「模型」页添加密钥。"
         case "invalid_api_key", "auth_failed", "unauthorized":

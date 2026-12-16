@@ -10,11 +10,14 @@ public struct ConfirmedSession: Equatable, Sendable {
 
 @MainActor
 @Observable
-public final class AppModel {
+public final class AppModel: CustomDebugStringConvertible {
+    public nonisolated var debugDescription: String { "AppModel(<redacted>)" }
+
     private struct LaunchSelection: Equatable {
         let pipeline: TranslationModel?
         var targetLanguage: String
-        let voice: GeminiVoice?
+        let voiceSource: VoiceSourceSelection
+        let personalVoiceTier: PersonalVoiceStepTier
         let inputTag: String
         let monitorSpeakers: Bool
     }
@@ -149,7 +152,8 @@ public final class AppModel {
     }
     private var selection: LaunchSelection {
         LaunchSelection(
-            pipeline: defaultModel, targetLanguage: globalTargetLanguage, voice: geminiVoice,
+            pipeline: defaultModel, targetLanguage: globalTargetLanguage,
+            voiceSource: selectedVoiceSource, personalVoiceTier: personalVoiceTier,
             inputTag: inputDeviceSelection.tag, monitorSpeakers: monitorSpeakers
         )
     }
@@ -320,7 +324,7 @@ public final class AppModel {
         missingPrerequisites.isEmpty && microphoneAvailable
     }
 
-    public init(
+    public convenience init(
         settingsStore: any SettingsStoring = UserDefaultsSettingsStore(),
         keychainStore: any KeychainStoring = SystemKeychainStore(),
         microphonePermissionProvider: any MicrophonePermissionProviding = SystemMicrophonePermissionProvider(),
@@ -338,6 +342,49 @@ public final class AppModel {
         profileKeyStore: any ProfileKeyStoring = SystemProfileKeyStore(),
         personalVoiceClient: PersonalVoiceClient? = nil
     ) {
+        self.init(
+            settingsStore: settingsStore,
+            keychainStore: keychainStore,
+            microphonePermissionProvider: microphonePermissionProvider,
+            hotkeyController: hotkeyController,
+            hotkeyConflictChecker: hotkeyConflictChecker,
+            modifierPermissionProvider: modifierPermissionProvider,
+            engineClient: engineClient,
+            recoveryTimerScheduler: recoveryTimerScheduler,
+            lingerTimerScheduler: lingerTimerScheduler,
+            fnCheckScheduler: fnCheckScheduler,
+            captionLingerDuration: captionLingerDuration,
+            liveLanguageEnabled: liveLanguageEnabled,
+            languageTimer: languageTimer,
+            languageNow: languageNow,
+            profileKeyStore: profileKeyStore,
+            personalVoiceClient: personalVoiceClient,
+            personalVoicePlayer: PhysicalPreviewPlayer(), personalVoiceRecorder: PersonalVoiceRecorder()
+        )
+    }
+
+    init(
+        settingsStore: any SettingsStoring = UserDefaultsSettingsStore(),
+        keychainStore: any KeychainStoring = SystemKeychainStore(),
+        microphonePermissionProvider: any MicrophonePermissionProviding = SystemMicrophonePermissionProvider(),
+        hotkeyController: any HotkeyControlling = CarbonHotkeyController(),
+        hotkeyConflictChecker: any HotkeyConflictChecking = SystemHotkeyConflictChecker(),
+        modifierPermissionProvider: any ModifierMonitoringPermissionProviding = SystemModifierMonitoringPermissionProvider(),
+        engineClient: any EngineClientControlling = ProcessEngineClient(),
+        recoveryTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        lingerTimerScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        fnCheckScheduler: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        captionLingerDuration: TimeInterval = AppModel.defaultCaptionLingerDuration,
+        liveLanguageEnabled: Bool = false,
+        languageTimer: any LingerTimerScheduling = MainQueueLingerTimerScheduler(),
+        languageNow: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        profileKeyStore: any ProfileKeyStoring = SystemProfileKeyStore(),
+        personalVoiceClient: PersonalVoiceClient? = nil,
+        personalVoicePlayer: PhysicalPreviewPlayer = PhysicalPreviewPlayer(),
+        personalVoiceRecorder: PersonalVoiceRecorder = PersonalVoiceRecorder()
+    ) {
+        self.personalVoicePlayer = personalVoicePlayer
+        self.personalVoiceRecorder = personalVoiceRecorder
         self.profileKeyStore = profileKeyStore
         self.personalVoiceClient = personalVoiceClient ?? PersonalVoiceClient(engine: engineClient, keys: profileKeyStore)
         self.settingsStore = settingsStore
@@ -357,6 +404,10 @@ public final class AppModel {
 
         let persisted = settingsStore.load()
         geminiVoice = persisted.geminiVoice
+        selectedVoiceSource = persisted.selectedVoiceSource
+        personalVoiceProfileID = persisted.personalVoiceProfileID
+        personalVoiceProfileVersion = persisted.personalVoiceProfileVersion
+        personalVoiceTier = persisted.personalVoiceTier
         meetingPreferences = persisted.meetingPreferences
         globalTargetLanguage = LanguageCatalog.normalize(persisted.targetLanguage) ?? LanguageCatalog.defaultCode
         self.inputDeviceSelection = persisted.inputDeviceSelection
@@ -379,6 +430,7 @@ public final class AppModel {
             sanitized.backupModel = nil
             settingsStore.save(sanitized)
         }
+        restoreVoiceStatus()
         registerCurrentHotkey(reportFailure: false)
     }
 
@@ -460,45 +512,276 @@ public final class AppModel {
     }
 
     private func sessionVoice(for meeting: MeetingPreference?) -> GeminiVoice? {
-        guard let meeting else { return geminiVoice }
+        guard let meeting else { return selectedGeminiVoiceForCheckmark }
         let available: [VoiceEntry]?
         switch voicePage.state {
         case .loaded(let entries): available = entries
         case .empty: available = []
         default: available = nil
         }
-        return meeting.resolvedVoice(global: geminiVoice, available: available)
+        return meeting.resolvedVoice(global: selectedGeminiVoiceForCheckmark, available: available)
     }
 
     public let personalVoice = PersonalVoiceState()
     private let profileKeyStore: any ProfileKeyStoring
     private let personalVoiceClient: PersonalVoiceClient
-    var personalVoicePlayer = PhysicalPreviewPlayer()
-    var personalVoiceRecorder = PersonalVoiceRecorder()
+    var personalVoicePlayer: PhysicalPreviewPlayer
+    var personalVoiceRecorder: PersonalVoiceRecorder
     public private(set) var selectedVoiceSource: VoiceSourceSelection = .defaultVoice
     public private(set) var personalVoiceProfileID: String?
     public private(set) var personalVoiceProfileVersion: UInt16?
     public private(set) var personalVoiceTier = PersonalVoiceStepTier.defaultTier
     public private(set) var isPreparingVoice = false
-    var selectedGeminiVoiceForCheckmark: GeminiVoice? { geminiVoice }
-
-    func selectPersonalVoice(profileID: String, version: UInt16) {}
-    func setPersonalVoiceTier(_ tier: PersonalVoiceStepTier) {}
-    func switchToSteadyTierAndRecover() {}
-    func fallbackToDefaultVoice() {}
-    func refreshPersonalVoice() async {}
-    func extractRecordedPersonalVoice(taskID: String, consentConfirmed: Bool) async -> Bool { false }
-    func deletePersonalVoice(profileID: String) async {}
-    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode) {}
-
+    @ObservationIgnored private var voiceRefreshID = UUID()
+    @ObservationIgnored private var voiceOperations: [UUID: () -> Void] = [:]
+    @ObservationIgnored private var extractionID: UUID?
+    private var activeProfileID: String?
     var voicePage = VoicePageState()
     public private(set) var geminiVoice: GeminiVoice?
 
+    var selectedGeminiVoiceForCheckmark: GeminiVoice? {
+        guard case .gemini(let voice) = selectedVoiceSource else { return nil }
+        return voice
+    }
+
+    private func restoreVoiceStatus() {
+        if case .fault(let fault) = personalVoice.status, appError == fault.message { appError = nil }
+        guard case .personal(let id, _) = selectedVoiceSource else {
+            personalVoice.status = .idle
+            return
+        }
+        if isPreparingVoice, activeProfileID == id {
+            personalVoice.status = .preparing(stepMs: phase.launch?.personalVoiceTier.rawValue ?? personalVoiceTier.rawValue)
+        } else if let config = confirmedSession?.configuration, config.personalVoiceID == id {
+            personalVoice.status = .ready(profileID: id, stepMs: config.personalVoiceStepMs ?? personalVoiceTier.rawValue)
+        } else {
+            personalVoice.status = .selected
+        }
+    }
+
     public func setVoice(_ voice: GeminiVoice?) {
-        guard !isPTTPressed else { return }
-        voicePage.stop()
+        guard !isPTTPressed, !hotkeyHeld else { return }
         geminiVoice = voice
+        changeVoice(voice.map(VoiceSourceSelection.gemini) ?? .defaultVoice)
+    }
+
+    func selectDefaultVoice() {
+        guard !isPTTPressed, !hotkeyHeld else { return }
+        changeVoice(.defaultVoice)
+    }
+
+    func fallbackToDefaultVoice() { selectDefaultVoice() }
+
+    func selectPersonalVoice(profileID: String, version: UInt16) {
+        guard !isPTTPressed, !hotkeyHeld, VoiceSourceSelection.validID(profileID), version > 0 else { return }
+        personalVoiceProfileID = profileID
+        personalVoiceProfileVersion = version
+        changeVoice(.personal(profileID: profileID, version: version))
+    }
+
+    private func changeVoice(_ source: VoiceSourceSelection) {
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        selectedVoiceSource = source
+        restoreVoiceStatus()
         persistSettings()
+    }
+
+    func setPersonalVoiceTier(_ tier: PersonalVoiceStepTier) {
+        guard !isPTTPressed, !hotkeyHeld else { return }
+        if tier == .steady200, case .fault(let fault) = personalVoice.status,
+           case .turnOverload = fault.kind { restoreVoiceStatus() }
+        guard tier != personalVoiceTier else { return }
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        personalVoiceTier = tier
+        persistSettings()
+    }
+
+    func switchToSteadyTierAndRecover() {
+        guard !isPTTPressed, !hotkeyHeld else { return }
+        setPersonalVoiceTier(.steady200)
+        lastNoticeMessage = "200 ms 稳态档将在下次启动会话时生效。"
+    }
+
+    private func voiceFault(_ code: String, _ kind: PersonalVoiceFault.Kind, announce: Bool = true) {
+        let message = SessionFailureMapper.chineseMessage(forSafeCode: code)
+        personalVoice.status = .fault(.init(code: code, message: message, kind: kind))
+        if announce { lastErrorMessage = message }
+    }
+
+    private func voiceCode(_ error: Error, fallback: String) -> String {
+        if case EngineTransportError.personalVoiceFailed(let code) = error { return code }
+        return fallback
+    }
+
+    private func voiceOperation<Result: Sendable>(
+        id: UUID = UUID(), _ operation: @escaping @Sendable (PersonalVoiceClient) async throws -> Result
+    ) async throws -> Result {
+        try Task.checkCancellation()
+        let task = Task { [personalVoiceClient] in
+            try Task.checkCancellation()
+            return try await operation(personalVoiceClient)
+        }
+        voiceOperations[id] = { task.cancel() }
+        defer { voiceOperations[id] = nil }
+        return try await withTaskCancellationHandler {
+            let result = await task.result
+            guard !task.isCancelled, !Task.isCancelled else { throw CancellationError() }
+            return try result.get()
+        } onCancel: { task.cancel() }
+    }
+
+    func refreshPersonalVoice() async {
+        guard !Task.isCancelled else { return }
+        let token = UUID()
+        voiceRefreshID = token
+        do {
+            let runtime = try await voiceOperation { try await $0.checkRuntime() }
+            guard token == voiceRefreshID, !Task.isCancelled else { return }
+            personalVoice.runtime = runtime
+            let profiles = try await voiceOperation { try await $0.listProfiles() }
+            guard token == voiceRefreshID, !Task.isCancelled else { return }
+            personalVoice.profiles = profiles
+            if let id = personalVoiceProfileID,
+               !profiles.contains(where: { $0.id == id && $0.formatVersion == personalVoiceProfileVersion }) {
+                forgetProfile(id)
+            }
+            if !runtime.ready {
+                voiceFault(runtime.errorCode ?? "runtime_unavailable",
+                           .runtimeMissing(expectedDir: runtime.expectedDir), announce: false)
+            } else {
+                switch personalVoice.status {
+                case .idle, .selected: restoreVoiceStatus()
+                case .fault(let fault):
+                    if case .runtimeMissing = fault.kind { restoreVoiceStatus() }
+                    if fault.kind == .sessionActive, !isSessionRunning { restoreVoiceStatus() }
+                case .preparing, .ready: break
+                }
+            }
+        } catch {
+            guard token == voiceRefreshID, !Task.isCancelled else { return }
+            voiceFault(voiceCode(error, fallback: "profile_failed"), .profileError, announce: false)
+        }
+    }
+
+    func retryPersonalVoice(_ fault: PersonalVoiceFault) async {
+        guard !hotkeyHeld, !isPTTPressed, personalVoice.status == .fault(fault) else { return }
+        restoreVoiceStatus()
+        switch fault.kind {
+        case .preparationFailed, .workerFailed, .turnOverload:
+            if isSessionRunning { restartSessionIfRunning() } else { startSession() }
+        case .profileError where fault.code == "invalid_key":
+            startSession()
+        default:
+            await refreshPersonalVoice()
+        }
+    }
+
+    func cancelPersonalVoiceRecording() {
+        if let extractionID { voiceOperations[extractionID]?() }
+        personalVoiceRecorder.cancel()
+    }
+
+    func extractRecordedPersonalVoice(taskID: String, consentConfirmed: Bool) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard !isSessionRunning, !isPreparingVoice, extractionID == nil else {
+            voiceFault("session_active", .sessionActive)
+            return false
+        }
+        guard consentConfirmed else {
+            voiceFault("consent_required", .extractionFailed)
+            return false
+        }
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        voiceRefreshID = UUID()
+        let id = UUID()
+        extractionID = id
+        defer { extractionID = nil }
+        do {
+            let (profile, profiles) = try await voiceOperation(id: id) { client in
+                let profile = try await client.extractProfile(taskID: taskID, consentConfirmed: consentConfirmed)
+                try Task.checkCancellation()
+                return (profile, try await client.listProfiles())
+            }
+            voiceRefreshID = UUID()
+            personalVoice.profiles = profiles
+            selectPersonalVoice(profileID: profile.id, version: profile.formatVersion)
+            return true
+        } catch {
+            guard !(error is CancellationError) else { return false }
+            voiceFault(voiceCode(error, fallback: "profile_failed"), .extractionFailed)
+            return false
+        }
+    }
+
+    func deletionBlocked(_ id: String) -> Bool {
+        (isSessionRunning || isPreparingVoice) && (activeProfileID == id || personalVoiceProfileID == id)
+    }
+
+    private func forgetProfile(_ id: String) {
+        guard personalVoiceProfileID == id else { return }
+        personalVoiceProfileID = nil
+        personalVoiceProfileVersion = nil
+        if case .personal = selectedVoiceSource { changeVoice(.defaultVoice) }
+        else { persistSettings() }
+    }
+
+    func deletePersonalVoice(profileID: String) async {
+        guard !deletionBlocked(profileID) else {
+            voiceFault("session_active", .sessionActive)
+            return
+        }
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        do {
+            try await voiceOperation { try await $0.deleteProfile(profileID: profileID) }
+            voiceRefreshID = UUID()
+            personalVoice.profiles.removeAll { $0.id == profileID }
+            forgetProfile(profileID)
+            let token = voiceRefreshID
+            let profiles = try await voiceOperation { try await $0.listProfiles() }
+            if token == voiceRefreshID { personalVoice.profiles = profiles }
+        } catch is CancellationError {
+            return
+        } catch {
+            voiceFault(voiceCode(error, fallback: "profile_failed"), .profileError)
+        }
+    }
+
+    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode) {
+        let stopping = personalVoice.preview == mode && personalVoicePlayer.active
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        guard !stopping else { return }
+        guard !isSessionRunning, !isPreparingVoice, !isPTTPressed, !hotkeyHeld else {
+            voiceFault("session_active", .sessionActive)
+            return
+        }
+        personalVoice.preview = mode
+        switch mode {
+        case .original(let sample):
+            do {
+                let file = try PersonalVoiceClient.sampleDirectory().appendingPathComponent(sample.rawValue + ".wav")
+                personalVoicePlayer.play(data: try Data(contentsOf: file), isSessionRunning: isSessionRunning,
+                                         isPTTPressed: isPTTPressed)
+            } catch {
+                personalVoice.preview = nil
+                voiceFault("invalid_sample", .previewFailed)
+            }
+        case .converted(let id, let sample):
+            let version = personalVoice.profiles.first { $0.id == id }?.formatVersion ?? personalVoiceProfileVersion ?? 1
+            let step = personalVoiceTier.rawValue
+            let taskID = "preview-\(UUID().uuidString.prefix(12))"
+            personalVoicePlayer.playConverted(isSessionRunning: isSessionRunning, isPTTPressed: isPTTPressed) {
+                [personalVoiceClient] in
+                try await personalVoiceClient.renderPreview(taskID: taskID, sampleID: sample.rawValue,
+                    profileID: id, profileVersion: version, stepMs: step)
+            }
+        }
+    }
+
+    func stopAllVoicePreviews(reason: PreviewStopReason = .pageExit) {
+        voicePage.stop()
+        personalVoicePlayer.stop()
+        PreviewPlaybackCoordinator.shared.stop(reason)
+        personalVoice.preview = nil
     }
 
     func loadVoices(using catalog: GeminiVoiceCatalog = GeminiVoiceCatalog()) async throws -> [VoiceEntry] {
@@ -1035,21 +1318,32 @@ public final class AppModel {
         turnsCompleted = 0
         transcript = TranscriptState()
 
+        stopAllVoicePreviews(reason: .sessionStarted)
+        cancelPersonalVoiceRecording()
         let launch = selection
+        let voice = sessionVoice(for: meeting)
+        var personal: PersonalVoiceStartConfiguration?
+        if case let .personal(id, version) = launch.voiceSource, voice == nil {
+            guard let key = try? profileKeyStore.loadProfileKey(), !key.isEmpty else {
+                voiceFault("invalid_key", .profileError)
+                return
+            }
+            personal = PersonalVoiceStartConfiguration(profileID: id, profileVersion: version,
+                stepMs: launch.personalVoiceTier.rawValue, profileKeySecret: key,
+                runtimeDir: personalVoice.runtime?.expectedDir, profileDir: personalVoiceClient.profileRoot.path)
+        }
         var configuration = EngineSessionConfiguration(
             apiKey: apiKey,
             targetLang: meeting?.targetLanguage ?? launch.targetLanguage,
             inputDevice: explicitInputName,
             inputDeviceUID: inputDeviceSelection.uid,
             monitorSpeakers: launch.monitorSpeakers,
-            pipeline: launch.pipeline
+            pipeline: personal == nil ? launch.pipeline : .livePrompt,
+            personalVoice: personal
         )
         configuration.allowOfflinePassthrough = allowOfflinePassthrough
-        configuration.backupPipeline = backupModel
-        switch launch.pipeline {
-        case .livePrompt, .liveTranslate: configuration.voice = sessionVoice(for: meeting)
-        case nil: configuration.voice = nil
-        }
+        configuration.backupPipeline = personal == nil ? backupModel : nil
+        configuration.voice = configuration.pipeline == nil ? nil : voice
 
         do {
             let handle = try engineClient.startSession(configuration: configuration) { [weak self] sessionID, notification in
@@ -1058,13 +1352,19 @@ public final class AppModel {
                 }
             }
             activeSession = handle
+            activeProfileID = personal?.profileID
             activeMeeting = meeting
             phase = .connecting(launch)
             syncFnCheck()
             let id = handle.sessionID
-            recoveryTimerScheduler.schedule(after: 15) { [weak self] in
+            recoveryTimerScheduler.schedule(after: personal == nil ? 15 : 35) { [weak self] in
                 guard let self, self.activeSession?.sessionID == id, case .connecting = self.phase else { return }
-                self.recoverAfterInterruption(timedOut: true)
+                if self.activeProfileID != nil {
+                    self.voiceFault("timeout", .preparationFailed)
+                    self.stopSession()
+                } else {
+                    self.recoverAfterInterruption(timedOut: true)
+                }
             }
             transportState = .connecting
             statusLabel = retryCount == 0 ? TransportState.connecting.canonicalLabel : "正在恢复翻译会话…"
@@ -1134,6 +1434,11 @@ public final class AppModel {
     }
 
     public func handleHotkeyPressed() {
+        stopAllVoicePreviews(reason: .ptt)
+        if isPreparingVoice || (activeProfileID != nil && confirmedSession == nil) {
+            hotkeyState = .awaitingRelease
+            return
+        }
         guard hotkeyState != .awaitingRelease else { return }
         hotkeyState = .held
         guard !isRecordingHotkey, isSessionRunning, !hotkeyHeld, pendingLanguage == nil else { return }
@@ -1143,7 +1448,6 @@ public final class AppModel {
         let down = PttTiming.down(flag: PttTiming.flag) { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
         pressInterrupted = false
         interruptionReason = nil
-        voicePage.stop()
         interruptedHold = transportState == .offlineMuted
         beginCaptionLingerHold()
         do {
@@ -1195,7 +1499,11 @@ public final class AppModel {
             meetingBlocks.insert(event)
             pendingMeeting = nil
         }
-        voicePage.stop()
+        stopAllVoicePreviews(reason: event == .appWillTerminate ? .quit : (event == .systemSleep ? .sleep : .screenLock))
+        cancelPersonalVoiceRecording()
+        voicePage.cancelLocalLoad()
+        for cancel in voiceOperations.values { cancel() }
+        voiceRefreshID = UUID()
         if event == .appWillTerminate {
             endRecording()
             registrationID = UUID()
@@ -1269,6 +1577,10 @@ public final class AppModel {
         }
         settings.allowOfflinePassthrough = allowOfflinePassthrough
         settings.geminiVoice = geminiVoice
+        settings.personalVoiceProfileID = personalVoiceProfileID
+        settings.personalVoiceProfileVersion = personalVoiceProfileVersion
+        settings.personalVoiceTier = personalVoiceTier
+        settings.selectedVoiceSource = selectedVoiceSource
         settingsStore.save(settings)
     }
 
@@ -1340,6 +1652,12 @@ public final class AppModel {
         clearCaptionLinger()
         activeSession = nil
         phase = .stopped
+        activeProfileID = nil
+        isPreparingVoice = false
+        switch personalVoice.status {
+        case .ready, .preparing: restoreVoiceStatus()
+        default: break
+        }
         syncFnCheck()
         languageTimer.cancel()
         pendingLanguage = nil
@@ -1427,7 +1745,23 @@ public final class AppModel {
 
     private func handleAppEvent(_ event: FfiAppEvent) {
         switch event {
-        case .preparingVoice, .voicePreparationFailed, .voiceTurnFaulted, .voiceWorkerFailed, .personalVoiceTaskResult: break
+        case let .preparingVoice(stepMs):
+            isPreparingVoice = true
+            personalVoice.status = .preparing(stepMs: stepMs)
+            statusLabel = "正在准备个人音色…"
+            transportState = .connecting
+        case let .voicePreparationFailed(code, _):
+            let directory = personalVoice.runtime?.expectedDir ?? PersonalVoiceClient.defaultProfileRoot
+                .deletingLastPathComponent().appendingPathComponent("xvc").path
+            voiceFault(code, SessionFailureMapper.voiceRuntimeCodes.contains(code)
+                ? .runtimeMissing(expectedDir: directory) : .preparationFailed)
+            stopSession()
+        case let .voiceTurnFaulted(_, reason, active, recommended):
+            voiceFault(reason, .turnOverload(activeTier: PersonalVoiceStepTier(rawValue: active) ?? personalVoiceTier,
+                                             recommendedTier: recommended.flatMap(PersonalVoiceStepTier.init(rawValue:))))
+        case let .voiceWorkerFailed(code, _):
+            voiceFault(code, .workerFailed)
+        case .personalVoiceTaskResult: break
         case let .languageSwitchResult(id, target, status, throughTurn):
             finishLanguageSwitch(id: id, target: target, status: status, throughTurn: throughTurn)
 
@@ -1435,6 +1769,11 @@ public final class AppModel {
             guard case let .connecting(launch) = phase,
                   let language = LanguageCatalog.normalize(targetLang) else { return }
             recoveryTimerScheduler.cancel()
+            isPreparingVoice = false
+            if let id = configuration?.personalVoiceID {
+                activeProfileID = id
+                personalVoice.status = .ready(profileID: id, stepMs: configuration?.personalVoiceStepMs ?? personalVoiceTier.rawValue)
+            }
             supportsLiveLanguage = liveLanguageEnabled && liveLanguage
             let confirmed = ConfirmedSession(targetLanguage: language, configuration: configuration)
             phase = .running(launch, confirmed, pendingLanguage: nil)

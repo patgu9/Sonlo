@@ -5,7 +5,7 @@ struct VoiceSettingsView: View {
     private var page: VoicePageState { model.voicePage }
 
     func selectVoice(_ voice: GeminiVoice?, scrollToModel: () -> Void) {
-        guard !model.isPTTPressed else { return }
+        guard !model.isPTTPressed, !model.hotkeyHeld else { return }
         model.setVoice(voice)
         scrollToModel()
     }
@@ -36,13 +36,18 @@ struct VoiceSettingsView: View {
 
                 MeetingPreferencesSection(model: model)
 
+                PersonalVoiceSection(model: model)
+
                 Section("可用音色") {
                     if model.isPTTPressed {
                         Text("松开说话快捷键后可试听或切换模型。").foregroundStyle(.secondary)
                     } else if page.preview.failed {
                         Text("试听失败，请再次点击试听。").foregroundStyle(.red)
                     }
-                    ForEach(VoiceListOrdering.rows(catalog: page.entries, selected: model.geminiVoice)) { row in
+                    ForEach(VoiceListOrdering.rows(
+                        catalog: page.entries, selected: model.selectedGeminiVoiceForCheckmark,
+                        isDefaultSelected: model.selectedVoiceSource == .defaultVoice
+                    )) { row in
                         HStack {
                             Button {
                                 selectVoice(row.id) {
@@ -63,7 +68,7 @@ struct VoiceSettingsView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(model.isPTTPressed)
+                            .disabled(model.isPTTPressed || model.hotkeyHeld)
                             .settingsControlLabel(row.id?.name ?? "默认音色")
                             .accessibilityValue(row.hint)
                             .accessibilityAddTraits(row.selected ? .isSelected : [])
@@ -95,7 +100,7 @@ struct VoiceSettingsView: View {
             Label(active ? "停止" : "试听", systemImage: active ? "stop.fill" : "play.fill")
         }
         .buttonStyle(.borderless)
-        .disabled(model.isPTTPressed)
+        .disabled(model.isPTTPressed || model.hotkeyHeld)
         .settingsControlLabel(active ? "停止试听 \(voice.name)" : "试听 \(voice.name)")
     }
 }

@@ -9,7 +9,7 @@ enum VoiceListOrdering {
     }
 
     static func rows(catalog: [VoiceEntry], selected: GeminiVoice?, isDefaultSelected: Bool = true) -> [Row] {
-        var rows = [Row(id: nil, hint: "", selected: selected == nil)]
+        var rows = [Row(id: nil, hint: "", selected: selected == nil && isDefaultSelected)]
         if let selected {
             let hint = catalog.first { $0.voice == selected }?.hint ?? ""
             rows.append(Row(id: selected, hint: hint, selected: true))
@@ -39,6 +39,7 @@ final class VoicePageState {
     private var windowVisible = false
     private var generation = UUID()
     private var load: Task<Void, Never>?
+    private var localLoad: Task<Void, Never>?
     private var playback: Task<Void, Never>?
 
     var entries: [VoiceEntry] {
@@ -52,15 +53,24 @@ final class VoicePageState {
         refresh(model)
     }
 
+    func cancelLocalLoad() {
+        localLoad?.cancel()
+        localLoad = nil
+    }
+
     func refresh(_ model: AppModel) {
-        stop()
+        cancelLocalLoad()
         load?.cancel()
         load = nil
         generation = UUID()
         guard windowVisible, model.selectedSection == .voice else {
+            model.stopAllVoicePreviews(reason: windowVisible ? .pageExit : .windowClosed)
+            model.cancelPersonalVoiceRecording()
             if state == .loading { state = .idle }
             return
         }
+        model.stopAllVoicePreviews(reason: .voiceSwitch)
+        localLoad = Task { [weak model] in await model?.refreshPersonalVoice() }
         guard model.hasAPIKey, model.defaultModel != nil else {
             state = .needsSetup
             return
@@ -96,7 +106,7 @@ final class VoicePageState {
             stop()
             return
         }
-        stop()
+        model.stopAllVoicePreviews(reason: .voiceSwitch)
         playback = Task { [weak model, preview] in
             guard !Task.isCancelled, let model, !model.isPTTPressed else { return }
             await preview.toggle(voice)

@@ -749,6 +749,9 @@ fn forward_runtime_event(
         }
     };
     match event {
+        SessionEvent::VoicePreparationFailed { message, .. } => {
+            sink.on_event(FfiAppEvent::Error { message });
+        }
         SessionEvent::VoiceTurnFaulted { turn_gen, reason } => sink.on_event(FfiAppEvent::Error {
             message: format!(
                 "第 {turn_gen} 轮音色转换失败（{reason}），请尝试 200 ms 或默认音色。"
@@ -864,7 +867,8 @@ fn forward_runtime_event(
             sink.on_event(update_state(state, &|_| {}));
             sink.on_event(FfiAppEvent::ScreenLockReleased { state });
         }
-        SessionEvent::SessionStopped { .. }
+        SessionEvent::PreparingVoice { .. }
+        | SessionEvent::SessionStopped { .. }
         | SessionEvent::PttReleaseRequired
         | SessionEvent::InputModeChanged { .. }
         | SessionEvent::FirstAudioLatency { .. }

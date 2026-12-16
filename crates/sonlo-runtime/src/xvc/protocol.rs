@@ -190,24 +190,40 @@ impl FrameCodec {
     }
 }
 
-pub enum VoiceSource {
+pub type VoiceSource = VoiceStageSource;
+pub enum VoiceStageSource {
+    ReferencePcm24k(Vec<i16>),
+    EncryptedProfile {
+        profile_ref: crate::profile::ProfileRef,
+        profile_key: crate::profile::ProfileKey,
+        profile_store_root: std::path::PathBuf,
+    },
     Reference(Vec<i16>),
     Features(Vec<u8>),
 }
 pub fn features_payload(version: u16, source: VoiceSource) -> Result<Vec<u8>, WorkerFault> {
     let (name, bytes) = match source {
-        VoiceSource::Reference(pcm) => (
+        VoiceSource::EncryptedProfile { .. } => return Err(WorkerFault::Protocol),
+        VoiceSource::ReferencePcm24k(pcm) | VoiceSource::Reference(pcm) => (
             "reference_pcm24k",
             pcm.into_iter().flat_map(i16::to_le_bytes).collect(),
         ),
         VoiceSource::Features(bytes) => ("features", bytes),
     };
+    feature_bytes_payload(version, name, &bytes)
+}
+pub(super) fn feature_bytes_payload(
+    version: u16,
+    name: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>, WorkerFault> {
     if version == 0 || bytes.is_empty() {
         return Err(WorkerFault::Protocol);
     }
     let meta = json!({"profile_version":version,"source_kind":name}).to_string();
     FrameKind::LoadFeatures.validate(4 + meta.len() + bytes.len())?;
-    let mut payload = (meta.len() as u32).to_le_bytes().to_vec();
+    let mut payload = Vec::with_capacity(4 + meta.len() + bytes.len());
+    payload.extend((meta.len() as u32).to_le_bytes());
     payload.extend(meta.as_bytes());
     payload.extend(bytes);
     Ok(payload)
@@ -221,4 +237,46 @@ pub fn validate_model(config: &Value, tier: StepTier) -> Result<(), WorkerFault>
         return Err(WorkerFault::Protocol);
     }
     Ok(())
+}
+
+pub type ProtocolError = WorkerFault;
+pub struct ExtractedFeatures {
+    pub feature_version: u16,
+    pub speaker_consistency: f32,
+    pub bytes: zeroize::Zeroizing<Vec<u8>>,
+}
+pub fn encode_extract_payload(sample_rate: u32, pcm_24k: &[i16]) -> Result<Vec<u8>, ProtocolError> {
+    if sample_rate != 24000 || pcm_24k.len() != crate::profile::CLEAN_CLIP_SAMPLES_24K {
+        return Err(WorkerFault::Protocol);
+    }
+    let meta = br#"{"sample_rate":24000}"#;
+    let mut bytes = Vec::with_capacity(4 + meta.len() + pcm_24k.len() * 2);
+    bytes.extend((meta.len() as u32).to_le_bytes());
+    bytes.extend(meta);
+    bytes.extend(pcm_24k.iter().flat_map(|s| s.to_le_bytes()));
+    Ok(bytes)
+}
+pub fn decode_features_payload(payload: &[u8]) -> Result<ExtractedFeatures, ProtocolError> {
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        feature_version: u16,
+        speaker_consistency: f32,
+    }
+    FrameKind::Features.validate(payload.len())?;
+    let (prefix, data) = payload
+        .split_first_chunk::<4>()
+        .ok_or(WorkerFault::Protocol)?;
+    let n = u32::from_le_bytes(*prefix) as usize;
+    if !(1..=4096).contains(&n) || data.len() <= n {
+        return Err(WorkerFault::Protocol);
+    }
+    let meta: Metadata = serde_json::from_slice(&data[..n]).map_err(|_| WorkerFault::Protocol)?;
+    if meta.feature_version != 1 || !(0.0..=1.0).contains(&meta.speaker_consistency) {
+        return Err(WorkerFault::Protocol);
+    }
+    Ok(ExtractedFeatures {
+        feature_version: meta.feature_version,
+        speaker_consistency: meta.speaker_consistency,
+        bytes: zeroize::Zeroizing::new(data[n..].to_vec()),
+    })
 }

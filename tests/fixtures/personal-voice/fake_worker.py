@@ -12,6 +12,7 @@ out = isolate_binary_stdout()
 parser = argparse.ArgumentParser()
 for flag in ("env-audit", "hang", "crash", "stray-print", "stderr-flood", "bad-magic", "oversize", "sample-drift"):
     parser.add_argument("--" + flag, action="store_true")
+parser.add_argument("--low-consistency", action="store_true")
 parser.add_argument("--delay-ms", default="0", help="Comma-separated STEP delays. Last value repeats.")
 args = parser.parse_args()
 delays = [int(s) / 1000 for s in args.delay_ms.split(",")]
@@ -29,6 +30,10 @@ if args.bad_magic or args.oversize:
 
 def main():
     from workers.xvc.worker import IdentityTestAdapter, Worker, serve
+
+    class FakeAdapter(IdentityTestAdapter):
+        def extract_features(self, pcm24k_bytes):
+            return b"fake-features-v1", 0.2 if args.low_consistency else 0.95
 
     class FaultWorker(Worker):
         def dispatch(self, f):
@@ -59,7 +64,7 @@ def main():
                 return [f.reply(K.AUDIO, pcm, len(pcm) // 2), frames[-1]] if pcm else frames[-1:]
             return frames
 
-    serve(FaultWorker(IdentityTestAdapter()), out)
+    serve(FaultWorker(FakeAdapter()), out)
 
 
 if __name__ == "__main__":

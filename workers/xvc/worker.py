@@ -7,7 +7,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "xvc"
 
-from .protocol import Frame, ProtocolError, isolate_binary_stdout, read_frame, write_frame
+from .protocol import Frame, ProtocolError, isolate_binary_stdout, read_frame, validate, write_frame
 from .protocol import FrameKind as K
 
 if __name__ == "__main__":
@@ -29,14 +29,18 @@ def config(payload):
     return data
 
 
-def parse_features(payload):
+def split_metadata(payload):
     size = int.from_bytes(payload[:4], "little")
     if not 0 < size <= 4096 or len(payload) <= size + 4:
         raise ProtocolError("invalid_metadata")
     meta = config(payload[4 : 4 + size])
+    return meta, payload[4 + size :]
+
+
+def parse_features(payload):
+    meta, data = split_metadata(payload)
     version = meta.get("profile_version")
     source = meta.get("source_kind")
-    data = payload[4 + size :]
     if (
         type(version) is not int
         or not 1 <= version <= 65535
@@ -81,6 +85,16 @@ class Worker:
             device = self.adapter.load(root, version)
             self.step_ms = step
             return [f.reply(K.READY, dict(model_version=version, step_ms=step, sample_rate=24000, device=device))]
+        if k == K.EXTRACT and self.step_ms:
+            meta, pcm = split_metadata(f.payload)
+            if meta.get("sample_rate") != 24000 or len(pcm) % 2:
+                raise ProtocolError("invalid_pcm")
+            blob, score = self.adapter.extract_features(pcm)
+            if not blob or not 0 <= score <= 1:
+                raise ProtocolError("invalid_features")
+            header = json.dumps(dict(feature_version=1, speaker_consistency=score)).encode()
+            validate(K.FEATURES, 4 + len(header) + len(blob))
+            return [f.reply(K.FEATURES, len(header).to_bytes(4, "little") + header + blob)]
         if k == K.LOAD_FEATURES and self.step_ms and not self.ready:
             version, source, data = parse_features(f.payload)
             self.adapter.prepare_features(source, data)

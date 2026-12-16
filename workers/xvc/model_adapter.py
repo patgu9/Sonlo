@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import os
@@ -10,6 +11,7 @@ from .dsp import Resampler, unpack_pcm
 
 class ModelAdapter(Protocol):
     def load(self, root: str, version: str) -> str: ...
+    def extract_features(self, pcm24k_bytes: bytes) -> tuple[bytes, float]: ...
     def prepare_features(self, source: str, data: bytes) -> None: ...
     def begin_turn(self) -> object: ...
     def step(self, context: object, window: list[float]) -> list[float]: ...
@@ -36,6 +38,11 @@ class IdentityTestAdapter(WindowAdapter):
 
     def prepare_features(self, source, data):
         pass
+
+    def extract_features(self, pcm24k_bytes: bytes) -> tuple[bytes, float]:
+        from .quality import speaker_consistency
+
+        return hashlib.sha256(pcm24k_bytes).digest(), speaker_consistency(pcm24k_bytes)
 
     def step(self, context, window):
         return window
@@ -81,13 +88,27 @@ class XvcRuntimeAdapter(WindowAdapter):
             else:
                 self.conditions = self.runtime.load_features(self.model, data)
             return
+        self.conditions = self._precompute(data)
+
+    def _precompute(self, data):
         ref = Resampler(24000, 16000).process(unpack_pcm(data), last=True)
         if self.native:
             ref.extend([0.0] * (-len(ref) % 1280))
             target = self.tensor(ref)
-            self.conditions = self.runtime.precompute_conditions(self.model, target, target)
+            return self.runtime.precompute_conditions(self.model, target, target)
+        return self.runtime.precompute_conditions(self.model, ref)
+
+    def extract_features(self, pcm24k_bytes: bytes) -> tuple[bytes, float]:
+        from .quality import speaker_consistency
+
+        conditions = self._precompute(pcm24k_bytes)
+        if self.native:
+            buffer = io.BytesIO()
+            self.torch.save(conditions, buffer)
+            blob = buffer.getvalue()
         else:
-            self.conditions = self.runtime.precompute_conditions(self.model, ref)
+            blob = self.runtime.serialize_features(self.model, conditions)
+        return blob, speaker_consistency(pcm24k_bytes)
 
     def step(self, context, window):
         result = self.runtime.run_stream_chunk_forward(

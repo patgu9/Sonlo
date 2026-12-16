@@ -1845,3 +1845,4 @@ async fn language_retry_first_setup_fails_emits_ready_once_after_reconnect() {
 }
 #[cfg(unix)]
 mod xvc;
+mod profile;

@@ -1,0 +1,561 @@
+use super::{mock_session_config, spawn_mock_ws_server, TranslationPipeline};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::json;
+use sonlo_runtime::{
+    profile::*, run_session_with_personal_voice_and_prepare, voice_stage::StepTier, xvc::*,
+    PersonalVoiceLaunch, SessionCommand, SessionEvent, VoiceError, VoiceLimits, VoiceStage,
+};
+use std::{collections::VecDeque, fs, path::PathBuf, time::Duration};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new() -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("sonlo-profile-{}", ProfileId::generate().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tone(n: usize, period: usize) -> Vec<i16> {
+    (0..n)
+        .map(|i| if i % period < period / 2 { 3200 } else { -3200 })
+        .collect()
+}
+
+/// [TC-RT-123] Consent precedes inclusive duration checks.
+#[test]
+fn recording_consent_and_duration_gate_selection() {
+    use RecordingQcRejection::{ConsentRequired, TooLong, TooShort};
+    let select = validate_and_select_clean_10s;
+    assert_eq!(select(&[], false), Err(ConsentRequired));
+    assert_eq!(
+        select(&tone(477600, 120), true),
+        Err(TooShort { duration_ms: 19900 })
+    );
+    assert_eq!(
+        select(&tone(722400, 120), true),
+        Err(TooLong { duration_ms: 30100 })
+    );
+    for n in [480000, 720000] {
+        let input = tone(n, 120);
+        assert_eq!(select(&input, true).unwrap(), input[..240000]);
+    }
+    let mut input = tone(480000, 120);
+    input[..120000].fill(0);
+    assert_eq!(select(&input, true).unwrap(), tone(240000, 120));
+}
+
+/// [TC-RT-124] Reject defects with distinct actionable reasons.
+#[test]
+fn recording_defects_reject_unclean_windows() {
+    use RecordingQcRejection::{
+        ClippingDetected, ExcessiveNoise, InsufficientSpeech, NoCleanSegment, OverlappingSpeakers,
+    };
+    let check = |input: &[i16]| validate_and_select_clean_10s(input, true).unwrap_err();
+    assert_eq!(check(&vec![i16::MIN; 480000]), ClippingDetected);
+    assert_eq!(check(&vec![0; 480000]), InsufficientSpeech);
+    let mut seed = 11u32;
+    let noise: Vec<_> = (0..480000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 18) as i16 - 8192
+        })
+        .collect();
+    assert_eq!(check(&noise), ExcessiveNoise);
+    let mut input = tone(480000, 120);
+    input[240000..].copy_from_slice(&tone(240000, 12));
+    assert_eq!(check(&input), OverlappingSpeakers);
+    for block in input.chunks_mut(48000) {
+        block.fill(0);
+        block[..24000].copy_from_slice(&tone(24000, 120));
+    }
+    assert_eq!(check(&input), NoCleanSegment);
+}
+
+/// [TC-RT-125] Every envelope field and the tag must be protected.
+#[test]
+fn envelope_fresh_nonce_and_tampering_checks() {
+    let key = ProfileKey::from_bytes([37; 32]);
+    assert_eq!(format!("{key:?}"), "ProfileKey(<redacted>)");
+    let secret = Zeroizing::new(STANDARD.encode([37; 32]));
+    let copy = ProfileKey::from_base64(&secret).unwrap();
+    assert!(ProfileKey::from_base64(&Zeroizing::new(STANDARD.encode([37; 31]))).is_err());
+    let id = ProfileId::generate().unwrap();
+    let hash = model_revision_hash("v1");
+    let seal = || seal_profile_envelope(&id, &hash, 1, b"private vector", &key).unwrap();
+    let open = |data: &[u8]| open_profile_envelope(data, &id, &hash, &copy);
+    let data = seal();
+    assert_eq!(data.len(), 84 + 14 + 16);
+    assert_eq!(&data[..6], b"SVP1\x01\x00");
+    assert_ne!(&data[56..80], &seal()[56..80]);
+    assert_eq!(&**open(&data).unwrap().features, b"private vector");
+    for offset in [0, 4, 6, 22, 54, 56, 80, 84, data.len() - 1] {
+        let mut bad = data.clone();
+        bad[offset] ^= 1;
+        assert!(open(&bad).is_err(), "{offset}");
+    }
+    for n in 0..data.len() {
+        assert!(open(&data[..n]).is_err());
+    }
+    assert!(matches!(
+        open_profile_envelope(&data, &id, &[0; 32], &key),
+        Err(ProfileError::IncompatibleVersion)
+    ));
+}
+
+/// [TC-RT-126] Failed reads preserve ciphertext and delete revokes access.
+#[test]
+fn store_failed_load_preserves_private_files() {
+    let root = TempDirGuard::new();
+    let path = root.0.join("profiles");
+    let store = ProfileStore::new(path.clone());
+    assert!(store.list().unwrap().is_empty());
+    let key = ProfileKey::from_bytes([8; 32]);
+    let hash = model_revision_hash("v1");
+    let profile = store.save(&hash, 1, b"biometric-secret", &key).unwrap();
+    let id = profile.id.to_string();
+    assert_eq!(id.len(), 32);
+    assert_eq!(id.parse::<ProfileId>().unwrap(), profile.id);
+    for bad in [
+        "../file",
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "a",
+        "0000000000000000000000000000000/",
+    ] {
+        assert!(bad.parse::<ProfileId>().is_err());
+    }
+    let file = path.join(format!("{id}.svp"));
+    let before = fs::read(&file).unwrap();
+    assert!(!before.windows(16).any(|w| w == b"biometric-secret"));
+    let index = path.join("index.json");
+    let rows: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(
+        rows,
+        json!([{"id":id,"format_version":1,"created_at_unix":store.list().unwrap()[0].created_at_unix}])
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (p, mode) in [(&path, 0o700), (&file, 0o600), (&index, 0o600)] {
+            assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, mode);
+        }
+    }
+    assert!(matches!(
+        store.load(&profile, &hash, &ProfileKey::from_bytes([9; 32])),
+        Err(ProfileError::AuthenticationFailed)
+    ));
+    assert!(matches!(
+        store.load(&profile, &[0; 32], &key),
+        Err(ProfileError::IncompatibleVersion)
+    ));
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(
+        &**store.load(&profile, &hash, &key).unwrap().features,
+        b"biometric-secret"
+    );
+    store.delete(profile.id).unwrap();
+    assert!(!file.exists());
+    assert!(store.list().unwrap().is_empty());
+    assert!(matches!(
+        store.load(&profile, &hash, &key),
+        Err(ProfileError::Missing)
+    ));
+}
+
+/// [TC-RT-127] Guard cleanup covers drop, immediate unlink, unwind and cancelled futures.
+#[tokio::test]
+async fn recording_managed_cleanup_survives_cancellation() {
+    let root = TempDirGuard::new();
+    for bad in ["", "..", "/tmp/file", "a/b", "a.b", &"x".repeat(65)] {
+        assert!(managed_task_wav_path(&root.0, bad).is_err());
+    }
+    for mode in 0..4 {
+        let mut guard = TempRecordingGuard::new(&root.0, "abc-1_2").unwrap();
+        let path = managed_task_wav_path(&root.0, "abc-1_2").unwrap();
+        fs::write(&path, b"wav").unwrap();
+        match mode {
+            0 => {
+                let file = guard.open_and_unlink().unwrap();
+                assert!(!path.exists());
+                assert_eq!(file.metadata().unwrap().len(), 3);
+            }
+            1 => drop(guard),
+            2 => {
+                assert!(std::panic::catch_unwind(move || {
+                    let _owned = guard;
+                    panic!("extraction failed")
+                })
+                .is_err());
+            }
+            _ => {
+                let task = tokio::spawn(async move {
+                    let _owned = guard;
+                    std::future::pending::<()>().await;
+                });
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+        }
+        assert!(!path.exists());
+    }
+    let guard = TempRecordingGuard::new(&root.0, "orphan").unwrap();
+    fs::write(guard.path(), b"audio").unwrap();
+    sweep_stale_tasks(&root.0).unwrap();
+    assert!(guard.path().exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = TempDirGuard::new();
+        symlink(&outside.0, root.0.join("evil")).unwrap();
+        assert!(TempRecordingGuard::new(&root.0, "evil").is_err());
+    }
+}
+
+/// [TC-RT-128] Independent helpers enforce symmetric session and delete exclusion.
+#[test]
+fn leases_across_processes_protect_active_profile() {
+    if let Ok(root) = std::env::var("SONLO_TEST_LEASE_ROOT") {
+        let active = std::env::var("SONLO_TEST_ACTIVE_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let root = PathBuf::from(root);
+        assert!(matches!(
+            OperationLease::acquire_local_task(&root),
+            Err(LeaseError::BusyActiveSession)
+        ));
+        assert!(matches!(
+            OperationLease::acquire_session(&root, None),
+            Err(LeaseError::Busy)
+        ));
+        assert!(matches!(
+            OperationLease::acquire_delete(&root, active),
+            Err(LeaseError::BusyActiveSession)
+        ));
+        let _inactive =
+            OperationLease::acquire_delete(&root, ProfileId::generate().unwrap()).unwrap();
+        return;
+    }
+    let root = TempDirGuard::new();
+    let active = ProfileId::generate().unwrap();
+    let session = OperationLease::acquire_session(&root.0, Some(active)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "profile::leases_across_processes_protect_active_profile",
+        ])
+        .env("SONLO_TEST_LEASE_ROOT", &root.0)
+        .env("SONLO_TEST_ACTIVE_ID", active.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    drop(session);
+    let delete = OperationLease::acquire_delete(&root.0, active).unwrap();
+    assert!(matches!(
+        OperationLease::acquire_session(&root.0, Some(active)),
+        Err(LeaseError::Busy)
+    ));
+    drop(delete);
+    let _task = OperationLease::acquire_local_task(&root.0).unwrap();
+    assert!(matches!(
+        OperationLease::acquire_session(&root.0, None),
+        Err(LeaseError::Busy)
+    ));
+    assert!(matches!(
+        OperationLease::acquire_delete(&root.0, active),
+        Err(LeaseError::BusyActiveSession)
+    ));
+}
+
+struct FakeWorkerTransport {
+    replies: VecDeque<Frame>,
+    score: f32,
+    drift: bool,
+}
+impl VoiceWorkerTransport for FakeWorkerTransport {
+    async fn send(&mut self, f: &Frame) -> Result<(), WorkerFault> {
+        use FrameKind as K;
+        let mut reply = f.reply(K::Ready);
+        reply.payload = match f.kind {
+            K::Hello => {
+                json!({"model_id":"xvc","protocol_version":1,"capabilities":["streaming_vc"]})
+                    .to_string()
+                    .into_bytes()
+            }
+            K::LoadModel => f.payload.clone(),
+            K::Extract => {
+                assert_eq!(&f.payload[4..25], br#"{"sample_rate":24000}"#);
+                assert_eq!(&f.payload[25..29], &[0x80, 0x0c, 0x80, 0x0c]);
+                reply.kind = K::Features;
+                let meta =
+                    json!({"feature_version":1,"speaker_consistency":self.score}).to_string();
+                [
+                    (meta.len() as u32).to_le_bytes().as_slice(),
+                    meta.as_bytes(),
+                    b"embedding",
+                ]
+                .concat()
+            }
+            K::LoadFeatures => {
+                assert!(f.payload.ends_with(b"embedding"));
+                br#"{"profile_version":1}"#.to_vec()
+            }
+            K::BeginTurn => vec![],
+            K::Step | K::Drain => {
+                if f.real_samples > 0 && !self.drift {
+                    let mut audio = f.reply(K::Audio);
+                    audio.real_samples = f.real_samples;
+                    audio.payload = f.payload.clone();
+                    self.replies.push_back(audio);
+                }
+                reply.kind = if f.kind == K::Step {
+                    K::StepDone
+                } else {
+                    K::Drained
+                };
+                vec![]
+            }
+            _ => panic!("unexpected frame"),
+        };
+        self.replies.push_back(reply);
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Frame, WorkerFault> {
+        self.replies.pop_front().ok_or(WorkerFault::Exited)
+    }
+    async fn kill(&mut self) {}
+}
+
+/// [TC-RT-129] Extraction checks speaker consistency and preview checks exact output length.
+#[tokio::test]
+async fn worker_extract_and_preview_validate_replies() {
+    let worker = |score, drift| FakeWorkerTransport {
+        score,
+        drift,
+        replies: VecDeque::new(),
+    };
+    let input = tone(240000, 120);
+    let tier = StepTier::default();
+    let root = std::path::Path::new("/verified");
+    let extracted = extract_features_with_transport(&mut worker(1.0, false), root, tier, &input)
+        .await
+        .unwrap();
+    assert_eq!(&**extracted.bytes, b"embedding");
+    assert_eq!(extracted.feature_version, 1);
+    assert!(matches!(
+        extract_features_with_transport(&mut worker(0.1, false), root, tier, &input).await,
+        Err(PreparationError::Quality(
+            RecordingQcRejection::OverlappingSpeakers
+        ))
+    ));
+    for n in [1, 4320, 5760, 13001] {
+        let pcm = &input[..n];
+        assert_eq!(
+            render_preview_with_transport(
+                &mut worker(1.0, false),
+                root,
+                tier,
+                VoiceSource::Features(extracted.bytes.to_vec()),
+                pcm
+            )
+            .await
+            .unwrap(),
+            pcm
+        );
+        assert!(matches!(
+            render_preview_with_transport(
+                &mut worker(1.0, true),
+                root,
+                tier,
+                VoiceSource::Features(extracted.bytes.to_vec()),
+                pcm
+            )
+            .await,
+            Err(PreparationError::Worker(WorkerFault::SampleCountMismatch))
+        ));
+    }
+    for bad in [b"".as_slice(), &[255; 8], &[2, 0, 0, 0, 123, 125]] {
+        assert!(decode_features_payload(bad).is_err());
+    }
+    let dir = TempDirGuard::new();
+    let key = ProfileKey::from_bytes([9; 32]);
+    let store = ProfileStore::new(dir.0.clone());
+    let profile_ref = store
+        .save(&model_revision_hash("v1"), 1, &extracted.bytes, &key)
+        .unwrap();
+    let source = VoiceStageSource::EncryptedProfile {
+        profile_ref,
+        profile_key: key,
+        profile_store_root: dir.0.clone(),
+    };
+    assert_eq!(
+        render_preview_with_transport(&mut worker(1.0, false), root, tier, source, &input[..4320])
+            .await
+            .unwrap(),
+        input[..4320]
+    );
+}
+
+fn launch() -> PersonalVoiceLaunch {
+    PersonalVoiceLaunch {
+        runtime_dir: None,
+        tier: StepTier::default(),
+        profile_ref: ProfileRef {
+            id: ProfileId::generate().unwrap(),
+            format_version: 1,
+        },
+        profile_key: ProfileKey::from_bytes([37; 32]),
+        profile_store_root: "secret-path".into(),
+    }
+}
+fn stage() -> VoiceStage {
+    VoiceStage::new(|| Err(VoiceError), VoiceLimits::default())
+}
+
+/// [TC-RT-130] No network setup or events for invalid configurations.
+#[tokio::test]
+async fn preparation_invalid_configuration_rejects_before_events() {
+    let debug = format!("{:?}", launch());
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("37, 37"));
+    assert!(!debug.contains("secret-path"));
+    for mode in 0..3 {
+        let mut config = mock_session_config(String::new(), None);
+        if mode != 0 {
+            config.pipeline = TranslationPipeline::LivePrompt;
+        }
+        if mode == 1 {
+            config.voice_name = sonlo_ai::GeminiVoice::new("Kore");
+        }
+        if mode == 2 {
+            config.backup_pipeline = Some(TranslationPipeline::LiveTranslate);
+        }
+        let (_tx, rx) = mpsc::channel(4);
+        assert!(matches!(
+            run_session_with_personal_voice_and_prepare(
+                config,
+                launch(),
+                rx,
+                |_| panic!("unexpected event"),
+                |_, _| async { panic!("unexpected warmup") }
+            )
+            .await,
+            Err(sonlo_runtime::RuntimeError::Config(_))
+        ));
+    }
+}
+
+/// [TC-RT-131] A wedged worker cannot delay lock or stop.
+#[tokio::test]
+async fn preparation_lock_or_stop_cancels_immediately() {
+    for cmd in [SessionCommand::ScreenLock, SessionCommand::Stop] {
+        let mut config = mock_session_config(String::new(), None);
+        config.pipeline = TranslationPipeline::LivePrompt;
+        let (tx, rx) = mpsc::channel(4);
+        let mut events = Vec::new();
+        let mut token = None;
+        let session = run_session_with_personal_voice_and_prepare(
+            config,
+            launch(),
+            rx,
+            |e| events.push(e),
+            |_, cancel| {
+                token = Some(cancel);
+                async move {
+                    tx.send(cmd).await.unwrap();
+                    std::future::pending().await
+                }
+            },
+        );
+        tokio::time::timeout(Duration::from_millis(500), session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(token.unwrap().is_cancelled());
+        assert!(matches!(
+            events.as_slice(),
+            [
+                SessionEvent::PreparingVoice { step_ms: 160 },
+                SessionEvent::SessionStopped {
+                    turns_completed: 0,
+                    ..
+                }
+            ]
+        ));
+    }
+}
+
+/// [TC-RT-132] Timeout wins a simultaneous warmup and no connection is attempted.
+#[tokio::test(start_paused = true)]
+async fn preparation_deadline_and_worker_failure_stop_cleanly() {
+    for fail in [false, true] {
+        let mut config = mock_session_config(String::new(), None);
+        config.pipeline = TranslationPipeline::LivePrompt;
+        let (_tx, rx) = mpsc::channel(4);
+        let mut events = Vec::new();
+        run_session_with_personal_voice_and_prepare(
+            config,
+            launch(),
+            rx,
+            |e| events.push(e),
+            |_, _| async move {
+                if fail {
+                    return Err(PreparationError::Worker(WorkerFault::Exited));
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(stage())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(events.as_slice(),[SessionEvent::PreparingVoice{..},SessionEvent::VoicePreparationFailed{code,..},SessionEvent::SessionStopped{..}] if code==if fail{"worker_failed"}else{"timeout"})
+        );
+    }
+}
+
+/// [TC-RT-133] The actor reaches ready without replaying a preparation press.
+#[tokio::test(start_paused = true)]
+async fn preparation_fast_warmup_discards_early_press() {
+    let mut config = mock_session_config(spawn_mock_ws_server().await, None);
+    config.pipeline = TranslationPipeline::LivePrompt;
+    let (tx, rx) = mpsc::channel(4);
+    let mut states = Vec::new();
+    let session = run_session_with_personal_voice_and_prepare(
+        config,
+        launch(),
+        rx,
+        |e| match e {
+            SessionEvent::PreparingVoice { .. } => {
+                states.push("preparing");
+                tx.try_send(SessionCommand::PttDown).unwrap();
+            }
+            SessionEvent::StartupReady(_) => {
+                states.push("ready");
+                tx.try_send(SessionCommand::Stop).unwrap();
+            }
+            SessionEvent::StateChanged {
+                turn_gen: Some(_), ..
+            } => panic!("replayed press"),
+            _ => {}
+        },
+        |_, _| async {
+            tokio::time::sleep(Duration::from_millis(29900)).await;
+            tokio::time::resume();
+            Ok(stage())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(40), session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(states, ["preparing", "ready"]);
+}

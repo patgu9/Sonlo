@@ -172,6 +172,28 @@ fn remove(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+fn only_recordings(tasks: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(tasks)? {
+        let entry = entry?;
+        if entry.file_name() == ".tasks.lock" && regular(&entry.path())? {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        for artifact in fs::read_dir(entry.path())? {
+            let artifact = artifact?;
+            if !matches!(
+                artifact.file_name().to_str(),
+                Some("recording.wav" | ".active")
+            ) || !regular(&artifact.path())?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
 fn remove_previews(tasks: &Path, id: &str) -> io::Result<()> {
     match tasks.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -240,13 +262,17 @@ impl ProfileStore {
         if !rows.is_empty() || pending || has_ciphertext && !initialized {
             return Err(ProfileError::KeyRequired);
         }
-        let mut fresh = true;
+        let mut fresh = !has_ciphertext;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && (entry.file_name() == "tasks" || entry.file_name() == "leases")
-            {
-                continue;
+            if entry.file_type()?.is_dir() {
+                if entry.file_name() == "leases" {
+                    continue;
+                }
+                if entry.file_name() == "tasks" {
+                    fresh = fresh && only_recordings(&entry.path())?;
+                    continue;
+                }
             }
             if entry.file_name() != ".index.lock" {
                 fresh = false;

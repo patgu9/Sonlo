@@ -645,8 +645,35 @@ pub enum QueuePushResult {
     Ignored,
 }
 impl OrderedTurnAudioQueue {
-    pub fn try_push_audio(&mut self, _turn_gen: u64, _pcm24k: Vec<i16>) -> QueuePushResult {
-        QueuePushResult::Ignored
+    pub fn try_push_audio(&mut self, turn_gen: u64, pcm24k: Vec<i16>) -> QueuePushResult {
+        if pcm24k.is_empty() || self.finished_turns.contains(&turn_gen) {
+            return QueuePushResult::Ignored;
+        }
+        self.enqueue_turn(turn_gen);
+        let Some((index, turn)) = self
+            .turns
+            .iter_mut()
+            .enumerate()
+            .find(|(_, t)| t.turn_gen == turn_gen)
+        else {
+            return QueuePushResult::Ignored;
+        };
+        if turn.completed {
+            return QueuePushResult::Ignored;
+        }
+        if index == 0 {
+            return QueuePushResult::Ready(vec![pcm24k]);
+        }
+        if pcm24k.len()
+            > self
+                .max_buffered_samples_per_turn
+                .saturating_sub(turn.buffered_samples)
+        {
+            return QueuePushResult::Full(pcm24k);
+        }
+        turn.buffered_samples += pcm24k.len();
+        turn.chunks.push_back(pcm24k);
+        QueuePushResult::Buffered
     }
 }
 

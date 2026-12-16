@@ -1,7 +1,7 @@
 //! Virtual microphone driver verification, loopback self-test,
 //! test-mode speaker monitoring, and continuous streaming output pipeline.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,28 @@ pub use crate::playback::{pcm16_to_f32, resample_linear_mono, JitterPlaybackGate
 use crate::platform::{self, VirtualMicWriterBackend};
 use crate::playback::{validate_sample_rate, CallbackUnderrunPuller};
 use crate::resampler::StreamingMonoResampler;
+use crate::{
+    push_tagged_slice, PlaybackBlock, PlaybackCancelTable, PlaybackTag, PushOutcome,
+    TaggedPlaybackConsumer, PLAYBACK_BLOCK_SAMPLES,
+};
+
+#[derive(Default)]
+struct OutputResampler {
+    owner: Option<PlaybackTag>,
+    filter: Option<StreamingMonoResampler>,
+    residual: usize,
+    tail: Option<Vec<f32>>,
+}
+impl OutputResampler {
+    fn reset(&mut self) {
+        if let Some(filter) = &mut self.filter {
+            filter.reset();
+        }
+        self.owner = None;
+        self.residual = 0;
+        self.tail = None;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualMicDriverInspection {
@@ -151,9 +173,9 @@ pub struct StreamingPipelineStats {
 pub struct StreamingVirtualMicPipeline {
     route: String,
     output_sample_rate: u32,
-    out_prod: Option<Arc<Mutex<ringbuf::HeapProd<f32>>>>,
-    out_resampler: Arc<Mutex<Option<StreamingMonoResampler>>>,
-    flush_epoch: Arc<AtomicU64>,
+    out_prod: Option<Arc<Mutex<ringbuf::HeapProd<PlaybackBlock>>>>,
+    out_resampler: Arc<Mutex<OutputResampler>>,
+    table: Arc<PlaybackCancelTable>,
     turn_draining: Arc<AtomicBool>,
     output_underruns: Arc<AtomicUsize>,
     pushed_samples: Arc<AtomicUsize>,
@@ -190,23 +212,25 @@ impl Drop for StreamingVirtualMicPipeline {
 }
 
 fn push_translated(
-    producer: &mut ringbuf::HeapProd<f32>,
-    samples: impl AsRef<[f32]>,
+    producer: &mut ringbuf::HeapProd<PlaybackBlock>,
+    table: &PlaybackCancelTable,
+    tag: PlaybackTag,
+    samples: &[f32],
     first: Option<&OnceLock<Instant>>,
-) -> usize {
-    let accepted = producer.push_slice(samples.as_ref());
+) -> PushOutcome {
+    let (accepted, outcome) = push_tagged_slice(producer, table, tag, samples);
     if accepted > 0 {
         if let Some(slot) = first {
             slot.get_or_init(Instant::now);
         }
     }
-    accepted
+    outcome
 }
 
 // Keep the pipeline on its owning thread because `cpal::Stream` can be `!Send`.
 fn publish_monitor(
-    publication: &Mutex<Option<StreamingMonoResampler>>,
-    epoch: &AtomicU64,
+    publication: &Mutex<OutputResampler>,
+    epoch: &PlaybackCancelTable,
     expected: u64,
     producer: &mut ringbuf::HeapProd<f32>,
     samples: &[f32],
@@ -214,7 +238,7 @@ fn publish_monitor(
     let _guard = publication
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if epoch.load(Ordering::Acquire) == expected {
+    if epoch.epoch() == expected {
         producer.push_slice(samples);
     }
 }
@@ -245,8 +269,8 @@ impl StreamingVirtualMicPipeline {
         required_writer: Option<u32>,
     ) -> Result<Self, SonloError> {
         let stream_error = Arc::new(AtomicBool::new(false));
-        let out_resampler = Arc::new(Mutex::new(None));
-        let flush_epoch = Arc::new(AtomicU64::new(0));
+        let out_resampler = Arc::new(Mutex::new(OutputResampler::default()));
+        let table = Arc::new(PlaybackCancelTable::new());
         let turn_draining = Arc::new(AtomicBool::new(false));
         let output_underruns = Arc::new(AtomicUsize::new(0));
         let pushed_samples = Arc::new(AtomicUsize::new(0));
@@ -261,7 +285,7 @@ impl StreamingVirtualMicPipeline {
                 output_sample_rate: 48_000,
                 out_prod: None,
                 out_resampler,
-                flush_epoch,
+                table,
                 turn_draining,
                 output_underruns,
                 pushed_samples,
@@ -280,7 +304,7 @@ impl StreamingVirtualMicPipeline {
 
         if let Some((hal_writer, driver_rate, prod)) = platform::LiveVirtualMicWriter::try_start(
             manifest,
-            &flush_epoch,
+            &table,
             &turn_draining,
             &output_underruns,
         )? {
@@ -329,8 +353,8 @@ impl StreamingVirtualMicPipeline {
                     let (s2_prod, mut s2_cons) = stage2.split();
 
                     let monitor_stopped = Arc::clone(&monitor_pump_stop);
-                    let mflush_spk = Arc::clone(&flush_epoch);
-                    let mut seen_mflush_spk = mflush_spk.load(Ordering::Acquire);
+                    let mflush_spk = Arc::clone(&table);
+                    let mut seen_mflush_spk = mflush_spk.epoch();
                     let mut puller = CallbackUnderrunPuller::for_monitor(spk_rate);
                     let monitor_underruns = AtomicUsize::new(0);
                     let stream = spk
@@ -341,7 +365,7 @@ impl StreamingVirtualMicPipeline {
                                     buf.fill(0.0);
                                     return;
                                 }
-                                let cur_epoch = mflush_spk.load(Ordering::Acquire);
+                                let cur_epoch = mflush_spk.epoch();
                                 if cur_epoch != seen_mflush_spk {
                                     seen_mflush_spk = cur_epoch;
                                     while s2_cons.try_pop().is_some() {}
@@ -441,19 +465,19 @@ impl StreamingVirtualMicPipeline {
                 {
                     let stop_flag = Arc::clone(&monitor_pump_stop);
                     let publication = Arc::clone(&out_resampler);
-                    let flush_pump = Arc::clone(&flush_epoch);
+                    let flush_pump = Arc::clone(&table);
                     let pending_counter = Arc::clone(&monitor_pending_samples);
                     let handle = std::thread::Builder::new()
                         .name("sonlo-spk-monitor-pump".into())
                         .spawn(move || {
                             let mut rs = StreamingMonoResampler::new(mic_rate, spk_rate);
-                            let mut seen_epoch = flush_pump.load(Ordering::Acquire);
+                            let mut seen_epoch = flush_pump.epoch();
                             let mut scratch = Vec::<f32>::with_capacity(2048);
                             let steady_cushion =
                                 CallbackUnderrunPuller::monitor_prime_samples(spk_rate)
                                     + ((spk_rate as usize) * 30) / 1000;
                             while !stop_flag.load(Ordering::Acquire) {
-                                let cur_epoch = flush_pump.load(Ordering::Acquire);
+                                let cur_epoch = flush_pump.epoch();
                                 if cur_epoch != seen_epoch {
                                     seen_epoch = cur_epoch;
                                     while s1_cons.try_pop().is_some() {}
@@ -510,7 +534,7 @@ impl StreamingVirtualMicPipeline {
                 output_sample_rate: driver_rate,
                 out_prod: Some(Arc::new(Mutex::new(prod))),
                 out_resampler,
-                flush_epoch,
+                table,
                 turn_draining,
                 output_underruns,
                 pushed_samples,
@@ -538,31 +562,19 @@ impl StreamingVirtualMicPipeline {
                 let spk_channels = (spk_cfg.channels() as usize).max(1);
                 let spk_rate =
                     validate_sample_rate(spk_cfg.sample_rate().0, "direct speaker output")?;
-                let rb = HeapRb::<f32>::new((spk_rate as usize) * 24);
-                let (prod, mut cons) = rb.split();
-                let flush_cb = Arc::clone(&flush_epoch);
+                let (prod, cons) = crate::playback::output_ring(spk_rate);
+                let mut cons = TaggedPlaybackConsumer::new(cons, Arc::clone(&table));
                 let drain_cb = Arc::clone(&turn_draining);
                 let underruns_cb = Arc::clone(&output_underruns);
-                let mut seen_flush = flush_cb.load(Ordering::Acquire);
+
                 let mut puller = CallbackUnderrunPuller::new(spk_rate);
                 let stream = spk
                     .build_output_stream(
                         &spk_cfg.into(),
                         move |buf: &mut [f32], _| {
-                            let cur_epoch = flush_cb.load(Ordering::Acquire);
-                            if cur_epoch != seen_flush {
-                                seen_flush = cur_epoch;
-                                while cons.try_pop().is_some() {}
-                                puller.reset();
-                            }
                             let total_frames = buf.len().div_ceil(spk_channels);
                             let draining = drain_cb.load(Ordering::Acquire);
-                            puller.begin(
-                                cons.occupied_len(),
-                                draining,
-                                total_frames,
-                                &underruns_cb,
-                            );
+                            puller.begin_tagged(&mut cons, draining, total_frames, &underruns_cb);
                             for frame in buf.chunks_mut(spk_channels) {
                                 let s = puller.next_sample(&mut cons, &underruns_cb);
                                 for ch in frame.iter_mut() {
@@ -582,7 +594,7 @@ impl StreamingVirtualMicPipeline {
                     output_sample_rate: spk_rate,
                     out_prod: Some(Arc::new(Mutex::new(prod))),
                     out_resampler,
-                    flush_epoch,
+                    table,
                     turn_draining,
                     output_underruns,
                     pushed_samples,
@@ -605,7 +617,7 @@ impl StreamingVirtualMicPipeline {
             output_sample_rate: 48_000,
             out_prod: None,
             out_resampler,
-            flush_epoch,
+            table,
             turn_draining,
             output_underruns,
             pushed_samples,
@@ -635,63 +647,118 @@ impl StreamingVirtualMicPipeline {
     }
 
     pub fn push_pcm24k_observed(&self, samples: &[i16], first: Option<&OnceLock<Instant>>) {
-        if !samples.is_empty() {
-            self.push_samples(&pcm16_to_f32(samples), 24_000, first);
+        self.push_turn_pcm24k_observed(self.table.untagged_tag(), samples, first);
+    }
+
+    pub fn register_playback_turn(&self, turn_gen: u64) -> PlaybackTag {
+        self.table.allocate_slot(turn_gen)
+    }
+
+    pub fn cancel_tagged_turn(&self, tag: PlaybackTag) {
+        self.table.cancel_tag(tag);
+        let mut state = self
+            .out_resampler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner == Some(tag) {
+            state.reset();
         }
+    }
+
+    pub fn push_turn_pcm24k_observed(
+        &self,
+        tag: PlaybackTag,
+        samples: &[i16],
+        first: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        self.push_samples(tag, &pcm16_to_f32(samples), 24_000, first)
+            .0
     }
 
     /// Returns true only if the output accepted a nonzero sample.
     pub fn push_f32_mono(&self, samples: &[f32], src_rate: u32) -> bool {
-        self.push_samples(samples, src_rate, None)
+        self.push_samples(self.table.untagged_tag(), samples, src_rate, None)
+            .1
     }
 
     fn push_samples(
         &self,
+        tag: PlaybackTag,
         samples: &[f32],
         src_rate: u32,
         first: Option<&OnceLock<Instant>>,
-    ) -> bool {
-        if samples.is_empty() {
-            return false;
-        }
-        let epoch = self.flush_epoch.load(Ordering::Acquire);
-        let mut guard = self
+    ) -> (PushOutcome, bool) {
+        let mut state = self
             .out_resampler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.flush_epoch.load(Ordering::Acquire) != epoch {
-            return false;
+        if !self.table.is_live(tag) {
+            return (PushOutcome::Stale, false);
         }
+        if samples.is_empty() {
+            return (PushOutcome::Accepted, false);
+        }
+        let mut producer = self
+            .out_prod
+            .as_ref()
+            .map(|p| p.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let resampled;
         let output = if src_rate == self.output_sample_rate {
             samples
         } else {
-            let rs = guard.get_or_insert_with(|| {
+            if let Some(owner) = state.owner.filter(|owner| *owner != tag) {
+                if self.table.is_live(owner) {
+                    return (PushOutcome::Full, false);
+                }
+                state.reset();
+            }
+            if state.tail.is_some() {
+                return (PushOutcome::Full, false);
+            }
+            // Reserve complete 10 ms input frames before advancing the stateful 24 kHz filter.
+            if src_rate == 24_000 {
+                let input = state.residual + samples.len();
+                let frames = input / 240;
+                let bound = (frames * self.output_sample_rate as usize).div_ceil(100);
+                if producer
+                    .as_ref()
+                    .is_some_and(|p| p.vacant_len() < bound.div_ceil(PLAYBACK_BLOCK_SAMPLES))
+                {
+                    return (PushOutcome::Full, false);
+                }
+                state.residual = input % 240;
+            } else {
+                state.residual = 0;
+            }
+            state.owner = Some(tag);
+            let filter = state.filter.get_or_insert_with(|| {
                 StreamingMonoResampler::new(src_rate, self.output_sample_rate)
             });
-            if rs.src_rate() != src_rate || rs.dst_rate() != self.output_sample_rate {
-                *rs = StreamingMonoResampler::new(src_rate, self.output_sample_rate);
+            if filter.src_rate() != src_rate {
+                *filter = StreamingMonoResampler::new(src_rate, self.output_sample_rate);
             }
-            resampled = rs.push(samples);
+            resampled = filter.push(samples);
             &resampled
         };
         if output.is_empty() {
-            return false;
+            return (PushOutcome::Accepted, false);
+        }
+        let outcome = producer.as_mut().map_or(PushOutcome::Accepted, |p| {
+            push_translated(
+                p,
+                &self.table,
+                tag,
+                output,
+                first.filter(|_| self.hal_writer.is_some()),
+            )
+        });
+        if outcome != PushOutcome::Accepted {
+            return (outcome, false);
         }
         self.turn_draining.store(false, Ordering::Release);
-        let accepted = if let Some(prod) = &self.out_prod {
-            prod.lock().map_or(0, |mut producer| {
-                push_translated(
-                    &mut producer,
-                    output,
-                    first.filter(|_| self.hal_writer.is_some()),
-                )
-            })
-        } else {
-            output.len()
-        };
-        self.pushed_samples.fetch_add(accepted, Ordering::Relaxed);
-        output[..accepted].iter().any(|s| *s != 0.0)
+        self.pushed_samples
+            .fetch_add(output.len(), Ordering::Relaxed);
+        (outcome, output.iter().any(|s| *s != 0.0))
     }
 
     /// Signals that the current utterance has no more incoming chunks so even short (<120 ms)
@@ -706,75 +773,84 @@ impl StreamingVirtualMicPipeline {
     }
 
     pub fn finish_turn_observed(&self, pause_ms: u32, first: Option<&OnceLock<Instant>>) {
-        let epoch = self.flush_epoch.load(Ordering::Acquire);
-        let mut rs_guard = self
+        self.finish_tagged_turn_observed(self.table.untagged_tag(), pause_ms, first);
+    }
+
+    pub fn finish_tagged_turn_observed(
+        &self,
+        tag: PlaybackTag,
+        pause_ms: u32,
+        first: Option<&OnceLock<Instant>>,
+    ) -> PushOutcome {
+        let mut state = self
             .out_resampler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.flush_epoch.load(Ordering::Acquire) != epoch {
-            return;
+        if !self.table.is_live(tag) {
+            return PushOutcome::Stale;
         }
-        let flushed = rs_guard
-            .as_mut()
-            .map(StreamingMonoResampler::flush)
-            .unwrap_or_default();
-        let pause_samples = (self.output_sample_rate as usize * pause_ms as usize) / 1000;
-        let total_len = flushed.len() + pause_samples;
+        let owns = state.owner == Some(tag);
+        let mut tail = if owns {
+            state.tail.take().unwrap_or_else(|| {
+                state
+                    .filter
+                    .as_mut()
+                    .map(StreamingMonoResampler::flush)
+                    .unwrap_or_default()
+            })
+        } else {
+            Vec::new()
+        };
+        let audio_len = tail.len();
+        let total = audio_len + self.output_sample_rate as usize * pause_ms as usize / 1000;
         if let Some(prod) = &self.out_prod {
-            if let Ok(mut guard) = prod.lock() {
-                if self.flush_epoch.load(Ordering::Acquire) != epoch {
-                    return;
-                }
-                if total_len > 0 {
-                    self.pushed_samples.fetch_add(total_len, Ordering::Relaxed);
-                    push_translated(
-                        &mut guard,
-                        flushed,
-                        first.filter(|_| self.hal_writer.is_some()),
-                    );
-                    for _ in 0..pause_samples {
-                        let _ = guard.try_push(0.0);
+            let mut p = prod
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if total.div_ceil(PLAYBACK_BLOCK_SAMPLES) > p.vacant_len() {
+                if owns {
+                    if tag.slot == 0 {
+                        state.reset();
+                    } else {
+                        state.tail = Some(tail);
                     }
                 }
-                self.turn_draining.store(true, Ordering::Release);
+                return PushOutcome::Full;
             }
-        } else if self.flush_epoch.load(Ordering::Acquire) == epoch {
-            if total_len > 0 {
-                self.pushed_samples.fetch_add(total_len, Ordering::Relaxed);
+            tail.resize(total, 0.);
+            let result = push_translated(
+                &mut p,
+                &self.table,
+                tag,
+                &tail,
+                first.filter(|_| audio_len > 0 && self.hal_writer.is_some()),
+            );
+            if result != PushOutcome::Accepted {
+                return result;
             }
-            self.turn_draining.store(true, Ordering::Release);
         }
+        if owns {
+            state.owner = None;
+            state.residual = 0;
+        }
+        self.pushed_samples.fetch_add(total, Ordering::Relaxed);
+        self.mark_turn_draining();
+        PushOutcome::Accepted
     }
 
-    /// Advances `flush_epoch` under the output producer lock. Each output consumer
-    /// discards queued audio independently. In-flight pushes and turn boundaries check
-    /// the epoch under the same lock before queuing samples.
     pub fn flush_barge_in(&self) {
-        let mut rs_guard = self
+        let mut state = self
             .out_resampler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rs) = rs_guard.as_mut() {
-            rs.reset();
-        }
-        if let Some(prod) = &self.out_prod {
-            if let Ok(_guard) = prod.lock() {
-                self.turn_draining.store(false, Ordering::Release);
-                self.flush_epoch.fetch_add(1, Ordering::AcqRel);
-                return;
-            }
-        }
+        self.table.advance_epoch();
+        state.reset();
         self.turn_draining.store(false, Ordering::Release);
-        self.flush_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Counts queued output and monitor samples. Reading the output queue takes its producer lock.
+    /// Includes the unread part of the current callback block.
     pub fn pending_output_samples(&self) -> usize {
-        let out_rem = self
-            .out_prod
-            .as_ref()
-            .and_then(|p| p.lock().ok().map(|g| g.occupied_len()))
-            .unwrap_or(0);
+        let out_rem = self.table.pending_samples();
         let mon_rem = if self.monitor_pump_stop.load(Ordering::Acquire) {
             0
         } else {
@@ -827,8 +903,8 @@ mod offline_tests {
             StreamingVirtualMicPipeline::start(&load_device_manifest().unwrap(), false, true)
                 .unwrap();
         let (mut producer, mut speaker) = HeapRb::<f32>::new(8).split();
-        let epoch = &pipeline.flush_epoch;
-        let before = epoch.load(Ordering::Acquire);
+        let epoch = &pipeline.table;
+        let before = epoch.epoch();
         pipeline.flush_barge_in();
         publish_monitor(
             &pipeline.out_resampler,
@@ -840,7 +916,7 @@ mod offline_tests {
         publish_monitor(
             &pipeline.out_resampler,
             epoch,
-            epoch.load(Ordering::Acquire),
+            epoch.epoch(),
             &mut producer,
             &[0.2],
         );
@@ -854,19 +930,20 @@ mod offline_tests {
         let mut pipeline =
             StreamingVirtualMicPipeline::start(&load_device_manifest().unwrap(), false, true)
                 .unwrap();
-        let (producer, mut sink) = HeapRb::<f32>::new(2).split();
+        let (producer, raw) = HeapRb::new(1).split();
+        let mut sink = TaggedPlaybackConsumer::new(raw, Arc::clone(&pipeline.table));
         pipeline.out_prod = Some(Arc::new(Mutex::new(producer)));
         pipeline.push_f32_mono(&[0.0, 0.0], 48_000);
         assert!(!pipeline.push_f32_mono(&[0.9], 48_000));
         assert_eq!(pipeline.stats().pushed_output_samples, 2);
-        assert_eq!(sink.try_pop(), Some(0.0));
-        assert_eq!(sink.try_pop(), Some(0.0));
+        assert_eq!(sink.try_pop_live_sample(), Some(0.0));
+        assert_eq!(sink.try_pop_live_sample(), Some(0.0));
         pipeline.push_f32_mono(&[0.8; 159], 16_000);
         pipeline.flush_barge_in();
         pipeline.push_f32_mono(&[0.0], 16_000);
-        assert_eq!(sink.try_pop(), None);
+        assert_eq!(sink.try_pop_live_sample(), None);
         assert!(pipeline.push_f32_mono(&[0.4], 48_000));
-        assert_eq!(sink.try_pop(), Some(0.4));
+        assert_eq!(sink.try_pop_live_sample(), Some(0.4));
     }
 }
 
@@ -899,13 +976,14 @@ mod device_events {
     #[test]
     fn device_events_output_flush_excludes_partial_24k_block_from_48k_playback() {
         let mut pipeline = offline_pipeline();
-        let (prod, mut cons) = HeapRb::<f32>::new(4096).split();
+        let (prod, raw) = HeapRb::new(8).split();
+        let mut cons = TaggedPlaybackConsumer::new(raw, Arc::clone(&pipeline.table));
         pipeline.out_prod = Some(Arc::new(Mutex::new(prod)));
         pipeline.push_pcm24k_mono(&[16000; 239]);
-        assert!(cons.try_pop().is_none());
+        assert!(cons.try_pop_live_sample().is_none());
         pipeline.flush_barge_in();
         pipeline.push_pcm24k_mono(&[-16000; 480]);
-        let samples: Vec<_> = std::iter::from_fn(|| cons.try_pop()).collect();
+        let samples: Vec<_> = std::iter::from_fn(|| cons.try_pop_live_sample()).collect();
         assert!(samples.len() > 800);
         assert!(samples.iter().any(|&s| s < -0.4));
         assert!(samples.iter().all(|&s| s < 0.1));
@@ -919,42 +997,21 @@ mod timing_tests {
     /// [TC-AUD-059]
     #[test]
     fn ptt_timing_full_ring_waits_for_first_accepted_sample() {
-        let (mut producer, mut consumer) = HeapRb::<f32>::new(1).split();
-        producer.try_push(0.0).expect("fill ring");
+        let table = Arc::new(PlaybackCancelTable::new());
+        let tag = table.untagged_tag();
+        let (mut producer, raw) = HeapRb::new(1).split();
+        let mut consumer = TaggedPlaybackConsumer::new(raw, Arc::clone(&table));
+        assert_eq!(push_tagged_slice(&mut producer, &table, tag, &[0.0]).0, 1);
         let first = std::sync::OnceLock::new();
-        push_translated(&mut producer, vec![0.25], Some(&first));
+        push_translated(&mut producer, &table, tag, &[0.25], Some(&first));
         assert!(first.get().is_none());
-        assert_eq!(consumer.try_pop(), Some(0.0));
-        push_translated(&mut producer, Vec::new(), Some(&first));
+        assert_eq!(consumer.try_pop_live_sample(), Some(0.0));
+        push_translated(&mut producer, &table, tag, &[], Some(&first));
         assert!(first.get().is_none());
-        push_translated(&mut producer, vec![0.5], Some(&first));
+        push_translated(&mut producer, &table, tag, &[0.5], Some(&first));
         assert!(first.get().is_some());
-        assert_eq!(consumer.try_pop(), Some(0.5));
+        assert_eq!(consumer.try_pop_live_sample(), Some(0.5));
     }
-}
-
-use crate::{PlaybackTag, PushOutcome};
-impl StreamingVirtualMicPipeline {
-    pub fn register_playback_turn(&self, _turn_gen: u64) -> PlaybackTag {
-        PlaybackTag::default()
-    }
-    pub fn push_turn_pcm24k_observed(
-        &self,
-        _tag: PlaybackTag,
-        _samples: &[i16],
-        _first: Option<&OnceLock<Instant>>,
-    ) -> PushOutcome {
-        PushOutcome::Stale
-    }
-    pub fn finish_tagged_turn_observed(
-        &self,
-        _tag: PlaybackTag,
-        _pause_ms: u32,
-        _first: Option<&OnceLock<Instant>>,
-    ) -> PushOutcome {
-        PushOutcome::Stale
-    }
-    pub fn cancel_tagged_turn(&self, _tag: PlaybackTag) {}
 }
 
 /// [TC-AUD-107]

@@ -1009,3 +1009,112 @@ fn catalog_preview_artifact_blocks_key_creation() {
     fs::write(task.join("preview.wav"), b"audio").unwrap();
     assert!(!store.probe().unwrap().can_create_key);
 }
+
+fn check_index_omission(case: &str) {
+    let root = TempDirGuard::new();
+    let store = ProfileStore::new(root.0.clone());
+    let key = ProfileKey::from_bytes([3; 32]);
+    let a = store.save(&[1; 32], 1, b"a", &key).unwrap();
+    let b = store.save(&[1; 32], 1, b"b", &key).unwrap();
+    let rev = store.catalog(&key).unwrap().revision;
+    store.rename(a.id, rev, "work", &key).unwrap();
+    let index = root.0.join("index.json");
+    let full = fs::read(&index).unwrap();
+    let marker = root.0.join("names.initialized");
+    let intent = root.0.join(".intent");
+    let partial = serde_json::to_vec(&store.list().unwrap()[1..]).unwrap();
+    if case == "partial" {
+        fs::write(&index, partial).unwrap();
+    } else {
+        fs::write(&index, b"[]").unwrap();
+    }
+    if case == "unmarked" {
+        fs::remove_file(&marker).unwrap();
+    }
+    if matches!(case, "create" | "delete" | "unmarked") {
+        let op = if case == "create" { "create" } else { "delete" };
+        fs::write(&intent, json!({"op":op,"id":b.id.to_string()}).to_string()).unwrap();
+    }
+    fs::write(root.0.join(".profile-stage"), b"pending").unwrap();
+    let snapshot = || {
+        fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    assert!(
+        matches!(store.catalog(&key), Err(ProfileError::CatalogUnreadable)),
+        "{case}"
+    );
+    assert!(before == snapshot(), "{case}");
+    fs::write(&index, full).unwrap();
+    let page = ProfileStore::new(root.0.clone()).catalog(&key).unwrap();
+    assert_eq!(page.rows.len(), 2);
+    assert!(page
+        .rows
+        .iter()
+        .any(|r| r.summary.id == a.id.to_string() && r.display_name.as_str() == "work"));
+    assert!(!intent.exists());
+    assert!(marker.exists());
+}
+
+/// [TC-RT-216] A completed legacy deletion releases the name only after migration.
+#[test]
+fn catalog_legacy_deletion_requires_initialized_table() {
+    let root = TempDirGuard::new();
+    let store = ProfileStore::new(root.0.clone());
+    let key = ProfileKey::from_bytes([3; 32]);
+    let a = store.save(&[1; 32], 1, b"a", &key).unwrap();
+    store.catalog(&key).unwrap();
+    fs::remove_file(root.0.join(format!("{}.svp", a.id))).unwrap();
+    fs::write(root.0.join("index.json"), b"[]").unwrap();
+    let names = root.0.join("names.svpn");
+    let original = fs::read(&names).unwrap();
+    let marker = root.0.join("names.initialized");
+    fs::remove_file(&marker).unwrap();
+    assert!(matches!(
+        store.catalog(&key),
+        Err(ProfileError::CatalogUnreadable)
+    ));
+    assert_eq!(original, fs::read(&names).unwrap());
+    fs::write(marker, b"SVN1").unwrap();
+    assert!(store.catalog(&key).unwrap().rows.is_empty());
+    assert_ne!(original, fs::read(names).unwrap());
+    let next = store
+        .save_named(&[1; 32], 1, b"b", &key, &CommitGate::default())
+        .unwrap();
+    assert_eq!(next.display_name.as_str(), "我的音色 1");
+}
+
+/// [TC-RT-218] Preserve ciphertext and pending files until the full index is restored.
+#[test]
+fn catalog_partial_omission_preserves_recovery_files() {
+    check_index_omission("partial");
+}
+
+/// [TC-RT-219] Preserve ciphertext and pending files until the full index is restored.
+#[test]
+fn catalog_empty_omission_preserves_recovery_files() {
+    check_index_omission("empty");
+}
+
+/// [TC-RT-220] Preserve ciphertext and pending files until the full index is restored.
+#[test]
+fn catalog_create_omission_preserves_recovery_files() {
+    check_index_omission("create");
+}
+
+/// [TC-RT-221] Preserve ciphertext and pending files until the full index is restored.
+#[test]
+fn catalog_delete_omission_preserves_recovery_files() {
+    check_index_omission("delete");
+}
+
+/// [TC-RT-222] Preserve ciphertext and pending files until the full index is restored.
+#[test]
+fn catalog_unmarked_omission_preserves_recovery_files() {
+    check_index_omission("unmarked");
+}

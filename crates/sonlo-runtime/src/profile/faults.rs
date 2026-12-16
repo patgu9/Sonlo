@@ -166,3 +166,32 @@ fn catalog_interrupted_migration_requires_original_key() {
         }
     }
 }
+
+/// [TC-RT-217] Retry only a staged first index with no committed artifacts.
+#[test]
+fn catalog_first_index_interruption_allows_retry() {
+    let root = TempDirGuard::new();
+    let key = ProfileKey::from_bytes([1; 32]);
+    let create = || {
+        root.store()
+            .save_named(&[1; 32], 1, b"x", &key, &CommitGate::default())
+    };
+    FAULT.set(Some(("index.json", false, Action::Crash)));
+    assert!(std::panic::catch_unwind(create).is_err());
+    assert!(FAULT.take().is_none());
+    let stage = root.0.join(".profile-stage");
+    assert_eq!(fs::read(&stage).expect("stage"), b"[]");
+    assert!(
+        !root
+            .store()
+            .probe()
+            .expect("first index probe")
+            .can_create_key
+    );
+    create().expect("retry");
+    assert!(!stage.exists());
+    fs::remove_file(root.0.join("index.json")).expect("remove index");
+    fs::write(&stage, b"[]").expect("stage index");
+    assert!(matches!(create(), Err(ProfileError::CatalogUnreadable)));
+    assert_eq!(fs::read(stage).expect("preserved stage"), b"[]");
+}

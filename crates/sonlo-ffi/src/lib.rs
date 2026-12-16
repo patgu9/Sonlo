@@ -6,6 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod dto;
+pub mod voice_operations;
+use sonlo_runtime::{run_session_with_personal_voice, voice_stage::TurnFault, xvc::WorkerFault};
+use voice_operations::{personal_launch, session_lease};
 
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, ThreadId};
@@ -45,8 +48,9 @@ impl std::fmt::Debug for StartSecrets {
 
 pub use dto::{
     FfiAppEvent, FfiAudioDevice, FfiConfirmedSession, FfiDeviceSnapshot, FfiDiagnostic, FfiError,
-    FfiPersonalVoiceConfig, FfiPlatform, FfiPreflightInput, FfiPreflightReport, FfiSessionConfig,
-    FfiStateSnapshot, RuntimeCategory,
+    FfiPersonalVoiceConfig, FfiPersonalVoiceTaskResult, FfiPlatform, FfiPreflightInput,
+    FfiPreflightReport, FfiSessionConfig, FfiStateSnapshot, FfiVoiceProfileSummary,
+    FfiVoiceRuntimeStatus, RuntimeCategory,
 };
 
 /// Callback sink implemented by native UI hosts to receive session lifecycle events.
@@ -144,18 +148,6 @@ pub struct NativeAppEngine {
 }
 
 impl NativeAppEngine {
-    pub fn start_session_with_secrets(
-        &self,
-        config: FfiSessionConfig,
-        secrets: StartSecrets,
-        sink: Arc<dyn NativeEventSink>,
-    ) -> Result<(), FfiError> {
-        if config.personal_voice.is_some() {
-            return Err(FfiError::InvalidConfig("personal_voice".into()));
-        }
-        self.start_session(config, secrets.api_key, sink)
-    }
-
     /// Initializes the native application engine and loads the platform device manifest.
     pub fn new() -> Result<Self, FfiError> {
         let manifest = load_device_manifest().map_err(|e| FfiError::Audio(e.to_string()))?;
@@ -281,6 +273,26 @@ impl NativeAppEngine {
         api_key: Zeroizing<String>,
         sink: Arc<dyn NativeEventSink>,
     ) -> Result<(), FfiError> {
+        self.start_session_with_secrets(
+            config,
+            StartSecrets {
+                api_key,
+                profile_key: None,
+            },
+            sink,
+        )
+    }
+
+    pub fn start_session_with_secrets(
+        &self,
+        config: FfiSessionConfig,
+        secrets: StartSecrets,
+        sink: Arc<dyn NativeEventSink>,
+    ) -> Result<(), FfiError> {
+        let StartSecrets {
+            api_key,
+            profile_key,
+        } = secrets;
         let selector = config.mic_selector()?;
         let provider = AiProviderKind::parse(&config.provider)
             .map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
@@ -318,6 +330,20 @@ impl NativeAppEngine {
                 Ok(backup)
             })
             .transpose()?;
+        let launch = if let Some(pv) = &config.personal_voice {
+            if pipeline != TranslationPipeline::LivePrompt
+                || voice_name.is_some()
+                || backup_pipeline == Some(TranslationPipeline::LiveTranslate)
+            {
+                return Err(FfiError::InvalidConfig("personal_voice".into()));
+            }
+            Some(personal_launch(
+                pv,
+                profile_key.ok_or_else(|| FfiError::InvalidConfig("missing profile key".into()))?,
+            )?)
+        } else {
+            None
+        };
         let aec_mode =
             AecMode::parse(&config.aec_mode).map_err(|e| FfiError::InvalidConfig(e.to_string()))?;
         let normalized_lang = normalize_language_code(&config.target_lang)
@@ -393,6 +419,7 @@ impl NativeAppEngine {
                 .map_err(|_| FfiError::Runtime("engine session lock poisoned".into()))?;
             match &active_guard.slot {
                 SessionSlot::Idle => {
+                    let lease = session_lease(launch.as_ref())?;
                     let session_id = active_guard.next_session_id;
                     active_guard.next_session_id = active_guard.next_session_id.wrapping_add(1);
                     let (tx_cmd, rx_cmd) = mpsc::channel::<SessionCommand>(128);
@@ -418,6 +445,7 @@ impl NativeAppEngine {
                             {
                                 Ok(rt) => rt,
                                 Err(err) => {
+                                    drop(lease);
                                     let turns = finalize_session_exit(
                                         &active_ref,
                                         &snapshot_ref,
@@ -439,17 +467,34 @@ impl NativeAppEngine {
                                 }
                             };
 
-                            let result =
-                                rt.block_on(Box::pin(run_session(session_cfg, rx_cmd, |ev| {
-                                    forward_runtime_event(
-                                        ev,
-                                        &snapshot_ref,
-                                        session_id,
-                                        sink.as_ref(),
-                                        config.voice_name.as_deref(),
-                                    );
-                                })));
-                            drop(rt);
+                            let forward = |ev| {
+                                forward_runtime_event(
+                                    ev,
+                                    &snapshot_ref,
+                                    session_id,
+                                    sink.as_ref(),
+                                    config.voice_name.as_deref(),
+                                    config.personal_voice.as_ref(),
+                                );
+                            };
+                            let result = match launch {
+                                Some(pv) => rt.block_on(Box::pin(run_session_with_personal_voice(
+                                    session_cfg,
+                                    pv,
+                                    rx_cmd,
+                                    forward,
+                                ))),
+                                None => {
+                                    rt.block_on(Box::pin(run_session(session_cfg, rx_cmd, forward)))
+                                }
+                            };
+                            if config.personal_voice.is_some() {
+                                // A cancelled manifest hash may still run on a blocking thread.
+                                rt.shutdown_background();
+                            } else {
+                                drop(rt);
+                            }
+                            drop(lease);
 
                             match result {
                                 Ok(report) => {
@@ -755,6 +800,7 @@ fn forward_runtime_event(
     session_id: u64,
     sink: &dyn NativeEventSink,
     voice_name: Option<&str>,
+    personal: Option<&FfiPersonalVoiceConfig>,
 ) {
     let update_state = |state: TransportState, apply: &dyn Fn(&mut FfiStateSnapshot)| {
         let state_label = state.canonical_label().to_string();
@@ -775,20 +821,45 @@ fn forward_runtime_event(
         }
     };
     match event {
-        SessionEvent::VoicePreparationFailed { message, .. } => {
-            sink.on_event(FfiAppEvent::Error { message });
+        SessionEvent::PreparingVoice { step_ms } => {
+            sink.on_event(FfiAppEvent::PreparingVoice { step_ms });
         }
-        SessionEvent::VoiceTurnFaulted { turn_gen, reason } => sink.on_event(FfiAppEvent::Error {
-            message: format!(
-                "第 {turn_gen} 轮音色转换失败（{reason}），请尝试 200 ms 或默认音色。"
-            ),
-        }),
-        SessionEvent::VoiceWorkerFailed { reason } => sink.on_event(FfiAppEvent::Error {
-            message: format!("本地音色引擎停止（{reason}），请重新启动会话。"),
-        }),
+        SessionEvent::VoicePreparationFailed { code, message } => {
+            sink.on_event(FfiAppEvent::VoicePreparationFailed { code, message });
+        }
+        SessionEvent::VoiceTurnFaulted { turn_gen, reason } => {
+            let active_tier = personal.map_or(160, |v| v.step_ms);
+            let reason = match reason {
+                TurnFault::BufferCapExceeded => "buffer_cap_exceeded",
+                TurnFault::StepWatchdogTimeout => "step_timeout",
+                TurnFault::SustainedOverload => "sustained_overload",
+                TurnFault::Closed => "closed",
+                TurnFault::PlaybackFull => "playback_full",
+            };
+            sink.on_event(FfiAppEvent::VoiceTurnFaulted {
+                turn_gen,
+                reason: reason.into(),
+                active_tier,
+                recommended_tier: (active_tier == 160).then_some(200),
+            });
+        }
+        SessionEvent::VoiceWorkerFailed { reason } => {
+            let code = match reason {
+                WorkerFault::Protocol => "protocol",
+                WorkerFault::Exited => "exited",
+                WorkerFault::Unresponsive => "unresponsive",
+                WorkerFault::SampleCountMismatch => "sample_count_mismatch",
+            };
+            sink.on_event(FfiAppEvent::VoiceWorkerFailed {
+                code: code.into(),
+                message: reason.to_string(),
+            });
+        }
         SessionEvent::PttTiming(row) => eprintln!("SONLO_PTT_TIMING {row}"),
         SessionEvent::StartupReady(info) => {
             let confirmed = FfiConfirmedSession {
+                personal_voice_id: personal.map(|v| v.profile_id.clone()),
+                personal_voice_step_ms: personal.map(|v| v.step_ms),
                 pipeline: info.pipeline.as_str().into(),
                 model_id: info.model_id,
                 input_device: info.input_device,
@@ -893,8 +964,7 @@ fn forward_runtime_event(
             sink.on_event(update_state(state, &|_| {}));
             sink.on_event(FfiAppEvent::ScreenLockReleased { state });
         }
-        SessionEvent::PreparingVoice { .. }
-        | SessionEvent::SessionStopped { .. }
+        SessionEvent::SessionStopped { .. }
         | SessionEvent::PttReleaseRequired
         | SessionEvent::InputModeChanged { .. }
         | SessionEvent::FirstAudioLatency { .. }
@@ -952,6 +1022,7 @@ mod device_events {
                 0,
                 &sink,
                 None,
+                None,
             );
             let events = sink.0.lock().expect("event lock");
             assert_eq!(
@@ -967,7 +1038,7 @@ mod device_events {
     fn device_events_stale_press_preserves_recovery_and_reports_real_rejections() {
         let engine = NativeAppEngine::new().expect("engine");
         let sink = Events::default();
-        let forward = |event| forward_runtime_event(event, &engine.snapshot, 0, &sink, None);
+        let forward = |event| forward_runtime_event(event, &engine.snapshot, 0, &sink, None, None);
         for reason in [DeviceReason::InputLost, DeviceReason::Restored] {
             forward(SessionEvent::DeviceStatusChanged {
                 reason,
@@ -1070,6 +1141,7 @@ mod tests {
                 &engine.snapshot,
                 0,
                 &PollingSink(&engine, degraded, lang),
+                None,
                 None,
             );
         }

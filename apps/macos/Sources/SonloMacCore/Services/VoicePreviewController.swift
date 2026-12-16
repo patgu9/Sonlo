@@ -12,7 +12,8 @@ final class VoicePreviewController {
     private var download: Task<Data, Error>?
     private var stopPlayback: (() -> Void)?
 
-    init(request: @escaping VoiceRequest = VoiceDownload.fetch, play: @escaping Play = SamplePlayer.start) {
+    init(request: @escaping VoiceRequest = VoiceDownload.fetch, play: @escaping Play = SamplePlayer.start,
+         coordinator: PreviewPlaybackCoordinator = .shared) {
         self.request = request
         self.play = play
     }

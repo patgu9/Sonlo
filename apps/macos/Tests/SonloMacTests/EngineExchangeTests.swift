@@ -200,3 +200,81 @@ struct EngineExchangeTests {
         #expect(ended == [invalid])
     }
 }
+
+extension EngineExchangeTests {
+    /// [TC-MAC-703]
+    @Test func personalVoice_missingCapability_neverSends() throws {
+        for (_, command) in VoiceFixture.commands {
+            var exchange = EngineExchange(command: command, now: 0)
+            let actions = try exchange.receive(fixture("compatible"), now: 1)
+            #expect(actions == [incompatible])
+        }
+    }
+
+    /// [TC-MAC-704]
+    @Test func personalVoice_preparation_discardsPresses() throws {
+        let command = VoiceFixture.commands[0].1
+        for control in [EngineCommand.stop, .lock, .down, .up] {
+            var exchange = EngineExchange(command: command, now: 0)
+            _ = exchange.control(.down, now: 0)
+            let hello = Data(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["session","pipeline:live-prompt","personal_voice"]}}}"#.utf8)
+            let sent = exchange.receive(hello, now: 1)
+            #expect(sent == [.send(2, command)])
+            _ = try exchange.receive(VoiceFixture.line("preparing"), now: 1)
+            let started = try exchange.receive(VoiceFixture.line("started"), now: 2)
+            #expect(started == [.message(.event(.preparingVoice(stepMs: 160)))])
+            let pressed = exchange.control(.down, now: 2)
+            #expect(pressed.isEmpty)
+            let action = exchange.control(control, now: 2)
+            if control == .lock || control == .stop {
+                #expect(action == [.send(3, control)])
+            } else {
+                #expect(action.isEmpty)
+                let ready = exchange.receive(early, now: 3)
+                #expect(ready == [.message(.event(.sessionReady(targetLang: "en", route: "USB", aecStatus: "active")))])
+                let down = exchange.control(.down, now: 4)
+                let up = exchange.control(.up, now: 4)
+                #expect(down == [.send(3, .down)])
+                #expect(up == [.send(4, .up)])
+            }
+        }
+    }
+
+    /// [TC-MAC-705]
+    @Test func personalVoice_tasks_matchIDsAndFinishOnce() throws {
+        for (name, command) in VoiceFixture.commands where name == "extract" || name == "preview" {
+            var exchange = EngineExchange(command: command, now: 0)
+            _ = try exchange.receive(VoiceFixture.line("compatible"), now: 1)
+            let accepted = try exchange.receive(VoiceFixture.line(name + "_reply", id: 2), now: 2)
+            #expect(accepted.isEmpty)
+            #expect(exchange.deadline == 37)
+            let other = try exchange.receive(VoiceFixture.line(name == "extract" ? "preview_result" : "record_result"), now: 3)
+            #expect(other.isEmpty)
+            let cancel = EngineCommand.personalVoiceCancel(taskID: name == "extract" ? "record" : "preview")
+            let sent = exchange.control(cancel, now: 4)
+            #expect(sent == [.send(3, cancel)])
+            _ = try exchange.receive(VoiceFixture.line("cancel_reply", id: 3), now: 5)
+            let result = try VoiceFixture.line(name == "extract" ? "record_result" : "cancelled_result")
+            let actions = exchange.receive(result, now: 6)
+            #expect(try actions == [.message(EngineProtocolCodec.decodeLine(result))])
+            let late = exchange.receive(result, now: 7)
+            #expect(late.isEmpty)
+        }
+    }
+
+    /// [TC-MAC-706]
+    @Test func personalVoice_queries_decodeReplies() throws {
+        let replies: [String: EngineIncomingMessage] = [
+            "list": .personalVoices([.init(id: VoiceFixture.id, formatVersion: 1, createdAtUnix: 1800000000)]),
+            "check": .personalVoiceRuntime(.init(ready: true, errorCode: nil, expectedDir: VoiceFixture.runtime, modelVersion: "v1")),
+            "delete": .ok, "cancel": .ok, "busy": .failure(code: "session_active"),
+        ]
+        for (name, message) in replies {
+            let item = try #require(VoiceFixture.commands.first { $0.0 == (name == "busy" ? "delete" : name) })
+            var exchange = EngineExchange(command: item.1, now: 0)
+            _ = try exchange.receive(VoiceFixture.line("compatible"), now: 1)
+            let actions = try exchange.receive(VoiceFixture.line(name == "busy" ? name : name + "_reply", id: 2), now: 2)
+            #expect(actions == [.message(message)])
+        }
+    }
+}

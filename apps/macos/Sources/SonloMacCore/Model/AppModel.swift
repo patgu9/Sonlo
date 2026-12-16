@@ -1381,6 +1381,7 @@ public final class AppModel {
 
     private func handleIncomingMessage(_ message: EngineIncomingMessage) {
         switch message {
+        case .personalVoices, .personalVoiceRuntime, .accepted, .ok: break
         case let .devices(snapshot):
             deviceSnapshot = snapshot
             reconcileMicrophone()
@@ -1401,6 +1402,7 @@ public final class AppModel {
 
     private func handleAppEvent(_ event: FfiAppEvent) {
         switch event {
+        case .preparingVoice, .voicePreparationFailed, .voiceTurnFaulted, .voiceWorkerFailed, .personalVoiceTaskResult: break
         case let .languageSwitchResult(id, target, status, throughTurn):
             finishLanguageSwitch(id: id, target: target, status: status, throughTurn: throughTurn)
 

@@ -129,7 +129,7 @@ struct EngineExchange {
 
 private extension EngineCommand {
     var requirements: Set<String> {
-        guard case let .start(_, _, _, _, _, pipeline, backup, voice, _) = self else { return ["devices"] }
+        guard case let .start(_, _, _, _, _, pipeline, backup, voice, _, _) = self else { return ["devices"] }
         var required: Set<String> = ["session", "pipeline:\((pipeline ?? .livePrompt).rawValue)"]
         if let backup { required.insert("pipeline:\(backup.rawValue)") }
         if voice != nil { required.insert("voice_name") }

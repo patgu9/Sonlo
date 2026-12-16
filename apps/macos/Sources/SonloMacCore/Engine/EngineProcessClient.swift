@@ -4,6 +4,7 @@ import os
 
 public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugStringConvertible {
     public var allowOfflinePassthrough = false
+    public var personalVoice: PersonalVoiceStartConfiguration? = nil
     public var voice: GeminiVoice? = nil
     public var backupPipeline: TranslationModel? = nil
     public let pipeline: TranslationModel?
@@ -299,7 +300,7 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
                 case .event:
                     if case .event(.error) = message { diagnostics.count(\.sessionErrors) }
                     if !isQuery { onNotification(sessionID, .message(message)) }
-                case .devices, .failure:
+                case .devices, .failure, .personalVoices, .personalVoiceRuntime, .accepted, .ok:
                     finish(message)
                 }
             }
@@ -325,7 +326,7 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
             switch message {
             case let .devices(snapshot): endQuery(.success(snapshot))
             case let .failure(code): endQuery(.failure(.deviceQueryFailed(code)))
-            case .event: break
+            case .event, .personalVoices, .personalVoiceRuntime, .accepted, .ok: break
             }
             return
         }

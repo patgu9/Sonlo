@@ -109,6 +109,20 @@ struct EngineProtocolTests {
         checkRedaction(cmd)
         checkRedaction(config)
         checkRedaction(payload)
+        let personal = VoiceFixture.config
+        var session = config
+        session.personalVoice = personal
+        var start = payload
+        start.personalVoice = personal
+        func verify<T>(_ value: T) {
+            checkRedaction(value)
+            #expect(!String(reflecting: value).contains(VoiceFixture.key))
+            #expect(!String(describing: value).contains(VoiceFixture.key))
+        }
+        verify(session)
+        verify(start)
+        verify(personal)
+        for (_, command) in VoiceFixture.commands { verify(command) }
     }
 
     @Test func unknownDeviceCapabilitiesUseSafeDefaults() throws {
@@ -1229,5 +1243,72 @@ struct EngineDiagnosticsRegressionTests {
         #expect(json["cmd"] as? String == "down")
         #expect(json["t0_uptime_raw_ns"] as? UInt64 == 987654321)
         #expect(!command.debugDescription.contains("987654321"))
+    }
+}
+
+enum VoiceFixture {
+    static let id = "12345678901234567890123456789012"
+    static let key = Data(repeating: 0, count: 32).base64EncodedString()
+    static let root = "/fixture/profiles"
+    static let runtime = "/fixture/xvc"
+    static let config = PersonalVoiceStartConfiguration(profileID: id, profileVersion: 1, stepMs: 160,
+        profileKeySecret: key, runtimeDir: runtime, profileDir: root)
+    static let commands: [(String, EngineCommand)] = [
+        ("start", .start(apiKey: "fixture", targetLang: "en", monitorSpeakers: false, pipeline: .livePrompt,
+                         backupPipeline: .liveTranslate, voice: GeminiVoice("Kore"), personalVoice: config)),
+        ("list", .personalVoiceList(profileDir: root)),
+        ("check", .personalVoiceCheck(runtimeDir: runtime)),
+        ("extract", .personalVoiceExtract(taskID: "record", consentConfirmed: true, profileKeySecret: key,
+                                         runtimeDir: runtime, profileDir: root)),
+        ("preview", .personalVoicePreview(taskID: "preview", sampleID: "en", sampleDir: "/fixture/samples",
+                                         profileID: id, profileVersion: 1, stepMs: 160, profileKeySecret: key,
+                                         runtimeDir: runtime, profileDir: root)),
+        ("cancel", .personalVoiceCancel(taskID: "preview")),
+        ("delete", .personalVoiceDelete(profileID: id, profileDir: root)),
+    ]
+
+    static func line(_ name: String, id: Int? = nil) throws -> Data {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        let data = try Data(contentsOf: url.appendingPathComponent("tests/fixtures/engine-ipc/personal-voice.json"))
+        let examples = try #require(JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])
+        var object = try #require(examples[name])
+        if let id { object["id"] = id }
+        return try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+    }
+}
+
+extension EngineProtocolTests {
+    /// [TC-MAC-701]
+    @Test func personalVoice_commands_matchRust() throws {
+        for (index, item) in VoiceFixture.commands.enumerated() {
+            let raw = try EngineFrame.request(item.1, id: UInt64(index + 2))
+            let canonical = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: raw), options: .sortedKeys)
+            #expect(try canonical == VoiceFixture.line(item.0))
+        }
+        #expect(throws: (any Error).self) {
+            try EngineProtocolCodec.encodeLine(.start(apiKey: "", targetLang: "en", monitorSpeakers: false,
+                pipeline: .liveTranslate, personalVoice: VoiceFixture.config))
+        }
+    }
+
+    /// [TC-MAC-702]
+    @Test func personalVoice_events_matchRust() throws {
+        let summary = PersonalVoiceProfileSummary(id: VoiceFixture.id, formatVersion: 1, createdAtUnix: 1800000000)
+        let events: [String: FfiAppEvent] = [
+            "preparing": .preparingVoice(stepMs: 160),
+            "failed": .voicePreparationFailed(code: "timeout", message: "timeout"),
+            "turn_fault": .voiceTurnFaulted(turnGen: 1, reason: "step_timeout", activeTier: 160, recommendedTier: 200),
+            "worker_failed": .voiceWorkerFailed(code: "exited", message: "exited"),
+            "record_result": .personalVoiceTaskResult(.init(taskID: "record", ok: true, profile: summary,
+                errorCode: nil, previewArtifactID: nil, durationMs: nil)),
+            "preview_result": .personalVoiceTaskResult(.init(taskID: "preview", ok: true, profile: nil,
+                errorCode: nil, previewArtifactID: "preview", durationMs: 500)),
+            "cancelled_result": .personalVoiceTaskResult(.init(taskID: "preview", ok: false, profile: nil,
+                errorCode: "cancelled", previewArtifactID: nil, durationMs: nil)),
+        ]
+        for (name, event) in events {
+            #expect(try EngineProtocolCodec.decodeLine(VoiceFixture.line(name)) == .event(event))
+        }
     }
 }

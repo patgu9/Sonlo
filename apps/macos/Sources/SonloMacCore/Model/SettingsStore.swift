@@ -40,6 +40,8 @@ public enum InputDeviceSelection: Codable, Equatable, Sendable {
 
 public struct PersistedSettings: Equatable, Sendable {
     var meetingPreferences: [String: MeetingPreference] = [:]
+    public var selectedVoiceSource: VoiceSourceSelection = .defaultVoice
+    public var personalVoiceTier: PersonalVoiceStepTier = .defaultTier
     public var geminiVoice: GeminiVoice?
     public var enabledModels: Set<TranslationModel>
     public var backupModel: TranslationModel?

@@ -1,0 +1,173 @@
+{
+  "hello": {
+    "request": {
+      "id": 1,
+      "req": {
+        "cmd": "hello",
+        "version": 1
+      }
+    },
+    "response": {
+      "id": 1,
+      "reply": {
+        "hello": {
+          "version": 1,
+          "capabilities": [
+            "devices",
+            "session",
+            "pipeline:live-prompt",
+            "pipeline:live-translate",
+            "voice_name",
+            "personal_voice",
+            "personal_voice_names_v1"
+          ]
+        }
+      }
+    }
+  },
+  "catalog_probe": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_catalog"
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "failure": "profile_key_required"
+      }
+    }
+  },
+  "catalog_page": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_catalog",
+        "profile_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "personal_voice_catalog": {
+          "revision": "abababababababababababababababababababababababababababababababab",
+          "rows": [
+            {
+              "id": "11111111111111111111111111111111",
+              "format_version": 1,
+              "created_at_unix": 1700000001,
+              "display_name": "晨光"
+            }
+          ],
+          "next_cursor": {
+            "revision": "abababababababababababababababababababababababababababababababab",
+            "offset": 1
+          }
+        }
+      }
+    }
+  },
+  "catalog_last": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_catalog",
+        "profile_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "cursor": {
+          "revision": "abababababababababababababababababababababababababababababababab",
+          "offset": 1
+        }
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "personal_voice_catalog": {
+          "revision": "abababababababababababababababababababababababababababababababab",
+          "rows": [
+            {
+              "id": "22222222222222222222222222222222",
+              "format_version": 1,
+              "created_at_unix": 1700000002,
+              "display_name": "Evening"
+            }
+          ],
+          "next_cursor": null
+        }
+      }
+    }
+  },
+  "rename": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_rename",
+        "profile_id": "11111111111111111111111111111111",
+        "expected_revision": "abababababababababababababababababababababababababababababababab",
+        "profile_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "display_name": "午后"
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "ok": {}
+      }
+    }
+  },
+  "rename_duplicate": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_rename",
+        "profile_id": "11111111111111111111111111111111",
+        "expected_revision": "abababababababababababababababababababababababababababababababab",
+        "profile_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "display_name": "Evening"
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "failure": "name_duplicate"
+      }
+    }
+  },
+  "delete_named": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_delete_named",
+        "profile_id": "11111111111111111111111111111111",
+        "expected_revision": "abababababababababababababababababababababababababababababababab",
+        "profile_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "ok": {}
+      }
+    }
+  },
+  "catalog_changed": {
+    "request": {
+      "id": 2,
+      "req": {
+        "cmd": "personal_voice_catalog",
+        "profile_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "cursor": {
+          "revision": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "offset": 1
+        }
+      }
+    },
+    "response": {
+      "id": 2,
+      "reply": {
+        "failure": "catalog_changed"
+      }
+    }
+  }
+}

@@ -2088,11 +2088,4 @@ extension AppModel {
             return false
         }
     }
-
-    func deletePersonalVoice(profileID: String) async {
-        guard !deletionBlocked(profileID) else { voiceFault("session_active", .sessionActive); return }
-        guard let row = personalVoice.snapshot?.rows.first(where: { $0.id == profileID }) else { return }
-        editVoice(row, as: .delete)
-        await finishComparison(.saveOnly)
-    }
 }

@@ -596,3 +596,50 @@ fn crashed_helper_releases_stale_artifacts() {
     sweep_stale_tasks(&root.0).unwrap();
     assert!(!root.0.join("orphan").exists());
 }
+
+/// [TC-RT-136] The preparation phase lasts through Live setup until StartupReady.
+#[tokio::test]
+async fn preparation_press_during_live_setup_is_discarded() {
+    use futures_util::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config =
+        mock_session_config(format!("ws://{}/ws", listener.local_addr().unwrap()), None);
+    config.pipeline = TranslationPipeline::LivePrompt;
+    let (tx, rx) = mpsc::channel(4);
+    let mut ready = false;
+    let session = run_session_with_personal_voice_and_prepare(
+        config,
+        launch(),
+        rx,
+        |event| match event {
+            SessionEvent::StartupReady(_) => {
+                ready = true;
+                tx.try_send(SessionCommand::Stop).unwrap();
+            }
+            SessionEvent::StateChanged {
+                turn_gen: Some(_), ..
+            } => panic!("replayed pre-ready press"),
+            _ => {}
+        },
+        |_, _| async { Ok(stage()) },
+    );
+    let peer = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let setup = ws.next().await.unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(setup.to_text().unwrap()).unwrap();
+        assert!(payload["setup"]["generationConfig"]
+            .get("speechConfig")
+            .is_none());
+        tx.send(SessionCommand::PttDown).await.unwrap();
+        super::send_json(&mut ws, json!({"setupComplete":{}})).await;
+        ws
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(session, peer)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(ready);
+}

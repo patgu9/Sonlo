@@ -109,6 +109,20 @@ struct EngineProtocolTests {
         checkRedaction(cmd)
         checkRedaction(config)
         checkRedaction(payload)
+        let personal = VoiceFixture.config
+        var session = config
+        session.personalVoice = personal
+        var start = payload
+        start.personalVoice = personal
+        func verify<T>(_ value: T) {
+            checkRedaction(value)
+            #expect(!String(reflecting: value).contains(VoiceFixture.key))
+            #expect(!String(describing: value).contains(VoiceFixture.key))
+        }
+        verify(session)
+        verify(start)
+        verify(personal)
+        for (_, command) in VoiceFixture.commands { verify(command) }
     }
 
     @Test func unknownDeviceCapabilitiesUseSafeDefaults() throws {
@@ -1229,5 +1243,171 @@ struct EngineDiagnosticsRegressionTests {
         #expect(json["cmd"] as? String == "down")
         #expect(json["t0_uptime_raw_ns"] as? UInt64 == 987654321)
         #expect(!command.debugDescription.contains("987654321"))
+    }
+}
+
+enum VoiceFixture {
+    static let id = "12345678901234567890123456789012"
+    static let key = Data(repeating: 0, count: 32).base64EncodedString()
+    static let root = "/fixture/profiles"
+    static let runtime = "/fixture/xvc"
+    static let config = PersonalVoiceStartConfiguration(profileID: id, profileVersion: 1, stepMs: 160,
+        profileKeySecret: key, runtimeDir: runtime, profileDir: root)
+    static let commands: [(String, EngineCommand)] = [
+        ("start", .start(apiKey: "fixture", targetLang: "en", monitorSpeakers: false, pipeline: .livePrompt,
+                         backupPipeline: .liveTranslate, voice: GeminiVoice("Kore"), personalVoice: config)),
+        ("list", .personalVoiceList(profileDir: root)),
+        ("check", .personalVoiceCheck(runtimeDir: runtime)),
+        ("extract", .personalVoiceExtract(taskID: "record", consentConfirmed: true, profileKeySecret: key,
+                                         runtimeDir: runtime, profileDir: root)),
+        ("preview", .personalVoicePreview(taskID: "preview", sampleID: "en", sampleDir: "/fixture/samples",
+                                         profileID: id, profileVersion: 1, stepMs: 160, profileKeySecret: key,
+                                         runtimeDir: runtime, profileDir: root)),
+        ("cancel", .personalVoiceCancel(taskID: "preview")),
+        ("delete", .personalVoiceDelete(profileID: id, profileDir: root)),
+    ]
+
+    static func line(_ name: String, id: Int? = nil) throws -> Data {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        let data = try Data(contentsOf: url.appendingPathComponent("tests/fixtures/engine-ipc/personal-voice.json"))
+        let examples = try #require(JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])
+        var object = try #require(examples[name])
+        if let id { object["id"] = id }
+        return try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+    }
+}
+
+extension EngineProtocolTests {
+    /// [TC-MAC-701]
+    @Test func personalVoice_commands_matchRust() throws {
+        for (index, item) in VoiceFixture.commands.enumerated() {
+            let raw = try EngineFrame.request(item.1, id: UInt64(index + 2))
+            let canonical = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: raw), options: .sortedKeys)
+            #expect(try canonical == VoiceFixture.line(item.0))
+        }
+        #expect(throws: (any Error).self) {
+            try EngineProtocolCodec.encodeLine(.start(apiKey: "", targetLang: "en", monitorSpeakers: false,
+                pipeline: .liveTranslate, personalVoice: VoiceFixture.config))
+        }
+    }
+
+    /// [TC-MAC-702]
+    @Test func personalVoice_events_matchRust() throws {
+        let summary = PersonalVoiceProfileSummary(id: VoiceFixture.id, formatVersion: 1, createdAtUnix: 1800000000)
+        let events: [String: FfiAppEvent] = [
+            "preparing": .preparingVoice(stepMs: 160),
+            "failed": .voicePreparationFailed(code: "timeout", message: "timeout"),
+            "turn_fault": .voiceTurnFaulted(turnGen: 1, reason: "step_timeout", activeTier: 160, recommendedTier: 200),
+            "worker_failed": .voiceWorkerFailed(code: "exited", message: "exited"),
+            "record_result": .personalVoiceTaskResult(.init(taskID: "record", ok: true, profile: summary,
+                errorCode: nil, previewArtifactID: nil, durationMs: nil)),
+            "preview_result": .personalVoiceTaskResult(.init(taskID: "preview", ok: true, profile: nil,
+                errorCode: nil, previewArtifactID: "preview", durationMs: 500)),
+            "cancelled_result": .personalVoiceTaskResult(.init(taskID: "preview", ok: false, profile: nil,
+                errorCode: "cancelled", previewArtifactID: nil, durationMs: nil)),
+        ]
+        for (name, event) in events {
+            #expect(try EngineProtocolCodec.decodeLine(VoiceFixture.line(name)) == .event(event))
+        }
+    }
+}
+
+extension EngineProtocolTests {
+    /// [TC-MAC-713]
+    @Test func personalVoice_subprocess_cancelsThroughOpenPipe() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = """
+        import json, pathlib, sys, signal
+        signal.alarm(6)
+        root = pathlib.Path(sys.argv[1])
+        assert json.loads(input())["req"]["cmd"] == "hello"
+        print('{"id":1,"reply":{"hello":{"version":1,"capabilities":["personal_voice"]}}}')
+        req = json.loads(input())["req"]
+        assert req["cmd"] == "personal_voice_preview"
+        print('{"id":2,"reply":{"accepted":{"task_id":"preview"}}}')
+        (root / "accepted").touch()
+        assert json.loads(input()) == {"id":3,"req":{"cmd":"personal_voice_cancel","task_id":"preview"}}
+        (root / "cancelled").touch()
+        """
+        let client = ProcessEngineClient(executableURLProvider: { URL(fileURLWithPath: "/usr/bin/python3") },
+                                         arguments: ["-u", "-c", script, directory.path])
+        let task = Task { try await client.runPersonalVoiceTask(command: VoiceFixture.commands[4].1) }
+        defer { task.cancel() }
+        let accepted = directory.appendingPathComponent("accepted")
+        for _ in 0..<300 {
+            if FileManager.default.fileExists(atPath: accepted.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(FileManager.default.fileExists(atPath: accepted.path))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent("cancelled").path))
+    }
+}
+
+private final class CountingVoiceKeys: ProfileKeyStoring, Sendable {
+    let reads = OSAllocatedUnfairLock(initialState: 0)
+    func loadOrCreateProfileKey() throws -> String {
+        reads.withLock { $0 += 1 }
+        return VoiceFixture.key
+    }
+    func loadProfileKey() throws -> String? { try loadOrCreateProfileKey() }
+    func deleteProfileKey() throws {}
+    func hasProfileKey() -> Bool { true }
+}
+
+extension EngineProtocolTests {
+    /// [TC-MAC-716]
+    @Test func personalVoice_client_onlyAccessesKeysForAuthorizedTasks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var fixtures = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { fixtures.deleteLastPathComponent() }
+        let script = """
+        import json, pathlib, sys
+        fixtures = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        assert json.loads(input()) == fixtures["hello"]
+        print(json.dumps(fixtures["compatible"]))
+        req = json.loads(input())["req"]
+        name = req["cmd"].removeprefix("personal_voice_")
+        reply = fixtures[name + "_reply"]
+        reply["id"] = 2
+        print(json.dumps(reply))
+        if name == "preview":
+            assert (pathlib.Path(req["sample_dir"]) / "en.wav").is_file()
+            folder = pathlib.Path(req["profile_dir"]) / "tasks" / req["task_id"]
+            folder.mkdir()
+            (folder / "preview.wav").write_bytes(b"sample")
+            print(json.dumps(fixtures["preview_result"]))
+        if name == "extract":
+            assert req["consent_confirmed"]
+            print(json.dumps(fixtures["record_result"]))
+        """
+        let engine = ProcessEngineClient(executableURLProvider: { URL(fileURLWithPath: "/usr/bin/python3") },
+            arguments: ["-u", "-c", script, fixtures.appendingPathComponent("tests/fixtures/engine-ipc/personal-voice.json").path])
+        let keys = CountingVoiceKeys()
+        let client = PersonalVoiceClient(engine: engine, keys: keys, profileRoot: root)
+        let profiles = try await client.listProfiles()
+        let status = try await client.checkRuntime()
+        #expect(profiles.first?.id == VoiceFixture.id && status.ready)
+        await #expect(throws: EngineTransportError.personalVoiceFailed(code: "consent_required")) {
+            try await client.extractProfile(taskID: "record", consentConfirmed: false)
+        }
+        #expect(keys.reads.withLock { $0 } == 0)
+        let folder = root.appendingPathComponent("tasks/record")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appendingPathComponent("recording.wav"))
+        let profile = try await client.extractProfile(taskID: "record", consentConfirmed: true)
+        #expect(profile == profiles.first)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        let url = try await client.renderPreview(taskID: "preview", sampleID: "en", profileID: profile.id,
+                                                 profileVersion: 1, stepMs: 160)
+        #expect(url == root.appendingPathComponent("tasks/preview/preview.wav"))
+        PersonalVoiceClient.removePreview(url)
+        try await client.deleteProfile(profileID: profile.id)
+        #expect(keys.reads.withLock { $0 } == 2)
     }
 }

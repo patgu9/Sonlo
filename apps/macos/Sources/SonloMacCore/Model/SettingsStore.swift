@@ -40,6 +40,45 @@ public enum InputDeviceSelection: Codable, Equatable, Sendable {
 
 public struct PersistedSettings: Equatable, Sendable {
     var meetingPreferences: [String: MeetingPreference] = [:]
+    private enum Source: Sendable { case system, gemini, personal }
+    private var source: Source = .gemini
+    public var personalVoiceProfileID: String?
+    public var personalVoiceProfileVersion: UInt16?
+    public var selectedVoiceSource: VoiceSourceSelection {
+        get {
+            switch source {
+            case .gemini: return geminiVoice.map(VoiceSourceSelection.gemini) ?? .defaultVoice
+            case .system: return .defaultVoice
+            case .personal:
+                guard let id = personalVoiceProfileID, VoiceSourceSelection.validID(id),
+                      let version = personalVoiceProfileVersion, version > 0 else { return .defaultVoice }
+                return .personal(profileID: id, version: version)
+            }
+        }
+        set {
+            switch newValue {
+            case let .gemini(voice):
+                source = .gemini
+                geminiVoice = voice
+            case let .personal(id, version):
+                source = .personal
+                personalVoiceProfileID = id
+                personalVoiceProfileVersion = version
+            case .defaultVoice: source = .system
+            }
+        }
+    }
+
+    public mutating func reconcilePersonalVoices(_ profiles: [PersonalVoiceProfileSummary]) {
+        guard let id = personalVoiceProfileID,
+              !profiles.contains(where: { $0.id == id && $0.formatVersion == personalVoiceProfileVersion })
+        else { return }
+        if case .personal = source { selectedVoiceSource = .defaultVoice }
+        personalVoiceProfileID = nil
+        personalVoiceProfileVersion = nil
+    }
+
+    public var personalVoiceTier: PersonalVoiceStepTier = .defaultTier
     public var geminiVoice: GeminiVoice?
     public var enabledModels: Set<TranslationModel>
     public var backupModel: TranslationModel?
@@ -91,6 +130,10 @@ protocol MeetingPreferenceStoring {
 public final class UserDefaultsSettingsStore: SettingsStoring, MeetingPreferenceStoring, @unchecked Sendable {
     private enum Keys {
         static let meetingPreferences = "sonlo.settings.meetingPreferences"
+        static let selectedVoiceSource = "sonlo.settings.selectedVoiceSource"
+        static let personalVoiceProfileID = "sonlo.settings.personalVoiceProfileID"
+        static let personalVoiceProfileVersion = "sonlo.settings.personalVoiceProfileVersion"
+        static let personalVoiceTier = "sonlo.settings.personalVoiceTier"
         static let geminiVoice = "sonlo.settings.geminiVoice"
         static let voices = "sonlo.settings.voices"
         static let enabledModels = "sonlo.settings.enabledModels"
@@ -178,8 +221,30 @@ public final class UserDefaultsSettingsStore: SettingsStoring, MeetingPreference
             }
             userDefaults.set(settings.geminiVoice?.name ?? "", forKey: Keys.geminiVoice)
         }
+        if let id = userDefaults.string(forKey: Keys.personalVoiceProfileID), VoiceSourceSelection.validID(id),
+           let version = uint16(Keys.personalVoiceProfileVersion), version > 0 {
+            settings.personalVoiceProfileID = id
+            settings.personalVoiceProfileVersion = version
+        }
+        settings.personalVoiceTier = uint16(Keys.personalVoiceTier).flatMap(PersonalVoiceStepTier.init) ?? .defaultTier
+        switch userDefaults.string(forKey: Keys.selectedVoiceSource) {
+        case nil, "gemini": break
+        case "personal":
+            if let id = settings.personalVoiceProfileID, let version = settings.personalVoiceProfileVersion {
+                settings.selectedVoiceSource = .personal(profileID: id, version: version)
+            } else {
+                settings.selectedVoiceSource = .defaultVoice
+            }
+        default: settings.selectedVoiceSource = .defaultVoice
+        }
         settings.meetingPreferences = loadMeetingPreferences()
         return settings
+    }
+
+    private func uint16(_ key: String) -> UInt16? {
+        guard let number = userDefaults.object(forKey: key) as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return UInt16(exactly: number.doubleValue)
     }
 
     private func loadMeetingPreferences() -> [String: MeetingPreference] {
@@ -215,6 +280,21 @@ public final class UserDefaultsSettingsStore: SettingsStoring, MeetingPreference
 
     public func save(_ settings: PersistedSettings) {
         userDefaults.set(settings.geminiVoice?.name ?? "", forKey: Keys.geminiVoice)
+        let selection = switch settings.selectedVoiceSource {
+        case .defaultVoice: "default"
+        case .gemini: "gemini"
+        case .personal: "personal"
+        }
+        userDefaults.set(selection, forKey: Keys.selectedVoiceSource)
+        userDefaults.set(Int(settings.personalVoiceTier.rawValue), forKey: Keys.personalVoiceTier)
+        if let id = settings.personalVoiceProfileID, VoiceSourceSelection.validID(id),
+           let version = settings.personalVoiceProfileVersion, version > 0 {
+            userDefaults.set(id, forKey: Keys.personalVoiceProfileID)
+            userDefaults.set(Int(version), forKey: Keys.personalVoiceProfileVersion)
+        } else {
+            userDefaults.removeObject(forKey: Keys.personalVoiceProfileID)
+            userDefaults.removeObject(forKey: Keys.personalVoiceProfileVersion)
+        }
         let enabled = TranslationModel.allCases.filter(settings.enabledModels.contains)
         userDefaults.set(enabled.map(\.rawValue), forKey: Keys.enabledModels)
         userDefaults.set(settings.backupModel?.rawValue, forKey: Keys.backupModel)

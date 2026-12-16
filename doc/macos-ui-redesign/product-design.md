@@ -74,7 +74,7 @@ Tradeoff: moving from a custom `NSPopover` to a native `NSMenu` removes inline t
   - No real auto-updater framework or network update check in v1 (`检查更新…` uses a local mocked confirmation handler).
   - No new shortcut types or changes to microphone access.
   - No multi-turn transcript history persistence or export.
-  - Defer local voice conversion and other cloud providers until they can produce audio. Do not list unavailable sources.
+  - Local personal voice conversion is enabled under the [personal voice product design](../personal-voice/product-design.md). Other cloud providers remain deferred. Do not list unavailable sources.
   - No Windows UI work.
 
 ### Assumptions and limits

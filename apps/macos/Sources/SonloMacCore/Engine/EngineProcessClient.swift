@@ -4,6 +4,7 @@ import os
 
 public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugStringConvertible {
     public var allowOfflinePassthrough = false
+    public var personalVoice: PersonalVoiceStartConfiguration? = nil
     public var voice: GeminiVoice? = nil
     public var backupPipeline: TranslationModel? = nil
     public let pipeline: TranslationModel?
@@ -19,8 +20,10 @@ public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugString
         inputDevice: String? = nil,
         inputDeviceUID: String? = nil,
         monitorSpeakers: Bool,
-        pipeline: TranslationModel? = nil
+        pipeline: TranslationModel? = nil,
+        personalVoice: PersonalVoiceStartConfiguration? = nil
     ) {
+        self.personalVoice = personalVoice
         self.pipeline = pipeline
         self.apiKey = apiKey
         self.targetLang = targetLang
@@ -30,7 +33,7 @@ public struct EngineSessionConfiguration: Equatable, Sendable, CustomDebugString
     }
 
     public var debugDescription: String {
-        "EngineSessionConfiguration(apiKey: <redacted>)"
+        "EngineSessionConfiguration(apiKey: <redacted>, personalVoice: <redacted>)"
     }
 }
 
@@ -48,6 +51,7 @@ public enum EngineTransportError: Error, Equatable, Sendable, CustomDebugStringC
     case launchFailed(String)
     case writeFailed(String)
     case deviceQueryFailed(String)
+    case personalVoiceFailed(code: String)
     case deviceQueryTimedOut
     case unexpectedEOF
 }
@@ -59,11 +63,30 @@ public protocol EngineSessionHandling: AnyObject, Sendable {
 }
 
 public protocol EngineClientControlling: Sendable {
+    func listPersonalVoices(profileDir: String?) async throws -> [PersonalVoiceProfileSummary]
+    func checkPersonalVoiceRuntime(runtimeDir: String?) async throws -> PersonalVoiceRuntimeStatus
+    func deletePersonalVoice(profileID: String, profileDir: String?) async throws
+    func runPersonalVoiceTask(command: EngineCommand) async throws -> PersonalVoiceTaskResult
     func queryDevices() async throws -> FfiDeviceSnapshot
     func startSession(
         configuration: EngineSessionConfiguration,
         onNotification: @escaping @Sendable (UUID, EngineSessionNotification) -> Void
     ) throws -> any EngineSessionHandling
+}
+
+public extension EngineClientControlling {
+    func listPersonalVoices(profileDir: String?) async throws -> [PersonalVoiceProfileSummary] {
+        throw EngineTransportError.personalVoiceFailed(code: "engine_incompatible")
+    }
+    func checkPersonalVoiceRuntime(runtimeDir: String?) async throws -> PersonalVoiceRuntimeStatus {
+        throw EngineTransportError.personalVoiceFailed(code: "engine_incompatible")
+    }
+    func deletePersonalVoice(profileID: String, profileDir: String?) async throws {
+        throw EngineTransportError.personalVoiceFailed(code: "engine_incompatible")
+    }
+    func runPersonalVoiceTask(command: EngineCommand) async throws -> PersonalVoiceTaskResult {
+        throw EngineTransportError.personalVoiceFailed(code: "engine_incompatible")
+    }
 }
 
 private func makeEngineStdinPipe() throws -> Pipe {
@@ -105,6 +128,8 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     private var diagnostics: EngineDiagnostics { client.diagnostics }
     private let onNotification: @Sendable (UUID, EngineSessionNotification) -> Void
     private let isQuery: Bool
+    private let deviceQuery: Bool
+    private let voiceTaskID: String?
 
     private var exchange: EngineExchange
     private let timer: DispatchSourceTimer
@@ -113,8 +138,8 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     private var stdinClosed = false
     private var exited = false
     private var receivedHealth = false
-    private var queryResult: Result<FfiDeviceSnapshot, EngineTransportError>?
-    private var queryWaiter: CheckedContinuation<Result<FfiDeviceSnapshot, EngineTransportError>, Never>?
+    private var queryResult: Result<EngineIncomingMessage, EngineTransportError>?
+    private var queryWaiter: CheckedContinuation<Result<EngineIncomingMessage, EngineTransportError>, Never>?
 
     init(
         client: ProcessEngineClient,
@@ -125,7 +150,9 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     ) throws {
         self.client = client
         self.onNotification = onNotification
-        isQuery = initialCommand == .devices
+        deviceQuery = initialCommand == .devices
+        voiceTaskID = initialCommand.voiceTaskID
+        if case .start = initialCommand { isQuery = false } else { isQuery = true }
         stdinPipe = try makeEngineStdinPipe()
         stdout = try EnginePipeReader(limit: JSONLineBuffer.stdoutLimit, budget: 4096)
         stderr = try EnginePipeReader(limit: 512, budget: 16_384)
@@ -190,14 +217,14 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
         terminateProcess()
     }
 
-    func devices(deadline: ContinuousClock.Instant) async throws -> FfiDeviceSnapshot {
+    func query(deadline: ContinuousClock.Instant) async throws -> EngineIncomingMessage {
         let timeout = Task {
             try await Task.sleep(until: deadline, clock: .continuous)
-            self.cancelQuery(.deviceQueryTimedOut)
+            self.cancelQuery(self.deviceQuery ? .deviceQueryTimedOut : .personalVoiceFailed(code: "timeout"))
         }
         defer { timeout.cancel() }
         let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { (waiter: CheckedContinuation<Result<FfiDeviceSnapshot, EngineTransportError>, Never>) in
+            await withCheckedContinuation { (waiter: CheckedContinuation<Result<EngineIncomingMessage, EngineTransportError>, Never>) in
                 ioQueue.async {
                     self.queryWaiter = waiter
                     if self.exited { self.completeQuery() }
@@ -213,11 +240,14 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
     private func cancelQuery(_ error: EngineTransportError) {
         ioQueue.async {
             guard !self.exited, self.queryResult == nil else { return }
+            if let id = self.voiceTaskID {
+                try? self.send(.personalVoiceCancel(taskID: id))
+            }
             self.endQuery(.failure(error))
         }
     }
 
-    private func endQuery(_ result: Result<FfiDeviceSnapshot, EngineTransportError>) {
+    private func endQuery(_ result: Result<EngineIncomingMessage, EngineTransportError>) {
         queryResult = result
         finished = true
         timer.cancel()
@@ -289,17 +319,23 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
                     closeStdin()
                     let stopTimeout = exchange.started ? 3 : 1
                     retainForShutdown(timeout: command == .lock ? 2 : stopTimeout)
-                } else if isQuery {
+                } else if isQuery && voiceTaskID == nil {
                     closeStdin()
                 }
             case .cancel:
                 terminateOnQueue()
             case let .message(message):
                 switch message {
+                case .event(.personalVoiceTaskResult):
+                    finish(message)
                 case .event:
                     if case .event(.error) = message { diagnostics.count(\.sessionErrors) }
                     if !isQuery { onNotification(sessionID, .message(message)) }
-                case .devices, .failure:
+                    if exchange.finished && !finished {
+                        closeStdin()
+                        retainForShutdown(timeout: 1)
+                    }
+                case .devices, .failure, .personalVoices, .personalVoiceRuntime, .accepted, .ok:
                     finish(message)
                 }
             }
@@ -322,10 +358,10 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
         guard !finished else { return }
         if case let .failure(code) = message { diagnostics.recordFailure(code) }
         if isQuery {
-            switch message {
-            case let .devices(snapshot): endQuery(.success(snapshot))
-            case let .failure(code): endQuery(.failure(.deviceQueryFailed(code)))
-            case .event: break
+            if case let .failure(code) = message {
+                endQuery(.failure(deviceQuery ? .deviceQueryFailed(code) : .personalVoiceFailed(code: code)))
+            } else {
+                endQuery(.success(message))
             }
             return
         }
@@ -557,7 +593,40 @@ public final class ProcessEngineClient: EngineClientControlling, EngineShutdownH
         let start = now()
         defer { recordDuration(from: start, counter: \.slowQueries) }
         let query = try launch(.devices) { _, _ in }
-        return try await query.devices(deadline: deadline)
+        guard case let .devices(snapshot) = try await query.query(deadline: deadline) else {
+            throw EngineTransportError.unexpectedEOF
+        }
+        return snapshot
+    }
+
+    private func personalQuery(_ command: EngineCommand) async throws -> EngineIncomingMessage {
+        try Task.checkCancellation()
+        let handle = try launch(command) { _, _ in }
+        return try await handle.query(deadline: .now + .seconds(command.voiceTaskID == nil ? 14 : 49))
+    }
+
+    public func listPersonalVoices(profileDir: String? = nil) async throws -> [PersonalVoiceProfileSummary] {
+        guard case let .personalVoices(list) = try await personalQuery(.personalVoiceList(profileDir: profileDir))
+        else { throw EngineTransportError.unexpectedEOF }
+        return list
+    }
+
+    public func checkPersonalVoiceRuntime(runtimeDir: String? = nil) async throws -> PersonalVoiceRuntimeStatus {
+        guard case let .personalVoiceRuntime(status) = try await personalQuery(.personalVoiceCheck(runtimeDir: runtimeDir))
+        else { throw EngineTransportError.unexpectedEOF }
+        return status
+    }
+
+    public func deletePersonalVoice(profileID: String, profileDir: String? = nil) async throws {
+        guard case .ok = try await personalQuery(.personalVoiceDelete(profileID: profileID, profileDir: profileDir))
+        else { throw EngineTransportError.unexpectedEOF }
+    }
+
+    public func runPersonalVoiceTask(command: EngineCommand) async throws -> PersonalVoiceTaskResult {
+        guard command.voiceTaskID != nil,
+              case let .event(.personalVoiceTaskResult(result)) = try await personalQuery(command)
+        else { throw EngineTransportError.unexpectedEOF }
+        return result
     }
 
     public func startSession(
@@ -575,7 +644,8 @@ public final class ProcessEngineClient: EngineClientControlling, EngineShutdownH
             pipeline: configuration.pipeline,
             backupPipeline: configuration.backupPipeline,
             voice: configuration.voice,
-            allowOfflinePassthrough: configuration.allowOfflinePassthrough
+            allowOfflinePassthrough: configuration.allowOfflinePassthrough,
+            personalVoice: configuration.personalVoice
         )
 
         return try launch(startCommand, onNotification: onNotification)

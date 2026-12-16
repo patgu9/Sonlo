@@ -15,6 +15,11 @@ struct MeetingPreference: Equatable, Sendable {
         return id.lowercased()
     }
 
+    static func defaultVoiceTitle(for source: VoiceSourceSelection) -> String {
+        if case .personal = source { return "跟随我的音色" }
+        return "默认音色"
+    }
+
     func resolvedVoice(global: GeminiVoice?, available: [VoiceEntry]?) -> GeminiVoice? {
         guard let voiceName else { return nil }
         func usable(_ voice: GeminiVoice) -> Bool {

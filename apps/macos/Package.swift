@@ -22,6 +22,7 @@ let package = Package(
         .target(
             name: "SonloMacCore",
             path: "Sources/SonloMacCore",
+            resources: [.copy("Resources/voice-samples")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),

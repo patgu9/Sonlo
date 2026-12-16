@@ -315,3 +315,42 @@ extension SettingsPersistenceTests {
         }
     }
 }
+
+extension SettingsPersistenceTests {
+    /// [TC-MAC-707]
+    @Test func personalVoice_selection_preservesPresetAndTier() throws {
+        let suite = EphemeralUserDefaults()
+        defer { suite.cleanup() }
+        let store = UserDefaultsSettingsStore(userDefaults: suite.defaults)
+        let kore = try #require(GeminiVoice("Kore"))
+        suite.defaults.set("Kore", forKey: "sonlo.settings.geminiVoice")
+        var value = store.load()
+        #expect(value.selectedVoiceSource == .gemini(kore))
+        #expect(value.personalVoiceTier.rawValue == 160)
+        value.selectedVoiceSource = .personal(profileID: VoiceFixture.id, version: 1)
+        value.personalVoiceTier = .steady200
+        store.save(value)
+        #expect(store.load().selectedVoiceSource == value.selectedVoiceSource)
+        #expect(store.load().geminiVoice == kore)
+        #expect(store.load().personalVoiceTier.rawValue == 200)
+        value.selectedVoiceSource = .gemini(kore)
+        store.save(value)
+        #expect(store.load().selectedVoiceSource == .gemini(kore))
+        value.selectedVoiceSource = .personal(profileID: VoiceFixture.id, version: 1)
+        store.save(value)
+        var missing = store.load()
+        missing.reconcilePersonalVoices([])
+        store.save(missing)
+        #expect(store.load().selectedVoiceSource == .defaultVoice)
+        #expect(store.load().geminiVoice == kore)
+        #expect(store.load().personalVoiceProfileID == nil)
+        store.save(value)
+        suite.defaults.set("invalid", forKey: "sonlo.settings.personalVoiceProfileID")
+        suite.defaults.set(201, forKey: "sonlo.settings.personalVoiceTier")
+        #expect(store.load().selectedVoiceSource == .defaultVoice)
+        #expect(store.load().personalVoiceTier == .lowLatency160)
+        #expect(store.load().geminiVoice == kore)
+        let domain = try #require(suite.defaults.persistentDomain(forName: suite.suiteName))
+        #expect(domain.keys.allSatisfy { !$0.lowercased().contains("keysecret") && !$0.contains("profileKey") && !$0.contains("apiKey") })
+    }
+}

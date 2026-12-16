@@ -178,9 +178,24 @@ public struct ConfirmedConfiguration: Equatable, Sendable, Decodable {
     public let inputDevice: String?
     public let monitorSpeakers: Bool
     public let voice: GeminiVoice?
+    public let personalVoiceID: String?
+    public let personalVoiceStepMs: UInt16?
+
+    public init(pipeline: TranslationModel, modelID: String, inputDevice: String?, monitorSpeakers: Bool,
+                voice: GeminiVoice?, personalVoiceID: String? = nil, personalVoiceStepMs: UInt16? = nil) {
+        self.pipeline = pipeline
+        self.modelID = modelID
+        self.inputDevice = inputDevice
+        self.monitorSpeakers = monitorSpeakers
+        self.voice = voice
+        self.personalVoiceID = personalVoiceID
+        self.personalVoiceStepMs = personalVoiceStepMs
+    }
 
     enum CodingKeys: String, CodingKey {
         case pipeline
+        case personalVoiceID = "personal_voice_id"
+        case personalVoiceStepMs = "personal_voice_step_ms"
         case modelID = "model_id"
         case inputDevice = "input_device"
         case monitorSpeakers = "monitor_speakers"
@@ -189,6 +204,8 @@ public struct ConfirmedConfiguration: Equatable, Sendable, Decodable {
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        personalVoiceID = try fields.decodeIfPresent(String.self, forKey: .personalVoiceID)
+        personalVoiceStepMs = try fields.decodeIfPresent(UInt16.self, forKey: .personalVoiceStepMs)
         let rawPipeline = try fields.decode(String.self, forKey: .pipeline)
         modelID = try fields.decode(String.self, forKey: .modelID)
         let device = try fields.decode(String?.self, forKey: .inputDevice)
@@ -210,6 +227,11 @@ public struct ConfirmedConfiguration: Equatable, Sendable, Decodable {
 public enum FfiAppEvent: Equatable, Sendable, CustomDebugStringConvertible {
     public var debugDescription: String { "FfiAppEvent(<redacted>)" }
 
+    case preparingVoice(stepMs: UInt16)
+    case voicePreparationFailed(code: String, message: String)
+    case voiceTurnFaulted(turnGen: UInt64, reason: String, activeTier: UInt16, recommendedTier: UInt16?)
+    case voiceWorkerFailed(code: String, message: String)
+    case personalVoiceTaskResult(PersonalVoiceTaskResult)
     case sessionReady(targetLang: String, route: String, aecStatus: String,
                       confirmed: ConfirmedConfiguration? = nil, liveLanguage: Bool = false)
     case languageSwitchResult(requestID: UInt64, targetLang: String, status: String, throughTurnGen: UInt64)
@@ -227,6 +249,10 @@ public enum FfiAppEvent: Equatable, Sendable, CustomDebugStringConvertible {
 public enum EngineIncomingMessage: Equatable, Sendable, CustomDebugStringConvertible {
     public var debugDescription: String { "EngineIncomingMessage(<redacted>)" }
 
+    case personalVoices([PersonalVoiceProfileSummary])
+    case personalVoiceRuntime(PersonalVoiceRuntimeStatus)
+    case accepted(taskID: String)
+    case ok
     case devices(FfiDeviceSnapshot)
     case event(FfiAppEvent)
     case failure(code: String)
@@ -245,7 +271,17 @@ public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
     case devices
     case start(apiKey: String, targetLang: String, inputDevice: String? = nil, inputDeviceUID: String? = nil,
                monitorSpeakers: Bool, pipeline: TranslationModel? = nil, backupPipeline: TranslationModel? = nil,
-               voice: GeminiVoice? = nil, allowOfflinePassthrough: Bool = false)
+               voice: GeminiVoice? = nil, allowOfflinePassthrough: Bool = false,
+               personalVoice: PersonalVoiceStartConfiguration? = nil)
+    case personalVoiceList(profileDir: String? = nil)
+    case personalVoiceCheck(runtimeDir: String? = nil)
+    case personalVoiceExtract(taskID: String, consentConfirmed: Bool, profileKeySecret: String,
+                              runtimeDir: String? = nil, profileDir: String? = nil)
+    case personalVoicePreview(taskID: String, sampleID: String, sampleDir: String? = nil, profileID: String,
+                              profileVersion: UInt16, stepMs: UInt16, profileKeySecret: String,
+                              runtimeDir: String? = nil, profileDir: String? = nil)
+    case personalVoiceCancel(taskID: String)
+    case personalVoiceDelete(profileID: String, profileDir: String? = nil)
     case down
     case timedDown(UInt64)
     case up
@@ -254,6 +290,9 @@ public enum EngineCommand: Equatable, Sendable, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         switch self {
+        case .personalVoiceList, .personalVoiceCheck, .personalVoiceExtract, .personalVoicePreview,
+             .personalVoiceCancel, .personalVoiceDelete:
+            return "EngineCommand.personalVoice(<redacted>)"
         case .setTargetLanguage:
             return "EngineCommand.setTargetLanguage"
         case .devices:
@@ -312,6 +351,7 @@ struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
     var voice: GeminiVoice? = nil
     let pipeline: TranslationModel?
     var backupPipeline: TranslationModel? = nil
+    var personalVoice: PersonalVoiceStartConfiguration? = nil
 
     var debugDescription: String {
         "StartCommandPayload(apiKey: <redacted>)"
@@ -319,6 +359,7 @@ struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
 
     enum CodingKeys: String, CodingKey {
         case cmd
+        case personalVoice = "personal_voice"
         case apiKey = "api_key"
         case targetLang = "target_lang"
         case inputDevice = "input_device"
@@ -335,6 +376,16 @@ struct StartCommandPayload: Encodable, CustomDebugStringConvertible {
         try container.encode(cmd, forKey: .cmd)
         try container.encode(apiKey, forKey: .apiKey)
         try container.encode(targetLang, forKey: .targetLang)
+        if let personalVoice {
+            guard pipeline == .livePrompt else { throw EngineProtocolError.unknownMessage }
+            try container.encode(personalVoice, forKey: .personalVoice)
+            try container.encode(pipeline?.rawValue, forKey: .pipeline)
+            try container.encodeIfPresent(inputDevice, forKey: .inputDevice)
+            try container.encodeIfPresent(inputDeviceUID, forKey: .inputDeviceUID)
+            if monitorSpeakers { try container.encode(true, forKey: .monitorSpeakers) }
+            if allowOfflinePassthrough { try container.encode(true, forKey: .allowOfflinePassthrough) }
+            return
+        }
         // Always emit explicit null when inputDevice is nil per helper protocol.
         try container.encode(inputDevice, forKey: .inputDevice)
         try container.encode(inputDeviceUID, forKey: .inputDeviceUID)
@@ -459,6 +510,19 @@ private struct SessionStoppedPayload: Decodable {
 }
 
 private struct ExternallyTaggedEventEnvelope: Decodable {
+    struct Preparing: Decodable { let step_ms: UInt16 }
+    struct Failure: Decodable { let code: String; let message: String }
+    struct Fault: Decodable {
+        let turn_gen: UInt64
+        let reason: String
+        let active_tier: UInt16
+        let recommended_tier: UInt16?
+    }
+    let preparing: Preparing?
+    let preparationFailed: Failure?
+    let fault: Fault?
+    let workerFailed: Failure?
+    let result: PersonalVoiceTaskResult?
     let languageSwitchResult: LanguageSwitchPayload?
     let sessionReady: SessionReadyPayload?
     let stateChanged: StateChangedPayload?
@@ -472,6 +536,11 @@ private struct ExternallyTaggedEventEnvelope: Decodable {
     let sessionStopped: SessionStoppedPayload?
 
     enum CodingKeys: String, CodingKey {
+        case preparing = "PreparingVoice"
+        case preparationFailed = "VoicePreparationFailed"
+        case fault = "VoiceTurnFaulted"
+        case workerFailed = "VoiceWorkerFailed"
+        case result = "PersonalVoiceTaskResult"
         case sessionReady = "SessionReady"
         case languageSwitchResult = "LanguageSwitchResult"
         case stateChanged = "StateChanged"
@@ -486,6 +555,14 @@ private struct ExternallyTaggedEventEnvelope: Decodable {
     }
 
     func toEvent() -> FfiAppEvent? {
+        if let preparing { return .preparingVoice(stepMs: preparing.step_ms) }
+        if let p = preparationFailed { return .voicePreparationFailed(code: p.code, message: p.message) }
+        if let p = fault {
+            return .voiceTurnFaulted(turnGen: p.turn_gen, reason: p.reason, activeTier: p.active_tier,
+                                    recommendedTier: p.recommended_tier)
+        }
+        if let p = workerFailed { return .voiceWorkerFailed(code: p.code, message: p.message) }
+        if let result { return .personalVoiceTaskResult(result) }
         if let p = sessionReady {
             return .sessionReady(targetLang: p.targetLang, route: p.route, aecStatus: p.aecStatus, confirmed: p.confirmed,
                                  liveLanguage: p.liveLanguage == true)
@@ -537,12 +614,33 @@ public enum EngineProtocolCodec {
         encoder.outputFormatting = [.withoutEscapingSlashes]
         var data: Data
         switch command {
+        case let .personalVoiceList(dir):
+            data = try encoder.encode(["cmd": "personal_voice_list", "profile_dir": dir].compactMapValues { $0 })
+        case let .personalVoiceCheck(dir):
+            data = try encoder.encode(["cmd": "personal_voice_check", "runtime_dir": dir].compactMapValues { $0 })
+        case let .personalVoiceCancel(id):
+            data = try encoder.encode(["cmd": "personal_voice_cancel", "task_id": id])
+        case let .personalVoiceDelete(id, dir):
+            data = try encoder.encode(["cmd": "personal_voice_delete", "profile_id": id, "profile_dir": dir].compactMapValues { $0 })
+        case let .personalVoiceExtract(id, consent, key, runtime, root):
+            var fields: [String: Any] = ["cmd": "personal_voice_extract", "task_id": id,
+                                         "consent_confirmed": consent, "profile_key": key]
+            fields["runtime_dir"] = runtime
+            fields["profile_dir"] = root
+            data = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
+        case let .personalVoicePreview(id, sample, dir, profile, version, step, key, runtime, root):
+            var fields: [String: Any] = ["cmd": "personal_voice_preview", "task_id": id, "sample_id": sample,
+                                         "profile_id": profile, "profile_version": version, "step_ms": step, "profile_key": key]
+            fields["sample_dir"] = dir
+            fields["runtime_dir"] = runtime
+            fields["profile_dir"] = root
+            data = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
         case let .setTargetLanguage(requestID, targetLang):
             data = try encoder.encode(LanguageCommandPayload(requestID: requestID, targetLang: targetLang))
         case .devices:
             data = try encoder.encode(SimpleCommandPayload(cmd: "devices"))
         case let .start(apiKey, targetLang, inputDevice, inputDeviceUID, monitorSpeakers, pipeline,
-                        backupPipeline, voice, allowOfflinePassthrough):
+                        backupPipeline, voice, allowOfflinePassthrough, personalVoice):
             data = try encoder.encode(
                 StartCommandPayload(
                     apiKey: apiKey,
@@ -553,7 +651,8 @@ public enum EngineProtocolCodec {
                     allowOfflinePassthrough: allowOfflinePassthrough,
                     voice: voice,
                     pipeline: pipeline,
-                    backupPipeline: backupPipeline
+                    backupPipeline: backupPipeline,
+                    personalVoice: personalVoice
                 )
             )
         case let .timedDown(raw):
@@ -656,5 +755,87 @@ public struct JSONLineBuffer: Sendable {
         if storage.last == 0x0D { storage.removeLast() }
         defer { storage = Data() }
         return storage.isEmpty ? nil : storage
+    }
+}
+
+public enum PersonalVoiceStepTier: UInt16, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case lowLatency160 = 160
+    case steady200 = 200
+    public var label: String {
+        self == .lowLatency160 ? "160 ms · 低延迟（默认）" : "200 ms · 稳态"
+    }
+    public static let defaultTier: Self = .lowLatency160
+}
+
+public struct PersonalVoiceStartConfiguration: Encodable, Equatable, Sendable, CustomDebugStringConvertible {
+    public let profileID: String
+    public let profileVersion: UInt16
+    public let stepMs: UInt16
+    public let profileKeySecret: String
+    public var runtimeDir: String? = nil
+    public var profileDir: String? = nil
+    public var debugDescription: String { "PersonalVoiceStartConfiguration(<redacted>)" }
+
+    public init(profileID: String, profileVersion: UInt16, stepMs: UInt16, profileKeySecret: String,
+                runtimeDir: String? = nil, profileDir: String? = nil) {
+        self.profileID = profileID
+        self.profileVersion = profileVersion
+        self.stepMs = stepMs
+        self.profileKeySecret = profileKeySecret
+        self.runtimeDir = runtimeDir
+        self.profileDir = profileDir
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case profileID = "profile_id"
+        case profileVersion = "profile_version"
+        case stepMs = "step_ms"
+        case profileKeySecret = "profile_key"
+        case runtimeDir = "runtime_dir"
+        case profileDir = "profile_dir"
+    }
+}
+
+public struct PersonalVoiceProfileSummary: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let formatVersion: UInt16
+    public let createdAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case formatVersion = "format_version"
+        case createdAtUnix = "created_at_unix"
+    }
+}
+
+public struct PersonalVoiceRuntimeStatus: Codable, Equatable, Sendable {
+    public let ready: Bool
+    public let errorCode: String?
+    public let expectedDir: String
+    public let modelVersion: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ready
+        case errorCode = "error_code"
+        case expectedDir = "expected_dir"
+        case modelVersion = "model_version"
+    }
+}
+
+public struct PersonalVoiceTaskResult: Codable, Equatable, Sendable {
+    public let taskID: String
+    public let ok: Bool
+    public let profile: PersonalVoiceProfileSummary?
+    public let errorCode: String?
+    public let previewArtifactID: String?
+    public let durationMs: UInt32?
+
+    enum CodingKeys: String, CodingKey {
+        case taskID = "task_id"
+        case ok
+        case profile
+        case errorCode = "error_code"
+        case previewArtifactID = "preview_artifact_id"
+        case durationMs = "duration_ms"
     }
 }

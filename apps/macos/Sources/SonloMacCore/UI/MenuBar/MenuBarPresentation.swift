@@ -205,7 +205,7 @@ public struct MenuBarPresentation: Equatable, Sendable {
         guard let config = session.configuration else { return "当前：\(language) · 其他配置未知" }
         let input = config.inputDevice ?? "输入未知"
         let monitor = config.monitorSpeakers ? "监听开" : "监听关"
-        let voice = config.voice?.name ?? "默认音色"
+        let voice = config.personalVoiceID != nil ? "我的音色" : (config.voice?.name ?? "默认音色")
         return "当前：\(config.pipeline.title) · \(language) · \(input) · \(monitor) · \(voice)"
     }
 

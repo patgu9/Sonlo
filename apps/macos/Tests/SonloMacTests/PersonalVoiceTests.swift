@@ -203,6 +203,17 @@ struct PersonalVoiceTests {
         #expect(model.deletionBlocked(id))
         model.editVoice(NamedVoice(summary: FakePersonalVoices.profile, name: "会议"), as: .delete)
         #expect(model.personalVoice.draft == nil)
+        let current = model.currentVoiceTitle
+        let next = NamedVoice(summary: .init(id: String(repeating: "b", count: 32), formatVersion: 1,
+                                           createdAtUnix: 2), name: "下次会议")
+        let catalog = try #require(model.personalVoice.snapshot)
+        model.personalVoice.snapshot = .init(revision: catalog.revision, rows: catalog.rows + [next], canCreateKey: false)
+        model.editVoice(next, as: .delete)
+        try #require(model.personalVoice.draft?.target == next)
+        model.cancelPersonalVoiceRecording()
+        #expect(model.currentVoiceTitle == current && model.deletionBlocked(id))
+        #expect(model.selectedVoiceSource == .personal(profileID: next.id, version: 1))
+        #expect(engine.snapshotState().sessions.count == 1)
         let profiles = await engine.voices.profiles
         #expect(profiles == [FakePersonalVoices.profile])
         #expect(model.isSessionRunning && model.needsSessionRestart)

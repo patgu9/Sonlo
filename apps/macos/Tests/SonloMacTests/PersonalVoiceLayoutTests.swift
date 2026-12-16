@@ -109,6 +109,31 @@ struct PersonalVoiceLayoutTests {
                 }
             }
         }
+        window.setContentSize(minimum)
+        let target = try #require(model.personalVoice.snapshot?.rows.first)
+        let rows = (1...20).map { index in
+            NamedVoice(summary: .init(id: String(format: "%032d", index), formatVersion: 1, createdAtUnix: 2),
+                       name: String(repeating: "长名称", count: 40) + String(index))
+        } + [target]
+        let page = VoiceCatalogPage(revision: String(repeating: "a", count: 64), rows: rows,
+                                    next_cursor: nil, can_create_key: nil)
+        await engine.voices.enqueue([page, page])
+        await model.refreshProfiles()
+        await settle(window) { measured.bounds[rows[0].name] != nil }
+        let scroll = try #require(formScrollView(host))
+        let document = try #require(scroll.documentView)
+        #expect(document.bounds.width <= scroll.contentSize.width + 1)
+        #expect((measured.bounds[target.name]?.minY ?? .infinity) > minimum.height)
+        model.editVoice(target, as: .new)
+        await settle(window) { window.attachedSheet?.firstResponder is NSTextView }
+        try #require(window.attachedSheet?.firstResponder is NSTextView)
+        await model.finishComparison(.saveOnly)
+        await settle(window) {
+            window.attachedSheet == nil && measured.bounds[target.name].map(host.bounds.contains) == true
+        }
+        let frame = try #require(measured.bounds[target.name])
+        #expect(host.bounds.contains(frame))
+        #expect(model.personalVoice.focusID == nil)
     }
 
     private func settle(_ window: NSWindow, until ready: () -> Bool) async {

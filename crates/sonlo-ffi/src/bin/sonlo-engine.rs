@@ -2107,6 +2107,9 @@ mod tests {
     #[test]
     fn personal_voice_command_debug_redacts_both_keys() {
         for request in [
+            json!({"cmd":"personal_voice_rename","profile_id":"abc","expected_revision":"ab".repeat(32),"display_name":"NAME_CANARY","profile_key":"PROFILE_CANARY"}),
+            json!({"cmd":"personal_voice_catalog","profile_key":"PROFILE_CANARY"}),
+            json!({"cmd":"personal_voice_delete_named","profile_id":"abc","expected_revision":"ab".repeat(32),"profile_key":"PROFILE_CANARY"}),
             json!({"cmd":"start","api_key":"API_CANARY","target_lang":"en","personal_voice":{"profile_id":"abc","profile_version":1,"step_ms":160,"profile_key":"PROFILE_CANARY"}}),
             json!({"cmd":"personal_voice_extract","task_id":"a","consent_confirmed":true,"profile_key":"PROFILE_CANARY"}),
             json!({"cmd":"personal_voice_preview","task_id":"b","profile_id":"abc","profile_version":1,"step_ms":160,"sample_id":"en","profile_key":"PROFILE_CANARY"}),

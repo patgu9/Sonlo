@@ -110,4 +110,143 @@ struct PersonalVoiceLayoutTests {
             }
         }
     }
+
+    private func settle(_ window: NSWindow, until ready: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            await withCheckedContinuation { continuation in RunLoop.main.perform { continuation.resume() } }
+        } while !ready() && ContinuousClock.now < deadline
+    }
+
+    private func key(_ window: NSWindow, _ characters: String, _ code: UInt16) throws {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        window.sendEvent(event)
+    }
+
+    /// [TC-MAC-733]
+    @Test func comparison_hostedSheet_keepsSelectionAndConflictVisible() async throws {
+        let defaults = EphemeralUserDefaults()
+        defer { defaults.cleanup() }
+        let engine = FakeEngineClient()
+        _ = await engine.voices.extract("fixture")
+        let model = AppModel(settingsStore: UserDefaultsSettingsStore(userDefaults: defaults.defaults),
+                             keychainStore: InMemoryKeychainStore(), hotkeyController: FakeHotkeyController(),
+                             engineClient: engine, profileKeyStore: FixtureProfileKeys())
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let measured = Measurement()
+        let clicks = UILifecycleTests()
+        let output = PreviewOutput()
+        model.personalVoicePlayer = PhysicalPreviewPlayer(routeChecker: output, player: output)
+        func show(_ size: NSSize) async {
+            measured.bounds = [:]
+            let host = NSHostingView(rootView: PersonalVoiceRecordingSheet(model: model)
+                .fixedSize().frame(width: size.width, height: size.height)
+                .overlayPreferenceValue(SettingsControlBounds.self) { anchors in
+                    GeometryReader { geometry in
+                        let frames = anchors.mapValues { geometry[$0] }
+                        Color.clear.allowsHitTesting(false)
+                            .onChange(of: frames, initial: true) { _, value in measured.bounds = value }
+                    }
+                })
+            window.contentView = host
+            window.setContentSize(size)
+            window.makeKeyAndOrderFront(nil)
+            await settle(window) { measured.bounds["取消"] != nil &&
+                (measured.bounds["删除"] != nil || window.firstResponder is NSTextView) }
+            #expect(host.bounds.size == size)
+        }
+        func check(_ labels: [String], _ size: NSSize) throws {
+            var frames: [NSRect] = []
+            for label in labels {
+                let frame = try #require(measured.bounds[label], "Missing \(label)")
+                #expect(frame.width > 0 && frame.height > 0 && NSRect(origin: .zero, size: size).contains(frame))
+                #expect(!frames.contains { $0.intersects(frame) })
+                frames.append(frame)
+            }
+        }
+        await model.refreshProfiles()
+        let state = model.personalVoice
+        let row = try #require(state.snapshot?.rows.first)
+        let longName = String(repeating: "跨国会议音色", count: 32)
+        let other = NamedVoice(summary: .init(id: String(repeating: "b", count: 32), formatVersion: 1,
+                                              createdAtUnix: 2), name: longName)
+        let kore = try #require(GeminiVoice("Kore"))
+        model.saveMeetingPreference(bundleID: "org.call", language: "ja", voice: GeminiVoice("Puck"))
+        model.selectMeetingApps(["org.call"])
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: appearance)
+            for size in [NSSize(width: 700, height: 460), NSSize(width: 820, height: 600)] {
+                let catalog = try #require(state.snapshot)
+                state.snapshot = .init(revision: catalog.revision, rows: [row, other], canCreateKey: false)
+                let personal = size.width == 820
+                if personal { model.selectPersonalVoice(profileID: other.id, version: 1) }
+                else { model.setVoice(kore) }
+                let source = model.selectedVoiceSource
+                let previous = personal ? "个人音色 · " + longName : "Gemini 预设 · Kore"
+                model.editVoice(row, as: .new)
+                await show(size)
+                let field = try #require(window.firstResponder as? NSTextView)
+                #expect(measured.bounds.keys.contains { $0.contains(previous) })
+                #expect(!measured.bounds.keys.contains { $0.contains("Puck") })
+                field.selectAll(nil)
+                field.insertText(longName, replacementRange: field.selectedRange())
+                await settle(window) { model.nameError == "name_duplicate" }
+                #expect(model.nameError == "name_duplicate")
+                let controls = ["音色名称", "取消", "仅保存", "使用此音色", "试听转换前", "试听转换后"]
+                model.togglePersonalVoicePreview(.original(.en), sampleDirectory: { URL(fileURLWithPath: "/dev/null") })
+                await settle(window) { measured.bounds.keys.contains { $0.contains("试听") && $0.contains("样音") } }
+                #expect(measured.bounds.keys.contains { $0.contains("试听") && $0.contains("样音") })
+                try check(controls, size)
+                try clicks.clickControl(in: window, frame: #require(measured.bounds["试听转换前"]))
+                await settle(window) { output.playing && measured.bounds["停止转换前"] != nil }
+                #expect(output.playing && model.personalVoicePlayer.errorMessage == nil)
+                model.stopAllVoicePreviews(reason: .voiceSwitch)
+                await settle(window) { measured.bounds["试听转换前"] != nil }
+                try check(controls, size)
+                try clicks.clickControl(in: window, frame: #require(measured.bounds["仅保存"]))
+                await settle(window) { state.draft?.input == longName }
+                #expect(state.draft?.input == longName)
+                field.selectAll(nil)
+                field.insertText("未提交", replacementRange: field.selectedRange())
+                await settle(window) { model.nameError == nil }
+                #expect(model.nameError == nil && state.draft?.input == "未提交")
+                try check(controls, size)
+                try key(window, "\u{1b}", 53)
+                await settle(window) { state.draft == nil }
+                try #require(state.draft == nil)
+                #expect(state.snapshot?.rows.first == row && model.selectedVoiceSource == source)
+                model.editVoice(other, as: .delete)
+                await show(size)
+                try check(["取消", "删除"], size)
+                #expect(measured.bounds[longName]?.width ?? .infinity <= size.width)
+                try clicks.clickControl(in: window, frame: #require(measured.bounds["取消"]))
+                await settle(window) { state.draft == nil }
+                #expect(state.draft == nil && model.selectedVoiceSource == source)
+                #expect(model.pendingMeetingAppID == "org.call")
+            }
+        }
+        model.setVoice(kore)
+        model.editVoice(row, as: .new)
+        let minimum = NSSize(width: 700, height: 460)
+        await show(minimum)
+        state.draft?.input = "本机修改"
+        await engine.voices.externalRename()
+        try clicks.clickControl(in: window, frame: #require(measured.bounds["仅保存"]))
+        await settle(window) { state.editorError == "catalog_changed" && window.firstResponder is NSTextView }
+        #expect(state.editorError == "catalog_changed")
+        #expect(measured.bounds.keys.contains { $0.contains("外部修改") })
+        #expect(state.draft?.input == "本机修改")
+        #expect(window.firstResponder is NSTextView)
+        try check(["音色名称", "取消", "仅保存", "使用此音色"], minimum)
+        try clicks.clickControl(in: window, frame: #require(measured.bounds["仅保存"]))
+        await settle(window) { state.draft == nil }
+        #expect(state.draft == nil && state.snapshot?.rows.first?.name == "本机修改")
+        #expect(state.focusID == row.id && model.selectedVoiceSource == .gemini(kore))
+    }
 }

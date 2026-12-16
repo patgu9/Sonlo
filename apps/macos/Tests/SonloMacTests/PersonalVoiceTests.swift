@@ -4,7 +4,7 @@ import Testing
 @testable import SonloMacCore
 
 @MainActor
-private final class PreviewOutput: AudioOutputRouteChecking, AudioSamplePlaying {
+final class PreviewOutput: AudioOutputRouteChecking, AudioSamplePlaying {
     var playing = false
     func verifiedPhysicalOutputDevice() -> AudioOutputDeviceInfo? {
         .init(deviceID: 1, uid: "usb", name: "Headphones", transportType: kAudioDeviceTransportTypeUSB)

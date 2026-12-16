@@ -274,6 +274,7 @@ impl ProfileStore {
         Ok(data)
     }
     pub fn delete(&self, id: ProfileId) -> Result<(), ProfileError> {
+        let _lease = self.delete_lease(id)?;
         let _lock = self.lock()?;
         self.require_legacy()?;
         let mut entries = self.list_locked()?;

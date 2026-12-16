@@ -120,8 +120,8 @@ pub fn check_personal_voice_runtime(dir: Option<&Path>) -> FfiVoiceRuntimeStatus
 pub fn delete_personal_voice(profile_id: &str, profile_dir: Option<&Path>) -> Result<(), FfiError> {
     let root = profile_root(profile_dir)?;
     let id = profile_id.parse().map_err(|_| invalid())?;
-    let _lease = OperationLease::acquire_delete(&root.join("leases"), id).map_err(|e| busy(&e))?;
     ProfileStore::new(root).delete(id).map_err(|e| match e {
+        ProfileError::SessionActive => FfiError::AlreadyRunning,
         ProfileError::KeyRequired => FfiError::Runtime("profile_key_required".into()),
         ProfileError::CleanupPending => FfiError::Runtime("cleanup_pending".into()),
         _ => storage(e),

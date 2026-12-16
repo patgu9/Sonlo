@@ -243,6 +243,11 @@ impl ProfileStore {
         let mut fresh = true;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && (entry.file_name() == "tasks" || entry.file_name() == "leases")
+            {
+                continue;
+            }
             if entry.file_name() != ".index.lock" {
                 fresh = false;
                 if entry.path().extension().is_some_and(|ext| ext == "svp") {
@@ -316,6 +321,17 @@ impl ProfileStore {
                     .try_into()
                     .map_err(|_| Invalid)?;
                 open_profile_envelope(&data, &id, hash, key)?;
+            }
+        }
+        if !named && !pending {
+            for entry in fs::read_dir(&self.root)? {
+                let entry = entry?;
+                let file = entry.file_name();
+                if let Some(id) = file.to_string_lossy().strip_suffix(".svp") {
+                    if !ids.contains(id) {
+                        return Err(Invalid);
+                    }
+                }
             }
         }
         let mut changed = false;
@@ -409,18 +425,21 @@ impl ProfileStore {
             display_name,
         })
     }
+    pub(super) fn delete_lease(&self, id: ProfileId) -> Result<OperationLease, ProfileError> {
+        super::store::private_dir(&self.root)?;
+
+        OperationLease::acquire_delete(&self.root.join("leases"), id).map_err(|e| match e {
+            LeaseError::Io(e) => ProfileError::Io(e),
+            _ => ProfileError::SessionActive,
+        })
+    }
     pub fn delete_named(
         &self,
         id: ProfileId,
         expected: CatalogRevision,
         key: &ProfileKey,
     ) -> Result<(), ProfileError> {
-        super::store::private_dir(&self.root)?;
-        let _lease =
-            OperationLease::acquire_delete(&self.root.join("leases"), id).map_err(|e| match e {
-                LeaseError::Io(e) => ProfileError::Io(e),
-                _ => ProfileError::SessionActive,
-            })?;
+        let _lease = self.delete_lease(id)?;
         let _lock = self.lock()?;
         let mut state = self.state(key, false)?;
         let target = state.target(id, expected)?;

@@ -49,6 +49,7 @@ fn confirmed_dead(pid: u32) -> bool {
     false
 }
 fn live(path: &Path) -> io::Result<Option<Owner>> {
+    super::store::regular(path)?;
     let bytes = match fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

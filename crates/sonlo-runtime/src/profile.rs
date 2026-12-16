@@ -50,3 +50,6 @@ pub enum ProfileError {
 
 mod names;
 pub use names::*;
+
+#[cfg(test)]
+mod faults;

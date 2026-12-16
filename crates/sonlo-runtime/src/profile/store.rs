@@ -128,7 +128,14 @@ pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProfileError>
     let result = file
         .write_all(data)
         .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&tmp, path));
+        .and_then(|()| {
+            #[cfg(test)]
+            super::faults::checkpoint(path, false);
+            fs::rename(&tmp, path)?;
+            #[cfg(test)]
+            super::faults::checkpoint(path, true);
+            Ok(())
+        });
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }

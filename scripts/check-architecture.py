@@ -840,7 +840,50 @@ def check_traits_and_nongoals(root: Path, errors: list[str]) -> None:
             errors.append(f"crates/sonlo-core/src/traits.rs: missing canonical `trait {expected}` definition.")
 
 
+def unsafe_swift_clicks(code: str) -> Iterator[int]:
+    qualifier = r"(?:\b\w+\s*\.\s*)*"
+    event_type = rf"(?:{qualifier}\w+\s*)?\.\s*"
+    down = event_type + "leftMouseDown"
+    up = event_type + "leftMouseUp"
+
+    def dispatches(args: str, before: str, kind: str) -> bool:
+        factory = (
+            rf"\s*(?:try\s+)?(?:#require\s*\(\s*)?{qualifier}\w+\s*\(\s*"
+            rf"(?:\w+\s*:\s*)?{kind}\s*(?=[,)])"
+        )
+        if re.match(factory, args):
+            return True
+        variable = re.match(r"\s*(\w+)\s*(?:,|$)", args)
+        return bool(variable and re.search(rf"\b(?:let|var)\s+{variable[1]}\s*={factory}", before))
+
+    loop = rf"\bfor\s+(\w+)\s+in\s*\[\s*{down}\s*,\s*{up}\s*,?\s*\]\s*\{{"
+    for match, body in delimited_bodies(code, loop):
+        for send, args in delimited_bodies(body, r"\.\s*sendEvent\s*\("):
+            before = body[: send.start()]
+            if "{" not in before and dispatches(args, before, match[1]):
+                yield match.start()
+                break
+
+    for post, args in delimited_bodies(code, r"\.\s*postEvent\s*\("):
+        before = re.split(r"[{}]", code[: post.start()])[-1]
+        if not dispatches(args, before, up):
+            continue
+        after = code[post.end() + len(args) + 1 :]
+        send = first_delimited_body(re.split(r"[{}]", after, maxsplit=1)[0], r"\.\s*sendEvent\s*\(")
+        if send and dispatches(send, before, down):
+            yield post.start()
+
+
 def check_test_hygiene(root: Path, errors: list[str]) -> None:
+    for path in sorted(root.glob("apps/macos/Tests/**/*.swift")):
+        code = strip_swift_comments_and_strings(path.read_text(encoding="utf-8"))
+        for offset in unsafe_swift_clicks(code):
+            line = code.count("\n", 0, offset) + 1
+            errors.append(
+                f"{path.relative_to(root)}:{line}: unsafe synthetic click; use UILifecycleTests.swift "
+                "clickControl(in:frame:) to post mouse-up from an .eventTracking timer."
+            )
+
     for crate_dir in sorted((root / "crates").iterdir()):
         tests_dir = crate_dir / "tests"
         if not tests_dir.is_dir():

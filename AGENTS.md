@@ -9,6 +9,7 @@
 | --- | --- |
 | Pass Rust formatting, host Clippy (`-D warnings`, default & `--no-default-features`), rustdoc, shell/Python lint (including `apps/macos/build.sh`), macOS Swift build with `-warnings-as-errors`, GPL-3.0-only license compliance, and architecture checks. | `./scripts/lint.sh` |
 | Pass locked workspace tests (`L0`–`L2`, excluding `#[ignore]` live tests) with default features and with `--no-default-features`. | `cargo test --workspace --locked`, `cargo test --workspace --no-default-features --locked` |
+| Pass offline X-VC tests with Python 3.12 as in CI. No models required. | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/xvc -v` |
 | Pass offline macOS tests and verify the packaged app. | `swift test --package-path apps/macos --scratch-path target/swift-macos --no-parallel`, `./apps/macos/build.sh --smoke-only` |
 | Keep workspace crates unified under `GPL-3.0-only` with GPLv3-compatible dependencies and keep drivers isolated under `drivers/macos-blackhole/`. | `./scripts/verify-licenses.sh`, `python3 scripts/check-architecture.py --check metadata` |
 | Keep 6-crate dependencies strictly one-way (`sonlo-core` → `sonlo-audio`/`sonlo-ai` → `sonlo-runtime` → `sonlo-ffi`/`sonlo-cli`), inherit `[lints] workspace = true`, and `#![forbid(unsafe_code)]` in `sonlo-core`, `sonlo-ai`, `sonlo-runtime`, and `sonlo-ffi`. | `python3 scripts/check-architecture.py --check metadata` |

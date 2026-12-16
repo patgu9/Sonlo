@@ -78,3 +78,10 @@ jobs:
           fi
           kill "$runner" || true
           exit 1
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run offline XVC Python tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/xvc -v

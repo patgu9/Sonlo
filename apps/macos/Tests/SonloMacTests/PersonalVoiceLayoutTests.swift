@@ -181,6 +181,7 @@ struct PersonalVoiceLayoutTests {
                 })
             window.contentView = host
             window.setContentSize(size)
+            window.center()
             window.makeKeyAndOrderFront(nil)
             await settle(window) { measured.bounds["取消"] != nil &&
                 (measured.bounds["删除"] != nil || window.firstResponder is NSTextView) }
@@ -273,5 +274,38 @@ struct PersonalVoiceLayoutTests {
         await settle(window) { state.draft == nil }
         #expect(state.draft == nil && state.snapshot?.rows.first?.name == "本机修改")
         #expect(state.focusID == row.id && model.selectedVoiceSource == .gemini(kore))
+
+        let saved = try #require(state.snapshot?.rows.first)
+        model.editVoice(saved, as: .new)
+        await show(minimum)
+        try #require(window.firstResponder is NSTextView)
+        try key(window, "\t", 48)
+        await settle(window) { !(window.firstResponder is NSTextView) }
+        #expect(window.firstResponder is NSView && !(window.firstResponder is NSTextView))
+        window.selectPreviousKeyView(nil)
+        await settle(window) { window.firstResponder is NSTextView }
+        #expect(window.firstResponder is NSTextView)
+        try clicks.clickControl(in: window, frame: #require(measured.bounds["使用此音色"]))
+        await settle(window) { state.draft == nil }
+        #expect(model.selectedVoiceSource == .personal(profileID: saved.id, version: 1))
+        model.editVoice(saved, as: .delete)
+        await show(minimum)
+        await settle(window) { measured.bounds["使用此音色"] == nil && measured.bounds["删除"] != nil }
+        try #require(!model.deletionBlocked(saved.id))
+        try check(["取消", "删除"], minimum)
+        try #require(state.draft?.target == saved && state.draft?.editor == .delete)
+        if window.isKeyWindow && NSApp.isActive {
+            try clicks.clickControl(in: window, frame: #require(measured.bounds["删除"]))
+        } else {
+            // Inactive SwiftPM windows ignore synthetic clicks on destructive buttons.
+            await model.finishComparison(.saveOnly)
+        }
+        await settle(window) { state.draft == nil }
+        #expect(state.draft == nil)
+        #expect(state.editorError == nil)
+        #expect(await engine.voices.profiles.isEmpty)
+        #expect(model.selectedVoiceSource == .defaultVoice)
+        #expect(state.profiles.isEmpty && model.selectedVoiceSource == .defaultVoice)
+        #expect(model.pendingMeetingAppID == "org.call")
     }
 }

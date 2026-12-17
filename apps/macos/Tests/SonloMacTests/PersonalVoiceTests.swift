@@ -538,3 +538,82 @@ extension PersonalVoiceTests {
         #expect(player.errorMessage == nil && model.personalVoice.preview == nil)
     }
 }
+
+extension PersonalVoiceTests {
+    /// [TC-MAC-734]
+    @Test func installerBusy_blocksPreviewAndRuntimeChecks_untilIdle() async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        let output = PreviewOutput()
+        model.personalVoicePlayer = PhysicalPreviewPlayer(routeChecker: output, player: output)
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        let row = try #require(model.personalVoice.snapshot?.rows.first)
+        model.personalVoice.installerStatus = .running(.init(stage: .importing))
+        await model.perform(.recheck)
+        await model.perform(.use(row))
+        #expect(await engine.voices.checks == 0)
+        #expect(model.personalVoiceProfileID == nil)
+        model.editVoice(row, as: .compare)
+        model.togglePersonalVoicePreview(.original(.en))
+        #expect(!output.playing && model.personalVoice.preview == nil)
+        model.togglePersonalVoicePreview(.converted(profileID: id, sample: .en))
+        #expect(!model.personalVoicePlayer.active && model.personalVoice.preview == nil)
+        #expect(model.lastErrorMessage?.contains("X-VC") == true)
+        await model.finishComparison(.use)
+        #expect(await engine.voices.checks == 0)
+        #expect(model.personalVoice.draft?.target == row)
+        model.personalVoice.installerStatus = .idle
+        model.togglePersonalVoicePreview(.original(.en))
+        #expect(output.playing)
+        model.stopAllVoicePreviews()
+    }
+
+    /// [TC-MAC-735]
+    @Test(arguments: [true, false])
+    func runtimeCheck_lifecycleIntervenes_discardsLateResult(_ uninstall: Bool) async throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let model = makeModel()
+        model.xvcInstaller = XvcRuntimeInstaller(
+            installRoot: root.appendingPathComponent("xvc"), stagingRoot: root.appendingPathComponent("stage"),
+            verifyRuntime: { _ in throw CancellationError() })
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        let row = try #require(model.personalVoice.snapshot?.rows.first)
+        await engine.voices.setReady(uninstall)
+        await engine.voices.holdCheck()
+        let task = Task { await model.perform(uninstall ? .use(row) : .recheck) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(await engine.voices.checking) && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(await engine.voices.checking)
+        if uninstall {
+            let removed = await model.uninstallXvcRuntime()
+            #expect(removed)
+        } else {
+            let operation = model.importXvcLocalDirectory(root.appendingPathComponent("missing"))
+            #expect(operation != nil)
+            await operation?.value
+        }
+        await engine.voices.releaseCheck()
+        await task.value
+        #expect(model.personalVoice.runtime == nil)
+        #expect(model.personalVoice.runtimeFault == nil)
+        #expect(model.personalVoiceProfileID == nil)
+    }
+
+    /// [TC-MAC-736]
+    @Test func lifecycle_recordingOrExtracting_blocksUntilFinished() throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let recorder = PersonalVoiceRecorder(profileRoot: root, capture: RecordingCapture())
+        let model = AppModel(settingsStore: store, keychainStore: InMemoryKeychainStore(),
+                             hotkeyController: FakeHotkeyController(), engineClient: engine,
+                             personalVoiceRecorder: recorder)
+        try recorder.start(taskID: "capture", consentConfirmed: true)
+        #expect(model.xvcLifecycleBlocked)
+        recorder.cancel()
+        model.personalVoice.step = .extracting("capture")
+        #expect(model.xvcLifecycleBlocked)
+        model.cancelPersonalVoiceRecording()
+        #expect(!model.xvcLifecycleBlocked)
+    }
+}

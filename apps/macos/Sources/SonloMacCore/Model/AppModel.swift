@@ -777,8 +777,17 @@ public final class AppModel: CustomDebugStringConvertible {
     var voiceChangesBlocked: Bool { hotkeyState != .released || sentHotkeyDown || isHotkeyHeld }
     public var isXvcInstallerBusy: Bool { personalVoice.installerStatus.isRunning }
     public var xvcLifecycleBlocked: Bool {
-        isSessionRunning || isPreparingVoice || voiceChangesBlocked || isXvcInstallerBusy
+        if case .extracting = personalVoice.step { return true }
+        if case .capturing = personalVoice.step { return true }
+        return voiceAudioBusy || personalVoiceRecorder.isRecording || extractionID != nil
     }
+
+    private func requireIdleXvcInstaller() -> Bool {
+        guard isXvcInstallerBusy else { return true }
+        lastErrorMessage = "本地 X-VC 组件正在处理中，请等待完成后再试。"
+        return false
+    }
+
     var voiceAudioBusy: Bool { isSessionRunning || isPreparingVoice || voiceChangesBlocked || isXvcInstallerBusy }
 
     func retryPersonalVoice(_ fault: PersonalVoiceFault) async {
@@ -810,7 +819,7 @@ public final class AppModel: CustomDebugStringConvertible {
                                     sampleDirectory: () throws -> URL = PersonalVoiceClient.sampleDirectory) {
         let stopping = personalVoice.preview == mode && personalVoicePlayer.active
         stopAllVoicePreviews(reason: .voiceSwitch)
-        guard !stopping else { return }
+        guard !stopping, requireIdleXvcInstaller() else { return }
         guard !isSessionRunning, !isPreparingVoice, !voiceChangesBlocked else {
             voiceFault("session_active", .sessionActive)
             return
@@ -2041,7 +2050,7 @@ extension AppModel {
     }
 
     func perform(_ intent: VoiceIntent) async {
-        guard !voiceChangesBlocked, !writing, personalVoice.step == nil else { return }
+        guard !voiceChangesBlocked, !writing, personalVoice.step == nil, requireIdleXvcInstaller() else { return }
         switch intent {
         case .record, .compare: guard !voiceAudioBusy else { return }
         default: break
@@ -2095,7 +2104,7 @@ extension AppModel {
 
     func finishComparison(_ choice: SaveChoice) async {
         guard case .comparing = personalVoice.step, let draft = personalVoice.draft, !writing, nameError == nil,
-              choice != .use || !voiceChangesBlocked,
+              choice != .use || (!voiceChangesBlocked && requireIdleXvcInstaller()),
               draft.editor != .delete || !deletionBlocked(draft.target.id) else { return }
         let token = UUID()
         interaction = token
@@ -2244,6 +2253,7 @@ extension AppModel {
         let chosen = source ?? personalVoice.downloadSource
         personalVoice.downloadSource = chosen
         personalVoice.showInstallSheet = false
+        interaction = UUID()
         personalVoice.installerStatus = .running(XvcInstallProgress(stage: .checking, source: chosen))
         stopAllVoicePreviews(reason: .voiceSwitch)
         xvcInstallGeneration &+= 1
@@ -2313,6 +2323,7 @@ extension AppModel {
             return nil
         }
         personalVoice.showInstallSheet = false
+        interaction = UUID()
         personalVoice.installerStatus = .running(XvcInstallProgress(stage: .importing))
         stopAllVoicePreviews(reason: .voiceSwitch)
         xvcInstallGeneration &+= 1
@@ -2411,6 +2422,7 @@ extension AppModel {
             return false
         }
         personalVoice.showUninstallConfirm = false
+        interaction = UUID()
         personalVoice.installerStatus = .running(XvcInstallProgress(stage: .uninstalling))
         stopAllVoicePreviews(reason: .voiceSwitch)
         do {

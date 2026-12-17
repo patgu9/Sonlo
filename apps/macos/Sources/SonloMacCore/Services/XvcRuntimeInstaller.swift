@@ -150,6 +150,59 @@ public protocol XvcArchiveDownloading: Sendable {
     ) async throws
 }
 
+private enum XvcStaging {
+    private static func metadata(_ url: URL) throws -> stat? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return info }
+        if errno == ENOENT { return nil }
+        throw XvcInstallerError.ioFailed("inspect_staging")
+    }
+
+    static func checkDirectory(_ url: URL) throws {
+        if let info = try metadata(url), info.st_mode & S_IFMT != S_IFDIR {
+            throw XvcInstallerError.unsafeArchive("unsafe_staging")
+        }
+    }
+
+    static func partialSize(_ file: URL) throws -> Int64 {
+        let download = file.deletingLastPathComponent()
+        try checkDirectory(download.deletingLastPathComponent())
+        try checkDirectory(download)
+        guard let info = try metadata(file) else { return 0 }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            throw XvcInstallerError.unsafeArchive("unsafe_staging")
+        }
+        return info.st_size
+    }
+
+    static func openPartial(_ file: URL, offset: Int64) throws -> FileHandle {
+        let download = file.deletingLastPathComponent()
+        let root = download.deletingLastPathComponent()
+        try checkDirectory(root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let rootFD = open(root.path, flags)
+        guard rootFD >= 0 else { throw XvcInstallerError.ioFailed("open_staging") }
+        defer { close(rootFD) }
+        if mkdirat(rootFD, download.lastPathComponent, 0o700) != 0 && errno != EEXIST {
+            throw XvcInstallerError.ioFailed("create_download")
+        }
+        let dirFD = openat(rootFD, download.lastPathComponent, flags)
+        guard dirFD >= 0 else { throw XvcInstallerError.unsafeArchive("unsafe_staging") }
+        defer { close(dirFD) }
+        // Check the opened inode before truncation, even if the path changed during the request.
+        let fd = openat(dirFD, file.lastPathComponent, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw XvcInstallerError.ioFailed("open_partial") }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              offset == 0 || info.st_size == offset else {
+            close(fd)
+            throw XvcInstallerError.unsafeArchive("unsafe_staging")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+}
+
 public struct URLSessionXvcDownloader: XvcArchiveDownloading {
     public init() {}
 
@@ -160,6 +213,7 @@ public struct URLSessionXvcDownloader: XvcArchiveDownloading {
         onProgress: @escaping @Sendable (Int64, Int64, Double) -> Void
     ) async throws {
         try Task.checkCancellation()
+        _ = try XvcStaging.partialSize(destination)
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -182,12 +236,14 @@ public struct URLSessionXvcDownloader: XvcArchiveDownloading {
         } catch is CancellationError {
             throw XvcInstallerError.cancelled
         } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw XvcInstallerError.cancelled }
             throw XvcInstallerError.networkFailed("request_failed")
         }
 
         guard let http = response as? HTTPURLResponse else {
             throw XvcInstallerError.networkFailed("http_status")
         }
+        _ = try XvcStaging.partialSize(destination)
         if http.statusCode == 416 && resumeOffset > 0 {
             if let total = Self.parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")),
                total == resumeOffset
@@ -203,14 +259,8 @@ public struct URLSessionXvcDownloader: XvcArchiveDownloading {
             throw XvcInstallerError.networkFailed("http_status")
         }
 
-        let fm = FileManager.default
-        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-
         let appending = http.statusCode == 206 && resumeOffset > 0
-        if !appending || !fm.fileExists(atPath: destination.path) {
-            fm.createFile(atPath: destination.path, contents: nil)
-        }
-        let handle = try FileHandle(forWritingTo: destination)
+        let handle = try XvcStaging.openPartial(destination, offset: appending ? resumeOffset : 0)
         defer { try? handle.close() }
 
         var written: Int64
@@ -266,6 +316,7 @@ public struct URLSessionXvcDownloader: XvcArchiveDownloading {
             if !buffer.isEmpty {
                 try? handle.write(contentsOf: buffer)
             }
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw XvcInstallerError.cancelled }
             throw XvcInstallerError.networkFailed("stream_interrupted")
         }
     }
@@ -335,12 +386,7 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
     }
 
     public nonisolated func cachedBytes() -> Int64 {
-        let file = partialArchiveURL()
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
-              attrs[.type] as? FileAttributeType == .typeRegular,
-              let size = attrs[.size] as? NSNumber
-        else { return 0 }
-        return size.int64Value
+        (try? XvcStaging.partialSize(partialArchiveURL())) ?? 0
     }
 
     public nonisolated func installedDiskBytes() -> Int64? {
@@ -369,7 +415,7 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
         try Task.checkCancellation()
 
         let partial = partialArchiveURL()
-        var resumeOffset = cachedBytes()
+        var resumeOffset = try XvcStaging.partialSize(partial)
         let url = artifact.url(for: source)
         let totalEstimate = artifact.expectedDownloadBytes
         let expectedHash = artifact.archiveSHA256.lowercased()
@@ -405,19 +451,24 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
                 source: source
             ))
 
-            try await downloader.download(from: url, to: partial, resumeOffset: resumeOffset) { done, total, speed in
-                onProgress(XvcInstallProgress(
-                    stage: .downloading,
-                    completedBytes: done,
-                    totalBytes: total > 0 ? total : totalEstimate,
-                    bytesPerSecond: speed,
-                    source: source
-                ))
+            do {
+                try await downloader.download(from: url, to: partial, resumeOffset: resumeOffset) { done, total, speed in
+                    onProgress(XvcInstallProgress(
+                        stage: .downloading,
+                        completedBytes: done,
+                        totalBytes: total > 0 ? total : totalEstimate,
+                        bytesPerSecond: speed,
+                        source: source
+                    ))
+                }
+            } catch let error as URLError where error.code == .cancelled {
+                throw XvcInstallerError.cancelled
             }
             try Task.checkCancellation()
         }
 
         onProgress(XvcInstallProgress(stage: .extracting, completedBytes: totalEstimate, totalBytes: totalEstimate, source: source))
+        _ = try XvcStaging.partialSize(partial)
         if !alreadyVerifiedComplete {
             let actualSHA = try Self.sha256Hex(of: partial)
             guard actualSHA == expectedHash else {
@@ -453,6 +504,7 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
         else {
             throw XvcInstallerError.unsafeArchive("not_directory")
         }
+        try XvcStaging.checkDirectory(stagingRoot)
         let resolvedSource = Self.canonicalPathResolvingExistingAncestor(sourceDir)
         let resolvedStaging = Self.canonicalPathResolvingExistingAncestor(stagingRoot)
         let resolvedInstall = Self.canonicalPathResolvingExistingAncestor(installRoot)

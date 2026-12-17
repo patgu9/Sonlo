@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +80,11 @@ def validate_no_overlap(source: Path, destination: Path) -> None:
     """Reject equal or ancestor/descendant paths, including case-insensitive APFS aliases."""
     src_resolved = source.resolve()
     dst_resolved = destination.resolve()
-    if src_resolved == dst_resolved or src_resolved.is_relative_to(dst_resolved) or dst_resolved.is_relative_to(src_resolved):
+    if (
+        src_resolved == dst_resolved
+        or src_resolved.is_relative_to(dst_resolved)
+        or dst_resolved.is_relative_to(src_resolved)
+    ):
         raise ValueError(f"Output path ({dst_resolved}) must not overlap input path ({src_resolved}).")
 
     src_anc_inode, src_tail = _canonical_ancestor_and_tail(source)
@@ -241,17 +246,19 @@ def package_archive(runtime_dir: Path, archive_path: Path) -> str:
             finally:
                 raw_tar.unlink(missing_ok=True)
         else:
-            with tmp_path.open("wb") as raw_out:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=6, mtime=0) as gz:
-                    with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
-                        for item in sorted(runtime_dir.rglob("*")):
-                            if item.is_file():
-                                tar.add(
-                                    item,
-                                    arcname=item.relative_to(runtime_dir).as_posix(),
-                                    recursive=False,
-                                    filter=_normalize_tarinfo,
-                                )
+            with (
+                tmp_path.open("wb") as raw_out,
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=6, mtime=0) as gz,
+                tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar,
+            ):
+                for item in sorted(runtime_dir.rglob("*")):
+                    if item.is_file():
+                        tar.add(
+                            item,
+                            arcname=item.relative_to(runtime_dir).as_posix(),
+                            recursive=False,
+                            filter=_normalize_tarinfo,
+                        )
         digest = sha256_file(tmp_path)
         os.replace(tmp_path, resolved)
         return digest
@@ -345,10 +352,8 @@ def convert_from_checkpoints(
             if hasattr(child, "parametrizations") and "weight" in child.parametrizations:
                 torch.nn.utils.parametrize.remove_parametrizations(child, "weight")
             else:
-                try:
+                with suppress(ValueError):
                     torch.nn.utils.remove_weight_norm(child)
-                except ValueError:
-                    pass
 
     class PlainSnake1d(nn.Module):
         def __init__(self, alpha: nn.Parameter):
@@ -471,7 +476,9 @@ def convert_from_checkpoints(
             rotated = torch.stack((-pairs[..., 1], pairs[..., 0]), dim=-1).reshape(batch, frames, rot_dim)
             return torch.cat([x_rot * cos.unsqueeze(0) + rotated * sin.unsqueeze(0), x_unrot], dim=-1)
 
-        def forward(self, acoustic_latent: torch.Tensor, frame_cond: torch.Tensor, spk_cond: torch.Tensor) -> torch.Tensor:
+        def forward(
+            self, acoustic_latent: torch.Tensor, frame_cond: torch.Tensor, spk_cond: torch.Tensor
+        ) -> torch.Tensor:
             ie = self.orig.input_embed
             x = ie.linear_x(acoustic_latent.permute(0, 2, 1))
             x = ie.conv_pos_embed_x(x) + x

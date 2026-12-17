@@ -81,7 +81,7 @@ public enum SessionFailureMapper {
         case "buffer_overflow", "buffer_cap_exceeded", "playback_full":
             return "本次语音积压过多，请松开快捷键后分段说话。"
         case "sustained_overload":
-            return "音色转换持续过载，请降低设备负载或改用默认音色。"
+            return "这句话的音色转换过载，请分段重说或改用默认音色。"
         case "missing_api_key", "api_key_missing":
             return "缺少 Gemini API 密钥，请前往「设置」的「模型」页添加密钥。"
         case "invalid_api_key", "auth_failed", "unauthorized":

@@ -775,7 +775,8 @@ public final class AppModel: CustomDebugStringConvertible {
     private var interaction = UUID()
     private var writing = false
     var voiceChangesBlocked: Bool { hotkeyState != .released || sentHotkeyDown || isHotkeyHeld }
-    public var isXvcInstallerBusy: Bool { personalVoice.installerStatus.isRunning }
+    private var clearingXvcCache = false
+    public var isXvcInstallerBusy: Bool { clearingXvcCache || personalVoice.installerStatus.isRunning }
     public var xvcLifecycleBlocked: Bool {
         if case .extracting = personalVoice.step { return true }
         if case .capturing = personalVoice.step { return true }
@@ -2281,7 +2282,7 @@ extension AppModel {
                 self.personalVoice.runtime = status
                 self.personalVoice.runtimeFault = nil
                 self.personalVoice.installedDiskBytes = installer.installedDiskBytes()
-                self.personalVoice.cachedDownloadBytes = 0
+                self.personalVoice.cachedDownloadBytes = installer.cachedBytes()
                 self.personalVoice.installerStatus = .idle
                 if case .fault(let fault) = self.personalVoice.status, case .runtimeMissing = fault.kind {
                     self.restoreVoiceStatus()
@@ -2402,14 +2403,24 @@ extension AppModel {
 
     public func clearXvcInstallCache() async {
         guard !isXvcInstallerBusy else { return }
-        await xvcInstaller.clearCache()
-        personalVoice.cachedDownloadBytes = 0
+        clearingXvcCache = true
+        defer { clearingXvcCache = false }
+        do {
+            try await xvcInstaller.clearCache()
+            if appError == XvcInstallerError.ioFailed("remove_staging").chineseMessage {
+                appError = nil
+            }
+        } catch {
+            lastErrorMessage = error.chineseMessage
+        }
+        let cached = xvcInstaller.cachedBytes()
+        personalVoice.cachedDownloadBytes = cached
         if case .failed(let failure) = personalVoice.installerStatus {
             personalVoice.installerStatus = .failed(XvcInstallFailure(
                 stage: failure.stage,
                 code: failure.code,
                 message: failure.message,
-                cachedBytes: 0
+                cachedBytes: cached
             ))
         }
     }

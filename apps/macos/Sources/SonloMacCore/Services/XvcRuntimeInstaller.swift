@@ -393,8 +393,14 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
         return Self.directoryByteSize(at: installRoot)
     }
 
-    public func clearCache() {
-        try? FileManager.default.removeItem(at: stagingRoot)
+    public func clearCache() throws(XvcInstallerError) {
+        do {
+            try FileManager.default.removeItem(at: stagingRoot)
+        } catch CocoaError.fileNoSuchFile {
+            return
+        } catch {
+            throw .ioFailed("remove_staging")
+        }
     }
 
     public func installOnline(
@@ -483,7 +489,7 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
 
         onProgress(XvcInstallProgress(stage: .verifying, completedBytes: totalEstimate, totalBytes: totalEstimate, source: source))
         let status = try await verifyAndActivate(stagedDir: stagedDir)
-        clearCache()
+        try? clearCache()
         return status
     }
 

@@ -186,6 +186,37 @@ struct PersonalVoiceTests {
         #expect(engine.snapshotState().configs.last?.voice == nil)
     }
 
+    @Test func session_steadyOverload_limitsRecoveryToSplitRetryOrDefault() async throws {
+        defer { defaults.cleanup() }
+        let model = makeModel()
+        _ = await engine.voices.extract("fixture")
+        await model.refreshProfiles()
+        model.setVoice(GeminiVoice("Kore"))
+        model.selectPersonalVoice(profileID: id, version: 1)
+        model.setPersonalVoiceTier(.steady200)
+        model.startSession()
+        try await emit(.sessionReady(targetLang: "en", route: "", aecStatus: "", confirmed:
+            .init(pipeline: .livePrompt, modelID: "live", inputDevice: nil, monitorSpeakers: false,
+                  voice: nil, personalVoiceID: id, personalVoiceStepMs: 200)))
+        let before = engine.snapshotState()
+        let session = try #require(before.sessions.last)
+        let commands = session.commands()
+
+        try await emit(.voiceTurnFaulted(turnGen: 1, reason: "sustained_overload", activeTier: 200, recommendedTier: nil))
+
+        let fault = try #require(model.activePersonalVoiceSessionFault)
+        #expect(fault.kind == .turnOverload(activeTier: .steady200, recommendedTier: nil))
+        #expect(fault.message == "这句话的音色转换过载，请分段重说或改用默认音色。")
+        #expect(model.lastErrorMessage == fault.message)
+        #expect(!fault.offersSteadyTierSwitch && fault.offersDefaultVoiceFallback)
+        #expect(model.isSessionRunning && model.currentVoiceTitle?.contains("200") == true)
+        #expect(engine.snapshotState().configs == before.configs && session.commands() == commands)
+        #expect(model.selectedVoiceSource == .personal(profileID: id, version: 1))
+        #expect(model.geminiVoice == GeminiVoice("Kore"))
+        let saved = store.load()
+        #expect(saved.selectedVoiceSource == model.selectedVoiceSource && saved.personalVoiceTier == .steady200)
+    }
+
     @Test func liveProfileRemainsProtectedAfterIdleSelectionChange() async throws {
         defer { defaults.cleanup() }
         let model = makeModel()

@@ -119,7 +119,6 @@ pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
 pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ProfileError> {
     regular(path)?;
     let dir = path.parent().ok_or(ProfileError::InvalidId)?;
-    // All replacements run under the same index lock, including crash recovery.
     let tmp = dir.join(".profile-stage");
     if regular(&tmp)? {
         fs::remove_file(&tmp)?;
@@ -178,7 +177,6 @@ impl ProfileStore {
             for item in fs::read_dir(&self.root)? {
                 let name = item?.file_name();
                 let name = name.to_string_lossy();
-                // The first empty index may have been staged but never published.
                 if name == ".profile-stage" {
                     let stage = self.root.join(".profile-stage");
                     if regular(&stage)?

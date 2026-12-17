@@ -190,7 +190,6 @@ private enum XvcStaging {
         let dirFD = openat(rootFD, download.lastPathComponent, flags)
         guard dirFD >= 0 else { throw XvcInstallerError.unsafeArchive("unsafe_staging") }
         defer { close(dirFD) }
-        // Check the opened inode before truncation, even if the path changed during the request.
         let fd = openat(dirFD, file.lastPathComponent, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw XvcInstallerError.ioFailed("open_partial") }
         var info = stat()
@@ -337,7 +336,7 @@ private extension Duration {
 public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
     public nonisolated var debugDescription: String { "XvcRuntimeInstaller(<redacted>)" }
 
-    public static let requiredFreeDiskBytes: Int64 = 3_000_000_000 // 3.0 GB (F6-AC1 / F6-E1)
+    public static let requiredFreeDiskBytes: Int64 = 3_000_000_000
 
     public nonisolated let installRoot: URL
     public nonisolated let stagingRoot: URL
@@ -422,7 +421,6 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
 
         // If a complete archive is already cached (e.g. after a previous extraction/verification failure),
         // verify it directly instead of issuing an HTTP Range request starting at EOF (which yields HTTP 416).
-        // Propagate cancellation and read errors without deleting the cached archive.
         var alreadyVerifiedComplete = false
         if resumeOffset > 0 && totalEstimate > 0 && resumeOffset >= totalEstimate {
             let existingSHA: String
@@ -472,7 +470,6 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
         if !alreadyVerifiedComplete {
             let actualSHA = try Self.sha256Hex(of: partial)
             guard actualSHA == expectedHash else {
-                // Corrupt/tampered archive must be discarded so retries do not append to corrupt bytes.
                 try? FileManager.default.removeItem(at: partial)
                 throw XvcInstallerError.checksumMismatch
             }
@@ -497,7 +494,6 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
         onProgress(XvcInstallProgress(stage: .importing))
         try Task.checkCancellation()
 
-        // Reject symlink source root and any overlap with stagingRoot or installRoot BEFORE creating staging dir.
         let fm = FileManager.default
         guard let rootAttrs = try? fm.attributesOfItem(atPath: sourceDir.path),
               rootAttrs[.type] as? FileAttributeType == .typeDirectory
@@ -643,7 +639,6 @@ public actor XvcRuntimeInstaller: CustomDebugStringConvertible {
             "--no-same-owner", "--no-same-permissions",
             "-xf", archive.path, "-C", destination.path,
         ])
-        // Post-extraction audit: verify zero symlinks or special files inside destination.
         try auditRegularTree(at: destination)
     }
 

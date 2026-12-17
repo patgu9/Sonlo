@@ -356,7 +356,6 @@ struct PersonalVoiceLayoutTests {
         window.makeKeyAndOrderFront(nil)
         window.setContentSize(NSSize(width: 700, height: 460))
         await model.refreshProfiles()
-        // Trigger manual failed verification (sets runtimeFault only, status remains .selected)
         let path = await engine.voices.runtime.expectedDir
         model.personalVoice.runtimeFault = .init(
             code: "checksum_mismatch",

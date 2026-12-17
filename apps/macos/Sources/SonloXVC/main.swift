@@ -28,7 +28,6 @@ while i < args.count {
         adapterMode = args[i + 1]
         i += 2
     case "--model-dir" where i + 1 < args.count:
-        // Verified root is passed in both CLI args and LOAD_MODEL JSON payload.
         i += 2
     default:
         i += 1

@@ -137,7 +137,6 @@ struct XvcInstallerTests {
             mirrorURL: URL(string: "https://example.com/mirror.tar.gz")!
         )
 
-        // Intel Mac blocked upfront with zero bytes downloaded (F6-E2)
         let intelInstaller = XvcRuntimeInstaller(
             installRoot: tmp.appendingPathComponent("xvc"),
             artifact: artifact,
@@ -150,7 +149,6 @@ struct XvcInstallerTests {
         }
         #expect(await downloader.snapshot().urls.isEmpty)
 
-        // 2.9 GB rejected before downloading (F6-E1)
         let lowDiskInstaller = XvcRuntimeInstaller(
             installRoot: tmp.appendingPathComponent("xvc"),
             artifact: artifact,
@@ -163,7 +161,6 @@ struct XvcInstallerTests {
         }
         #expect(await downloader.snapshot().urls.isEmpty)
 
-        // 3.0 GB boundary passes preflight and begins download (F6-E1)
         let exactDiskInstaller = XvcRuntimeInstaller(
             installRoot: tmp.appendingPathComponent("xvc"),
             artifact: artifact,
@@ -171,7 +168,6 @@ struct XvcInstallerTests {
             downloader: downloader,
             verifyRuntime: { dir in PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: dir.path, modelVersion: "v1") }
         )
-        // Fails at checksum after downloading — proving preflight passed at exactly 3.0 GB
         await #expect(throws: XvcInstallerError.checksumMismatch) {
             _ = try await exactDiskInstaller.installOnline(source: .official) { _ in }
         }
@@ -212,7 +208,6 @@ struct XvcInstallerTests {
         #expect(FileManager.default.fileExists(atPath: installRoot.appendingPathComponent("xvc_main_fp16.mlmodelc/model.mil").path))
         #expect(!FileManager.default.fileExists(atPath: stagingRoot.path))
 
-        // 1-byte tampered archive must fail checksum and keep previously installed v1 intact (F6-E4)
         var tampered = archiveBytes
         tampered[tampered.count / 2] ^= 0xFF
         let badInstaller = XvcRuntimeInstaller(
@@ -247,7 +242,6 @@ struct XvcInstallerTests {
             mirrorURL: URL(string: "https://example.com/mirror.tar.gz")!
         )
 
-        // First attempt drops halfway
         let half = max(16, archiveBytes.count / 2)
         let dropping = MockXvcDownloader(payload: archiveBytes, failAfterBytes: half)
         let firstInstaller = XvcRuntimeInstaller(
@@ -262,7 +256,6 @@ struct XvcInstallerTests {
         let cached = firstInstaller.cachedBytes()
         #expect(cached == Int64(half))
 
-        // Retry with China mirror resumes from cached offset (F6-E5)
         let resuming = MockXvcDownloader(payload: archiveBytes)
         let retryInstaller = XvcRuntimeInstaller(
             installRoot: installRoot, stagingRoot: stagingRoot, artifact: artifact,
@@ -432,7 +425,6 @@ struct XvcInstallerTests {
         model.setVoice(kore)
         model.selectPersonalVoice(profileID: FakePersonalVoices.profile.id, version: 1)
 
-        // Active session blocks install & uninstall (F6-E8)
         model.startSession()
         #expect(model.xvcLifecycleBlocked)
         #expect(model.startXvcOnlineInstall() == nil)
@@ -441,13 +433,11 @@ struct XvcInstallerTests {
         #expect(FileManager.default.fileExists(atPath: installRoot.path))
         model.stopSession()
 
-        // PTT hold blocks install & uninstall (F6-E8)
         model.handleHotkeyPressed()
         #expect(model.xvcLifecycleBlocked)
         #expect(await !model.uninstallXvcRuntime())
         model.handleHotkeyReleased()
 
-        // Uninstall succeeds when idle: removes xvc/, preserves voice-profiles/, reverts personal voice to defaultVoice (F6-E7)
         let uninstalled = await model.uninstallXvcRuntime()
         #expect(uninstalled)
         #expect(!FileManager.default.fileExists(atPath: installRoot.path))
@@ -478,7 +468,6 @@ struct XvcInstallerTests {
         #expect(!model.isSessionRunning)
         #expect(engine.snapshotState().configs.isEmpty)
 
-        // Switching to default voice allows standard session even while installing (F6-AC7)
         model.selectDefaultVoice()
         model.startSession()
         #expect(model.isSessionRunning)
@@ -494,7 +483,6 @@ struct XvcInstallerTests {
         let tmp = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        // 1. All-zero checksum fails upfront with zero downloader calls
         let zeroArtifact = XvcArtifactDescriptor(
             version: "v2",
             archiveFileName: "bad.tar.gz",
@@ -519,7 +507,6 @@ struct XvcInstallerTests {
         }
         #expect(await spy.snapshot().urls.isEmpty)
 
-        // 2. Malicious tar with spaced traversal entry `../evil dir/payload.txt` is rejected before extraction
         let evilTar = tmp.appendingPathComponent("evil.tar.gz")
         let py = Process()
         py.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -582,7 +569,6 @@ struct XvcInstallerTests {
             mirrorURL: URL(string: "https://example.com/complete-mirror.tar.gz")!
         )
 
-        // Pre-populate 100% cached partial archive (e.g. after earlier extraction/verify failure)
         let downloader = MockXvcDownloader(payload: archiveBytes)
         let installer = XvcRuntimeInstaller(
             installRoot: installRoot,
@@ -596,7 +582,6 @@ struct XvcInstallerTests {
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         try archiveBytes.write(to: partial)
 
-        // Cancelling during complete-cache SHA-256 verification must preserve the complete cache (F6-AC3)
         let cancelledHashTask = Task {
             try await installer.installOnline(source: .official) { _ in }
         }
@@ -605,17 +590,13 @@ struct XvcInstallerTests {
             _ = try await cancelledHashTask.value
             Issue.record("Expected cancellation")
         } catch XvcInstallerError.cancelled, is CancellationError {
-            // expected
         }
         #expect(installer.cachedBytes() == Int64(archiveBytes.count))
 
         let status = try await installer.installOnline(source: .official) { _ in }
         #expect(status.ready)
-        // Must NOT call downloader with Range at EOF (which would produce HTTP 416)
         #expect(await downloader.snapshot().urls.isEmpty)
 
-        // Cancel slow install: exclusivity must remain active during `.cancelling` until cleanup completes,
-        // blocking overlapping retries until teardown finishes (F6-AC3, F6-AC7).
         let defaults = EphemeralUserDefaults()
         defer { defaults.cleanup() }
         let model = AppModel(
@@ -637,7 +618,7 @@ struct XvcInstallerTests {
             verifyRuntime: { dir in PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: dir.path, modelVersion: "v1") }
         )
         let firstTask = try #require(model.startXvcOnlineInstall())
-        try await Task.sleep(nanoseconds: 65_000_000) // allow at least one chunk write before cancelling
+        try await Task.sleep(nanoseconds: 65_000_000)
         model.cancelXvcInstallation()
         #expect(model.isXvcInstallerBusy)
         #expect(model.xvcLifecycleBlocked)
@@ -671,7 +652,6 @@ struct XvcInstallerTests {
             preflightChecker: FakePreflight(appleSilicon: true, freeBytes: 10_000_000_000),
             verifyRuntime: { dir in PersonalVoiceRuntimeStatus(ready: false, errorCode: "checksum_mismatch", expectedDir: dir.path, modelVersion: nil) }
         )
-        // Create real partial download cache on disk to verify cold-start cache discovery on appear (F6-AC3)
         let partial = installer.partialArchiveURL()
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(repeating: 0xAB, count: 4096).write(to: partial)
@@ -764,8 +744,6 @@ struct XvcInstallerTests {
             verifyRuntime: { dir in PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: dir.path, modelVersion: "v1") }
         )
 
-        // 1. Selecting parent directory containing `.xvc-staging` and `xvc/` is rejected before copying (F6-AC5),
-        //    including when staging/install directories do not yet exist under a symlinked parent.
         await #expect(throws: XvcInstallerError.unsafeArchive("overlapping_directory")) {
             _ = try await installer.importLocalDirectory(from: tmp) { _ in }
         }
@@ -786,7 +764,6 @@ struct XvcInstallerTests {
             _ = try await absentInstaller.importLocalDirectory(from: realParent) { _ in }
         }
 
-        // 2. Partial uninstall: installRoot removed, stagingRoot locked so its removal fails -> runtime cleared & selection reverted
         let lockedParent = tmp.appendingPathComponent("locked-staging")
         let lockedStaging = lockedParent.appendingPathComponent("stage")
         try FileManager.default.createDirectory(at: lockedStaging, withIntermediateDirectories: true)
@@ -809,7 +786,6 @@ struct XvcInstallerTests {
             stagingRoot: lockedStaging,
             preflightChecker: FakePreflight(appleSilicon: true, freeBytes: 10_000_000_000),
             onUninstallHook: {
-                // Deterministically press PTT right after `installRoot` is deleted and while uninstall is still in progress.
                 await MainActor.run { model.handleHotkeyPressed() }
             },
             verifyRuntime: { dir in PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: dir.path, modelVersion: "v1") }
@@ -817,7 +793,6 @@ struct XvcInstallerTests {
         model.personalVoice.runtime = PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: installRoot.path, modelVersion: "v1")
         model.selectPersonalVoice(profileID: FakePersonalVoices.profile.id, version: 1)
 
-        // Cancel during `.uninstalling` is a no-op and preserves exclusivity (F6-AC6/AC7)
         model.personalVoice.installerStatus = .running(XvcInstallProgress(stage: .uninstalling))
         model.cancelXvcInstallation()
         #expect(model.personalVoice.installerStatus == .running(XvcInstallProgress(stage: .uninstalling)))
@@ -831,7 +806,6 @@ struct XvcInstallerTests {
         #expect(model.personalVoice.runtime == nil)
         #expect(model.selectedVoiceSource == .defaultVoice)
 
-        // 3. Verification error codes produce distinct specific Chinese messages (F6-E6)
         let messages = Set([
             "runtime_unavailable", "invalid_manifest", "incompatible_runtime",
             "invalid_runtime_path", "invalid_interpreter", "size_mismatch", "checksum_mismatch",

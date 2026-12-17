@@ -2385,8 +2385,6 @@ extension AppModel {
               progress.stage.isCancellable,
               let task = xvcInstallTask
         else { return }
-        // Retain lifecycle exclusivity (`.cancelling`) until the cancelled task closes file handles
-        // and exits cleanly; never clear `xvcInstallTask` or `.running` prematurely.
         personalVoice.installerStatus = .running(XvcInstallProgress(
             stage: .cancelling,
             completedBytes: progress.completedBytes,
@@ -2448,7 +2446,6 @@ extension AppModel {
         personalVoice.runtimeFault = nil
         personalVoice.installedDiskBytes = nil
         if case .personal = selectedVoiceSource {
-            // Runtime directory is already removed; unconditionally clear personal selection even if PTT was pressed mid-uninstall.
             changeVoice(.defaultVoice)
         } else {
             restoreVoiceStatus()
@@ -2458,7 +2455,6 @@ extension AppModel {
     private func reconcilePartialUninstallFailure(code: String, message: String) {
         let installDirExists = FileManager.default.fileExists(atPath: xvcInstaller.installRoot.path)
         if !installDirExists {
-            // Runtime directory was removed even though cache cleanup failed: reconcile selection & runtime state.
             reconcileAfterRuntimeRemoval()
         } else {
             personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()

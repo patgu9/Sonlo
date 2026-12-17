@@ -168,7 +168,6 @@ struct SharedVoiceTests {
         #expect(reset.map(\.id) == [nil, aoede, kore, puck, zephyr])
         #expect(reset.map(\.selected) == [true, false, false, false, false])
 
-        // Case-insensitive search by name and style hint without reordering (F5-AC13, F5-E23)
         let byName = VoiceListOrdering.geminiRows(catalog: entries, selected: kore, query: "  KOR ")
         #expect(byName.map(\.id) == [kore])
         #expect(byName.map(\.selected) == [true])
@@ -261,19 +260,15 @@ struct SharedVoiceTests {
         model.selectedSection = .apiKey
         #expect(model.saveAPIKey("fixture"))
         model.selectedSection = .general
-        // First General editor load recovers from .needsSetup -> hits failure
         model.voicePage.loadCatalogIfNeeded(model)
         for _ in 0..<200 where model.voicePage.state == .loading { await Task.yield() }
         #expect(model.voicePage.state == .failed && attempts == 1)
-        // Second load recovers from .failed -> hits empty
         model.voicePage.loadCatalogIfNeeded(model)
         for _ in 0..<200 where model.voicePage.state == .loading { await Task.yield() }
         #expect(model.voicePage.state == .empty && attempts == 2)
-        // Third load recovers from .empty -> loads Kore
         model.voicePage.loadCatalogIfNeeded(model)
         for _ in 0..<200 where model.voicePage.state == .loading { await Task.yield() }
         #expect(model.voicePage.entries.map(\.voice.name) == ["Kore"] && attempts == 3)
-        // Already loaded -> deduplicated (no extra request)
         model.voicePage.loadCatalogIfNeeded(model)
         #expect(attempts == 3)
         model.voicePage.setWindowVisible(false, model: model)
@@ -302,12 +297,10 @@ struct SharedVoiceTests {
         for _ in 0..<200 where model.voicePage.state == .loading { await Task.yield() }
         try #require(model.voicePage.entries.map(\.voice) == [puck])
 
-        // Removed Gemini preset falls back to default voice in effective display (F5-AC8)
         model.setVoice(kore)
         #expect(model.effectiveVoiceName == "默认音色")
         #expect(model.effectiveVoiceSourceLabel == "默认")
 
-        // Personal voice named "Kore" vs Gemini preset "Puck" disambiguates source labels (F5-AC12)
         let personalID = FakePersonalVoices.profile.id
         let sameNameRow = NamedVoice(summary: FakePersonalVoices.profile, name: "Kore")
         model.personalVoice.snapshot = .init(revision: String(repeating: "a", count: 64), rows: [sameNameRow], canCreateKey: false)
@@ -318,7 +311,6 @@ struct SharedVoiceTests {
         #expect(model.effectiveVoiceSourceLabel == "个人音色")
         #expect(model.effectiveModelSummary.contains(TranslationModel.livePrompt.title))
 
-        // Pending meeting override overrides effective voice & model while keeping global selection intact (F5-AC8)
         #expect(model.saveMeetingPreference(bundleID: "us.zoom.xos", language: "ja", voice: puck))
         model.selectMeetingApps(["us.zoom.xos"])
         #expect(model.effectiveVoiceName == "Puck")
@@ -326,7 +318,6 @@ struct SharedVoiceTests {
         #expect(model.effectiveModelSummary == TranslationModel.liveTranslate.title)
         #expect(model.selectedVoiceSource == .personal(profileID: personalID, version: 1))
 
-        // Engine readiness badge and tier visibility stay unified across unchecked/preparing/ready/verificationFailed (F5-AC4, F5-AC7)
         #expect(model.xvcRuntimeDisplayState == .unchecked && !model.isPersonalVoiceEngineReadyForTier)
         model.personalVoice.status = .preparing(stepMs: 160)
         #expect(model.xvcRuntimeDisplayState == .unchecked && !model.isPersonalVoiceEngineReadyForTier)
@@ -339,7 +330,6 @@ struct SharedVoiceTests {
         )
         #expect(model.xvcRuntimeDisplayState == .verificationFailed && !model.isPersonalVoiceEngineReadyForTier)
 
-        // Active personal-voice session uses Gemini Live during preparing & running even when defaultModel is Live Translate (F5-AC8)
         model.selectMeetingApps([])
         model.personalVoice.runtimeFault = nil
         model.startSession()

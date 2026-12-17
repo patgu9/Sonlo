@@ -54,7 +54,6 @@ const MAGIC: &[u8; 4] = b"SVN1";
 const AAD: &[u8] = b"Sonlo/voice-profiles/namesSVN1";
 type Names = BTreeMap<String, Zeroizing<String>>;
 
-// Each authenticated entry has a fixed-width lowercase ID and a byte-counted UTF-8 value.
 fn seal(names: &Names, key: &ProfileKey) -> Result<Vec<u8>, ProfileError> {
     let mut plain = Zeroizing::new(Vec::new());
     for (id, value) in names {
@@ -362,7 +361,6 @@ impl ProfileStore {
         } else {
             None
         };
-        // An omitted row can be a lost index entry. Only the pending ID permits cleanup.
         let allowed = recovery.as_ref().map(|(name, _)| name.as_str());
         for entry in fs::read_dir(&self.root)? {
             let file = entry?.file_name();

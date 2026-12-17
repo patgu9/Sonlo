@@ -2683,7 +2683,6 @@ extension UILifecycleTests {
         try await click("下次使用 org.call")
         await layout(window) { measured.bounds["取消选择 org.call"] != nil }
         #expect(model.pendingMeetingAppID == "org.call")
-        // Verify Voice settings shows the one-time override in top card without Meeting Preferences editor and cancels it in-place (F5-E24)
         model.selectedSection = .voice
         await layout(window) { measured.bounds["取消本次偏好"] != nil && model.voicePage.entries.count == 1 }
         #expect(measured.bounds["会议偏好"] == nil)
@@ -2726,7 +2725,6 @@ extension UILifecycleTests {
             let frame = try #require(measured.bounds[name], "Missing control \(name)")
             try clickControl(in: window, frame: frame)
         }
-        // Switch to Gemini tab without changing saved global choice or checking X-VC runtime (F5-E22)
         try click("来源：Gemini 预设")
         await layout(window) { measured.bounds["Voicea"] != nil }
         #expect(model.selectedVoiceSource == .defaultVoice)
@@ -2750,7 +2748,6 @@ extension UILifecycleTests {
         await layout(window) { measured.bounds["停止试听 Zephyr"] != nil }
         #expect(preview.active?.name == "Zephyr")
         #expect(model.geminiVoice == nil && scroll.documentVisibleRect.minY == bottom)
-        // Selecting Zephyr checks it in place without scrolling to top or reordering (F5-E23)
         let zephyrBefore = try #require(measured.bounds["Zephyr"])
         try click("Zephyr")
         await layout(window) { model.geminiVoice?.name == "Zephyr" && preview.active == nil }
@@ -2758,7 +2755,6 @@ extension UILifecycleTests {
         #expect(abs(scroll.documentVisibleRect.minY - bottom) <= 1, "top \(top), current \(scroll.documentVisibleRect.minY), bottom \(bottom)")
         let zephyrAfter = try #require(measured.bounds["Zephyr"])
         #expect(abs(zephyrAfter.midY - zephyrBefore.midY) <= 2)
-        // Scroll back to top and switch to Personal tab without mutating selection or checking runtime (F5-E22)
         document.scroll(NSPoint(x: 0, y: top))
         await layout(window) { measured.bounds["来源：我的音色"].map(root.bounds.contains) == true }
         try click("来源：我的音色")
@@ -2768,7 +2764,6 @@ extension UILifecycleTests {
         #expect(await engine.voices.checks == 0)
         try click("来源：Gemini 预设")
         await layout(window) { measured.bounds["搜索 Gemini 预设"] != nil }
-        // Instant search, select filtered preset, no-match clear, and verify in-place selection (F5-E23)
         model.voicePage.searchQuery = "voiceb"
         await layout(window) { measured.bounds["Voiceb"] != nil && measured.bounds["Voicea"] == nil }
         try click("Voiceb")
@@ -2783,7 +2778,6 @@ extension UILifecycleTests {
         let voiceA = try #require(measured.bounds["Voicea"])
         let voiceB = try #require(measured.bounds["Voiceb"])
         #expect(voiceA.midY < voiceB.midY)
-        // Selecting default voice from Default tab
         try click("来源：默认音色")
         await layout(window) { measured.bounds["默认音色"] != nil }
         try click("默认音色")

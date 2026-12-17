@@ -718,13 +718,11 @@ fn manifest_coreml_v2_validates_models_and_rejects_tamper() {
     assert_eq!(models.main, Path::new("xvc_main_fp16.mlmodelc"));
     assert_eq!(models.speaker, Path::new("xvc_eres2net_fp16.mlmodelc"));
 
-    // Unlisted extra file inside bundle or root must be rejected
     let extra = dir.0.join("xvc_main_fp16.mlmodelc/unlisted.bin");
     fs::write(&extra, b"sneaky").expect("extra");
     assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Path)));
     fs::remove_file(&extra).expect("cleanup");
 
-    // 1-byte tamper triggers Checksum error
     let target = dir.0.join("xvc_main_fp16.mlmodelc/model.mil");
     fs::write(&target, b"main-miX").expect("tamper");
     assert!(matches!(
@@ -732,18 +730,15 @@ fn manifest_coreml_v2_validates_models_and_rejects_tamper() {
         Err(SetupError::Checksum)
     ));
 
-    // Size mismatch triggers Size error
     fs::write(&target, b"short").expect("size");
     assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Size)));
 
-    // Symlink inside bundle triggers Path error
     fs::remove_file(&target).expect("rm");
     symlink("/etc/passwd", &target).expect("symlink");
     assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Path)));
     fs::remove_file(&target).expect("rm");
     fs::write(&target, b"main-mil").expect("restore");
 
-    // Wrong runtime_kind rejected as Incompatible
     let manifest_path = dir.0.join("manifest.json");
     let mut bad: Value =
         serde_json::from_slice(&fs::read(&manifest_path).expect("read")).expect("json");
@@ -814,7 +809,6 @@ fn manifest_rejects_symlink_root_and_classifies_missing_weight_as_damaged() {
         Err(SetupError::Path)
     ));
 
-    // Symlink runtime root (including trailing `/` and `/.`) must be rejected before canonicalization
     let parent = CoreMlRuntimeDir::new();
     let link_root = parent.0.join("xvc-link");
     symlink(&dir.0, &link_root).expect("symlink root");
@@ -833,12 +827,10 @@ fn manifest_rejects_symlink_root_and_classifies_missing_weight_as_damaged() {
         Err(SetupError::Path)
     ));
 
-    // Missing listed weight file is classified as Path (damaged), not Io (absent)
     let weight = dir.0.join("xvc_main_fp16.mlmodelc/model.mil");
     fs::remove_file(&weight).expect("remove weight");
     assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Path)));
 
-    // Missing manifest.json inside non-empty runtime dir is classified as Manifest (damaged)
     fs::remove_file(dir.0.join("manifest.json")).expect("remove manifest");
     assert!(matches!(
         verify_runtime_dir(&dir.0),

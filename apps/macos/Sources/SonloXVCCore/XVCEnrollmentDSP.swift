@@ -104,8 +104,8 @@ public struct XVCFeatureBlob: Equatable, Sendable {
 
         var spkData: Data?
         var melData: Data?
-        let spkExpectedBytes = speakerDim * 4 // 768
-        let melRowBytes = melBins * 4 // 512
+        let spkExpectedBytes = speakerDim * 4
+        let melRowBytes = melBins * 4
 
         var cdCursor = cdOffset
         for _ in 0..<entryCount {
@@ -284,8 +284,8 @@ public enum XVCEnrollmentDSP {
 
     public static func computeKaldiFBank80(pcm16k: [Float]) -> (frames: Int, data: [Float]) {
         let sampleRate = 16000.0
-        let frameLen = 400 // 25 ms
-        let frameShift = 160 // 10 ms
+        let frameLen = 400
+        let frameShift = 160
         let nFFT = 512
         let nBins = nFFT / 2 + 1
         let nMels = 80
@@ -359,7 +359,6 @@ public enum XVCEnrollmentDSP {
             }
         }
 
-        // Per-utterance cepstral mean normalization (CMN)
         for m in 0..<nMels {
             var sum: Float = 0
             for t in 0..<numFrames { sum += out[t * nMels + m] }

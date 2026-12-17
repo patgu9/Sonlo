@@ -3,7 +3,7 @@ import Foundation
 public enum XVCDSPConstants {
     public static let windowSamples = 3840
     public static let historySamples = 6400
-    public static let totalWindowSamples = historySamples + windowSamples // 10240 (640 ms @ 16 kHz)
+    public static let totalWindowSamples = historySamples + windowSamples
     public static let overlapSamples = 320
     public static let firstWindow24k = 5760
 }
@@ -57,12 +57,10 @@ public final class XVCResampler {
         for i in 0..<length {
             let n = Double(i - halfTaps)
             let sinc = n == 0 ? 2.0 * cutoff : sin(2.0 * .pi * cutoff * n) / (.pi * n)
-            // Blackman window for > 70 dB stopband attenuation
             let ratio = Double(i) / Double(length - 1)
             let w = 0.42 - 0.5 * cos(2.0 * .pi * ratio) + 0.08 * cos(4.0 * .pi * ratio)
             coeffs[i] = sinc * w
         }
-        // Normalize every polyphase sub-filter individually so DC gain is exact 1.0 on all phases.
         for phase in 0..<upFactor {
             var phaseSum = 0.0
             var k = phase
@@ -87,7 +85,7 @@ public final class XVCResampler {
             for s in input { history.append(Double(s)) }
             totalIn += input.count
         }
-        let span = kernel.count - 1 // 2 * halfTaps
+        let span = kernel.count - 1
         let targetTotal = last
             ? (totalIn * upFactor + downFactor / 2) / downFactor
             : Int.max
@@ -101,7 +99,7 @@ public final class XVCResampler {
 
         while outIndex < targetTotal {
             let u = outIndex * downFactor
-            let nMax = u / upFactor // u >= 0, exact floor division
+            let nMax = u / upFactor
             if !last && nMax >= totalIn {
                 break
             }

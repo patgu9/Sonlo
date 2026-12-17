@@ -68,7 +68,7 @@ else
   echo "[lint]   note: shellcheck not found; ran bash -n syntax checks only."
 fi
 
-PYTHON_FILES=("tests/generate-tts-fixtures.py" "scripts/check-architecture.py" "workers/xvc" "tests/xvc" "tests/fixtures/personal-voice")
+PYTHON_FILES=("tests/generate-tts-fixtures.py" "scripts/check-architecture.py" "scripts/xvc-coreml-export" "workers/xvc" "tests/xvc" "tests/fixtures/personal-voice")
 if command -v ruff >/dev/null 2>&1; then
   if [[ "${FIX_MODE}" == "true" ]]; then
     ruff check --fix "${PYTHON_FILES[@]}"

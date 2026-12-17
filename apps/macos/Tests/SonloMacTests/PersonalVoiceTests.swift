@@ -6,11 +6,13 @@ import Testing
 @MainActor
 final class PreviewOutput: AudioOutputRouteChecking, AudioSamplePlaying {
     var playing = false
+    private(set) var playCount = 0
     func verifiedPhysicalOutputDevice() -> AudioOutputDeviceInfo? {
         .init(deviceID: 1, uid: "usb", name: "Headphones", transportType: kAudioDeviceTransportTypeUSB)
     }
     func observe(_ handler: @escaping @MainActor @Sendable () -> Void) throws -> () -> Void { {} }
     func play(_ data: Data, deviceID: UInt32, completion: @escaping @MainActor @Sendable () -> Void) throws {
+        playCount += 1
         playing = true
     }
     func stop() { playing = false }
@@ -567,6 +569,69 @@ extension PersonalVoiceTests {
         model.togglePersonalVoicePreview(.original(.en))
         #expect(output.playing)
         model.stopAllVoicePreviews()
+    }
+
+    @MainActor
+    private final class PendingPreview {
+        var continuation: CheckedContinuation<URL, Never>?
+
+        func render() async -> URL {
+            await withCheckedContinuation { continuation = $0 }
+        }
+    }
+
+    /// [TC-MAC-737]
+    @Test(arguments: [true, false], [true, false])
+    func preview_lifecycleIntervenes_stopsAndDiscardsLateAudio(converted: Bool, uninstall: Bool) async throws {
+        defer { defaults.cleanup(); try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(offline: true)
+        model.xvcInstaller = XvcRuntimeInstaller(
+            installRoot: root.appendingPathComponent("xvc"), stagingRoot: root.appendingPathComponent("stage"),
+            verifyRuntime: { _ in throw CancellationError() })
+        let output = PreviewOutput()
+        let player = PhysicalPreviewPlayer(routeChecker: output, player: output)
+        model.personalVoicePlayer = player
+        defer { player.stop() }
+        let directory = root.appendingPathComponent("tasks/test")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("preview.wav")
+        let pending = PendingPreview()
+        if converted {
+            try Data([1]).write(to: file)
+            model.personalVoice.preview = .converted(profileID: id, sample: .en)
+            player.playConverted(isSessionRunning: false, isPTTPressed: false) { await pending.render() }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while pending.continuation == nil && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(pending.continuation != nil)
+        } else {
+            let sample = PersonalVoicePreviewSample.en
+            try Data([1]).write(to: root.appendingPathComponent(sample.rawValue + ".wav"))
+            model.togglePersonalVoicePreview(.original(sample), sampleDirectory: { root })
+        }
+        #expect(player.active && model.personalVoice.preview != nil)
+        #expect(output.playing == !converted)
+        let operation: Task<Void, Never>?
+        if uninstall {
+            let removed = await model.uninstallXvcRuntime()
+            #expect(removed)
+            operation = nil
+        } else {
+            operation = model.importXvcLocalDirectory(root.appendingPathComponent("missing"))
+            #expect(operation != nil)
+        }
+        #expect(!output.playing && !player.active && model.personalVoice.preview == nil)
+        await operation?.value
+        if converted {
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            pending.continuation?.resume(returning: file)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while FileManager.default.fileExists(atPath: file.path) && ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            #expect(!FileManager.default.fileExists(atPath: directory.path))
+        }
+        #expect(output.playCount == (converted ? 0 : 1))
+        #expect(!output.playing && !player.active && model.personalVoice.preview == nil)
     }
 
     /// [TC-MAC-735]

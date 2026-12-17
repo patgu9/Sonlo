@@ -63,6 +63,7 @@ public protocol EngineSessionHandling: AnyObject, Sendable {
 }
 
 public protocol EngineClientControlling: Sendable {
+    func personalQuery(_ command: EngineCommand) async throws -> EngineIncomingMessage
     func listPersonalVoices(profileDir: String?) async throws -> [PersonalVoiceProfileSummary]
     func checkPersonalVoiceRuntime(runtimeDir: String?) async throws -> PersonalVoiceRuntimeStatus
     func deletePersonalVoice(profileID: String, profileDir: String?) async throws
@@ -75,6 +76,9 @@ public protocol EngineClientControlling: Sendable {
 }
 
 public extension EngineClientControlling {
+    func personalQuery(_ command: EngineCommand) async throws -> EngineIncomingMessage {
+        throw EngineTransportError.personalVoiceFailed(code: "engine_incompatible")
+    }
     func listPersonalVoices(profileDir: String?) async throws -> [PersonalVoiceProfileSummary] {
         throw EngineTransportError.personalVoiceFailed(code: "engine_incompatible")
     }
@@ -335,7 +339,7 @@ private final class ProcessEngineSessionHandle: EngineSessionHandling, @unchecke
                         closeStdin()
                         retainForShutdown(timeout: 1)
                     }
-                case .devices, .failure, .personalVoices, .personalVoiceRuntime, .accepted, .ok:
+                case .devices, .failure, .catalog, .personalVoices, .personalVoiceRuntime, .accepted, .ok:
                     finish(message)
                 }
             }
@@ -599,7 +603,7 @@ public final class ProcessEngineClient: EngineClientControlling, EngineShutdownH
         return snapshot
     }
 
-    private func personalQuery(_ command: EngineCommand) async throws -> EngineIncomingMessage {
+    public func personalQuery(_ command: EngineCommand) async throws -> EngineIncomingMessage {
         try Task.checkCancellation()
         let handle = try launch(command) { _, _ in }
         return try await handle.query(deadline: .now + .seconds(command.voiceTaskID == nil ? 14 : 49))

@@ -2294,7 +2294,7 @@ extension UILifecycleTests {
         #expect(page.state == .empty && requests == 2)
         page.retry(model)
         let puck = try #require(GeminiVoice("Puck"))
-        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "")])
+        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "明快活泼")])
         await waitForCondition { page.state == loaded }
         #expect(page.state == loaded && requests == 3)
         model.setVoice(puck)
@@ -2408,7 +2408,7 @@ extension UILifecycleTests {
         try #require(pending.count == 3)
         pending.removeLast().resume(returning: Data(#"{"voices":[{"type":"prebuilt","id":"puck","display_name":"Puck"}]}"#.utf8))
         let puck = try #require(GeminiVoice("Puck"))
-        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "")])
+        let loaded = VoicePageState.State.loaded([VoiceEntry(voice: puck, hint: "明快活泼")])
         await waitForCondition { page.state == loaded }
         pending.removeFirst().resume(returning: Data("{}".utf8))
         pending.removeFirst().resume(throwing: URLError(.cancelled))
@@ -2571,7 +2571,7 @@ extension UILifecycleTests {
     @MainActor private static var clickNumber = 0
 
     @MainActor
-    private func clickControl(in window: NSWindow, frame: NSRect) throws {
+    func clickControl(in window: NSWindow, frame: NSRect) throws {
         let root = try #require(window.contentView)
         let point = NSPoint(x: frame.midX, y: root.bounds.height - frame.midY)
         try #require(root.bounds.contains(point))
@@ -2648,31 +2648,55 @@ extension UILifecycleTests {
     @Test func MeetingPreferenceEntryAtMinimumWidth() async throws {
         let (model, suite, engine, _, _) = makeIsolatedModel()
         defer { suite.cleanup() }
-        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in Data(#"{"voices":[]}"#.utf8) })
+        let koreCatalog = Data(#"{"voices":[{"type":"prebuilt","id":"kore","display_name":"Kore","gender":"female","pitch":"medium"}]}"#.utf8)
+        model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in koreCatalog })
         model.saveMeetingPreference(bundleID: "org.call", language: "ja", voice: GeminiVoice("Kore"))
         let controller = SettingsWindowController(model: model, activateApplication: {})
-        let window = controller.openSettings(section: .voice)
+        let window = controller.openSettings(section: .general)
         defer { window.close() }
         let measured = try ControlFrames(window)
         window.setContentSize(NSSize(width: 700, height: 460))
         await layout(window) { measured.bounds["会议偏好"] != nil }
         let root = try #require(window.contentView)
-        func click(_ name: String) throws {
-            let frame = try #require(measured.bounds[name])
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = scrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+        func click(_ name: String) async throws {
+            var frame = try #require(measured.bounds[name], "Missing control \(name)")
+            if !root.bounds.contains(frame), let scroll = scrollView(in: root), let document = scroll.documentView {
+                let targetY = max(0, min(document.bounds.height - scroll.documentVisibleRect.height,
+                                         scroll.documentVisibleRect.minY + (frame.maxY > root.bounds.maxY ? frame.maxY - root.bounds.maxY + 24 : 120)))
+                document.scroll(NSPoint(x: 0, y: targetY))
+                await layout(window)
+                frame = try #require(measured.bounds[name], "Missing control \(name)")
+            }
             #expect(root.bounds.contains(frame) && frame.width > 0)
             try clickControl(in: window, frame: frame)
         }
-        try click("会议偏好")
+        try await click("会议偏好")
         await layout(window) { measured.bounds["下次使用 org.call"] != nil }
         #expect(window.minSize == NSSize(width: 700, height: 460))
-        try click("下次使用 org.call")
+        try await click("下次使用 org.call")
         await layout(window) { measured.bounds["取消选择 org.call"] != nil }
         #expect(model.pendingMeetingAppID == "org.call")
-        try click("取消选择 org.call")
+        model.selectedSection = .voice
+        await layout(window) { measured.bounds["取消本次偏好"] != nil && model.voicePage.entries.count == 1 }
+        #expect(measured.bounds["会议偏好"] == nil)
+        #expect(model.effectiveVoiceName == "Kore" && model.effectiveVoiceSourceLabel == "Gemini 预设")
+        try await click("取消本次偏好")
+        await layout(window) { model.pendingMeetingAppID == nil && measured.bounds["取消本次偏好"] == nil }
+        #expect(model.pendingMeetingAppID == nil)
+        #expect(model.effectiveVoiceName == "默认音色")
+        model.selectedSection = .general
+        await layout(window) { measured.bounds["会议偏好"] != nil }
+        try await click("会议偏好")
         await layout(window) { measured.bounds["下次使用 org.call"] != nil && measured.bounds["编辑 org.call"] != nil }
         try #require(measured.bounds["下次使用 org.call"] != nil)
-        #expect(model.pendingMeetingAppID == nil)
-        try click("编辑 org.call")
+        try await click("编辑 org.call")
         await layout(window) { measured.bounds["保存会议偏好"] != nil }
         #expect(measured.bounds["保存会议偏好"] != nil)
         #expect(engine.snapshotState().configs.isEmpty && model.geminiVoice == nil)
@@ -2680,11 +2704,13 @@ extension UILifecycleTests {
 
     @MainActor
     @Test func sharedVoiceScrollChangesOnlyOnSelection() async throws {
-        let (model, suite, _, _, _) = makeIsolatedModel()
+        let (model, suite, engine, _, _) = makeIsolatedModel()
         defer { suite.cleanup() }
         let names = (97...116).map { "Voice" + String(UnicodeScalar($0)!) } + ["Zephyr"]
         let data = try JSONSerialization.data(withJSONObject: ["voices": names.map {
-            ["type": "prebuilt", "id": $0.lowercased(), "display_name": $0]
+            ["type": "prebuilt", "id": $0.lowercased(), "display_name": $0,
+             "gender": $0 == "Zephyr" ? "female" : "male",
+             "pitch": $0 == "Zephyr" ? "low" : "medium"]
         }])
         let preview = VoicePreviewController(request: { _ in Data() }, play: { _, _ in {} })
         model.voicePage = VoicePageState(catalog: GeminiVoiceCatalog { _ in data }, preview: preview)
@@ -2694,6 +2720,15 @@ extension UILifecycleTests {
         let measured = try ControlFrames(window)
         window.setContentSize(NSSize(width: 700, height: 460))
         await layout(window) { model.voicePage.entries.count == names.count }
+        #expect(model.voicePage.selectedTab == .defaultVoice)
+        func click(_ name: String) throws {
+            let frame = try #require(measured.bounds[name], "Missing control \(name)")
+            try clickControl(in: window, frame: frame)
+        }
+        try click("来源：Gemini 预设")
+        await layout(window) { measured.bounds["Voicea"] != nil }
+        #expect(model.selectedVoiceSource == .defaultVoice)
+        #expect(await engine.voices.checks == 0)
         func scrollView(in view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView { return scroll }
             for child in view.subviews {
@@ -2709,28 +2744,44 @@ extension UILifecycleTests {
         await layout(window)
         let bottom = scroll.documentVisibleRect.minY
         try #require(bottom > top)
-        func click(_ name: String) throws {
-            let frame = try #require(measured.bounds[name])
-            try clickControl(in: window, frame: frame)
-        }
         try click("试听 Zephyr")
         await layout(window) { measured.bounds["停止试听 Zephyr"] != nil }
         #expect(preview.active?.name == "Zephyr")
         #expect(model.geminiVoice == nil && scroll.documentVisibleRect.minY == bottom)
+        let zephyrBefore = try #require(measured.bounds["Zephyr"])
         try click("Zephyr")
-        await layout(window) {
-            guard let selected = measured.bounds["Zephyr"], let next = measured.bounds["Voicea"] else { return false }
-            return abs(scroll.documentVisibleRect.minY - top) <= 1 && selected.midY < next.midY
-        }
+        await layout(window) { model.geminiVoice?.name == "Zephyr" && preview.active == nil }
         #expect(preview.active == nil && model.geminiVoice?.name == "Zephyr")
-        #expect(abs(scroll.documentVisibleRect.minY - top) <= 1, "top \(top), current \(scroll.documentVisibleRect.minY), bottom \(bottom)")
-        let first = try #require(measured.bounds["默认音色"])
-        let second = try #require(measured.bounds["Zephyr"])
-        let third = try #require(measured.bounds["Voicea"])
-        #expect(first.midY < second.midY && second.midY < third.midY)
+        #expect(abs(scroll.documentVisibleRect.minY - bottom) <= 1, "top \(top), current \(scroll.documentVisibleRect.minY), bottom \(bottom)")
+        let zephyrAfter = try #require(measured.bounds["Zephyr"])
+        #expect(abs(zephyrAfter.midY - zephyrBefore.midY) <= 2)
+        document.scroll(NSPoint(x: 0, y: top))
+        await layout(window) { measured.bounds["来源：我的音色"].map(root.bounds.contains) == true }
+        try click("来源：我的音色")
+        await layout(window) { measured.bounds["录制我的音色"] != nil }
+        #expect(model.selectedVoiceSource == .gemini(try #require(GeminiVoice("Zephyr"))))
+        #expect(model.effectiveVoiceName == "Zephyr" && model.effectiveVoiceSourceLabel == "Gemini 预设")
+        #expect(await engine.voices.checks == 0)
+        try click("来源：Gemini 预设")
+        await layout(window) { measured.bounds["搜索 Gemini 预设"] != nil }
+        model.voicePage.searchQuery = "voiceb"
+        await layout(window) { measured.bounds["Voiceb"] != nil && measured.bounds["Voicea"] == nil }
+        try click("Voiceb")
+        await layout(window) { model.geminiVoice?.name == "Voiceb" }
+        #expect(model.effectiveVoiceName == "Voiceb")
+        model.voicePage.searchQuery = "no-match-xyz"
+        await layout(window) { measured.bounds["清空搜索"] != nil }
+        #expect(measured.bounds["Voiceb"] == nil)
+        try click("清空搜索")
+        await layout(window) { model.voicePage.searchQuery.isEmpty && measured.bounds["Voicea"] != nil && measured.bounds["Voiceb"] != nil }
+        #expect(model.voicePage.searchQuery.isEmpty)
+        let voiceA = try #require(measured.bounds["Voicea"])
+        let voiceB = try #require(measured.bounds["Voiceb"])
+        #expect(voiceA.midY < voiceB.midY)
+        try click("来源：默认音色")
+        await layout(window) { measured.bounds["默认音色"] != nil }
         try click("默认音色")
-        await layout(window) { measured.bounds["Voicea"]?.midY == second.midY }
+        await layout(window) { model.selectedVoiceSource == .defaultVoice }
         #expect(model.geminiVoice == nil)
-        #expect(try #require(measured.bounds["Voicea"]).midY == second.midY)
     }
 }

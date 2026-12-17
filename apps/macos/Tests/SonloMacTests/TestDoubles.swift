@@ -198,13 +198,16 @@ final class FakeEngineSessionHandle: EngineSessionHandling, @unchecked Sendable 
 final class FakeEngineClient: EngineClientControlling, @unchecked Sendable {
     private let lock = NSLock()
     let voices = FakePersonalVoices()
+    func personalQuery(_ command: EngineCommand) async throws -> EngineIncomingMessage {
+        try await voices.query(command)
+    }
 
     func listPersonalVoices(profileDir: String?) async throws -> [PersonalVoiceProfileSummary] {
         await voices.profiles
     }
 
     func checkPersonalVoiceRuntime(runtimeDir: String?) async throws -> PersonalVoiceRuntimeStatus {
-        await voices.runtime
+        await voices.check()
     }
 
     func deletePersonalVoice(profileID: String, profileDir: String?) async throws {
@@ -377,6 +380,44 @@ actor FakePersonalVoices {
     static let profile = PersonalVoiceProfileSummary(id: String(repeating: "a", count: 32),
                                                       formatVersion: 1, createdAtUnix: 1)
     var profiles: [PersonalVoiceProfileSummary] = []
+    private var pages: [VoiceCatalogPage] = []
+    func enqueue(_ pages: [VoiceCatalogPage]) { self.pages = pages }
+    var checks = 0
+    private var pauseCheck = false
+    private var pendingCheck: CheckedContinuation<Void, Never>?
+    var checking: Bool { pendingCheck != nil }
+    func holdCheck() { pauseCheck = true }
+    func releaseCheck() {
+        pauseCheck = false
+        pendingCheck?.resume()
+        pendingCheck = nil
+    }
+    func check() async -> PersonalVoiceRuntimeStatus {
+        checks += 1
+        if pauseCheck { await withCheckedContinuation { pendingCheck = $0 } }
+        return runtime
+    }
+    var name = "我的音色 1"
+    var generation = 1
+    func externalRename() { generation += 1; name = "外部修改" }
+    func query(_ command: EngineCommand) throws -> EngineIncomingMessage {
+        let revision = String(repeating: "a", count: 63) + String(generation)
+        switch command {
+        case .catalog:
+            if !pages.isEmpty { return .catalog(pages.removeFirst()) }
+            return .catalog(.init(revision: revision, rows: profiles.map { NamedVoice(summary: $0, name: name) },
+                                  next_cursor: nil, can_create_key: nil))
+        case let .renameVoice(_, _, _, expected, new):
+            guard expected == revision else { throw EngineTransportError.personalVoiceFailed(code: "catalog_changed") }
+            name = new
+        case let .deleteNamed(_, _, id, expected):
+            guard expected == revision else { throw EngineTransportError.personalVoiceFailed(code: "catalog_changed") }
+            delete(id)
+        default: throw EngineTransportError.unexpectedEOF
+        }
+        generation += 1
+        return .ok
+    }
     var ready = true
     var runtime: PersonalVoiceRuntimeStatus {
         .init(ready: ready, errorCode: ready ? nil : "invalid_manifest",

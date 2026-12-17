@@ -13,9 +13,17 @@ let package = Package(
             name: "SonloMacCore",
             targets: ["SonloMacCore"]
         ),
+        .library(
+            name: "SonloXVCCore",
+            targets: ["SonloXVCCore"]
+        ),
         .executable(
             name: "Sonlo",
             targets: ["Sonlo"]
+        ),
+        .executable(
+            name: "sonlo-xvc",
+            targets: ["SonloXVC"]
         ),
     ],
     targets: [
@@ -31,14 +39,27 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
             ]
         ),
+        .target(
+            name: "SonloXVCCore",
+            path: "Sources/SonloXVCCore",
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                .linkedFramework("CoreML"),
+            ]
+        ),
         .executableTarget(
             name: "Sonlo",
             dependencies: ["SonloMacCore"],
             path: "Sources/Sonlo"
         ),
+        .executableTarget(
+            name: "SonloXVC",
+            dependencies: ["SonloXVCCore"],
+            path: "Sources/SonloXVC"
+        ),
         .testTarget(
             name: "SonloMacTests",
-            dependencies: ["SonloMacCore"],
+            dependencies: ["SonloMacCore", "SonloXVCCore"],
             path: "Tests/SonloMacTests"
         ),
     ]

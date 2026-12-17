@@ -39,7 +39,7 @@ impl ProfileKey {
         key.0.copy_from_slice(&bytes);
         Ok(key)
     }
-    fn cipher(&self) -> XChaCha20Poly1305 {
+    pub(super) fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&*self.0).into())
     }
 }

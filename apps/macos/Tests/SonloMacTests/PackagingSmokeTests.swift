@@ -58,9 +58,9 @@ struct PackagingSmokeTests {
         }
         try expectRequest(["id": 1, "req": ["cmd": "hello", "version": 1]])
         #if LEGACY
-        print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices"]}}}"#)
-        #else
         print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","personal_voice"]}}}"#)
+        #else
+        print(#"{"id":1,"reply":{"hello":{"version":1,"capabilities":["devices","personal_voice","personal_voice_names_v1"]}}}"#)
         #endif
         fflush(stdout)
         try expectRequest(["id": 2, "req": ["cmd": "devices"]])
@@ -103,6 +103,7 @@ struct PackagingSmokeTests {
         manifestData: Data?,
         helper: Data,
         missingSample: String? = nil, forbidden: String? = nil,
+        includeXVCHelper: Bool = true,
         tamperBundleAfterSigning: Bool = false
     ) throws -> URL {
         let fm = FileManager.default
@@ -122,6 +123,15 @@ struct PackagingSmokeTests {
         try helper.write(to: helperURL)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
 
+        var signTargets = [helperURL.path]
+        if includeXVCHelper {
+            let xvcHelperURL = macOSDir.appendingPathComponent("sonlo-xvc")
+            try fm.copyItem(at: URL(fileURLWithPath: "/bin/echo"), to: xvcHelperURL)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: xvcHelperURL.path)
+            signTargets.append(xvcHelperURL.path)
+        }
+        signTargets.append(appExecURL.path)
+
         let samples = resourcesDir.appendingPathComponent("voice-samples")
         try fm.createDirectory(at: samples, withIntermediateDirectories: true)
         for name in ["en.wav", "ja.wav", "zh.wav"] where name != missingSample {
@@ -135,7 +145,7 @@ struct PackagingSmokeTests {
             try manifestData.write(to: manifestDestURL)
         }
 
-        for target in [helperURL.path, appExecURL.path] {
+        for target in signTargets {
             let result = try Self.runProcess("/usr/bin/codesign", arguments: ["--force", "--sign", "-", target])
             #expect(result.status == 0, "codesign failed on \(target): \(result.stderr)")
         }
@@ -153,7 +163,7 @@ struct PackagingSmokeTests {
         try Self.runProcess("/usr/bin/env", arguments: ["bash", Self.buildScriptURL.path, "--smoke-only", bundleURL.path])
     }
 
-    @Test(arguments: ["en.wav", "ja.wav", "zh.wav", "legacy", "model.safetensors", "worker.py", "recording.wav", "python3"])
+    @Test(arguments: ["en.wav", "ja.wav", "zh.wav", "legacy", "missing_xvc_helper", ".intent", ".profile-stage", "names.svpn", "names.initialized", "voice-profiles", "model.safetensors", "worker.py", "recording.wav", "python3", "xvc.mlmodelc", "xvc.mlpackage"])
     func smokeRejectsMissingSamplesLegacyEngineAndPrivateAssets(_ defect: String) throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -161,7 +171,9 @@ struct PackagingSmokeTests {
         let missing = ["en.wav", "ja.wav", "zh.wav"].contains(defect)
         let bundle = try makeSignedBundle(in: dir, manifestData: Data(contentsOf: Self.manifestSourceURL),
             helper: (defect == "legacy" ? Self.legacyHelper : Self.validHelper).get(),
-            missingSample: missing ? defect : nil, forbidden: missing || defect == "legacy" ? nil : defect)
+            missingSample: missing ? defect : nil,
+            forbidden: missing || defect == "legacy" || defect == "missing_xvc_helper" ? nil : defect,
+            includeXVCHelper: defect != "missing_xvc_helper")
         let result = try runSmokeCheck(bundleURL: bundle)
         #expect(result.status != 0)
     }

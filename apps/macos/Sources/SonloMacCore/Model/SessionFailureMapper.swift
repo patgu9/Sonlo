@@ -26,8 +26,34 @@ public enum SessionFailureMapper {
             return "检测到多人声音重叠，请仅保留单人语音重新录制。"
         case "no_clean_segment":
             return "未能提取到连续 10 秒清晰片段，请在安静环境中重新录制。"
-        case _ where voiceRuntimeCodes.contains(code):
-            return "本地 X-VC 运行时未就绪或校验未通过，请检查本地安装目录后重试，或改用默认音色。"
+        case "runtime_unavailable":
+            return "尚未安装本地 X-VC 运行时目录，请一键安装、导入本地目录，或改用默认音色。"
+        case "invalid_manifest":
+            return "本地 X-VC 清单（manifest.json）缺失或格式损坏，请修复安装或重新导入完整目录。"
+        case "incompatible_runtime":
+            return "本地 X-VC 运行时版本与当前 Sonlo 不兼容，请修复安装兼容版本。"
+        case "invalid_runtime_path":
+            return "本地 X-VC 目录缺失必需权重文件、包含符号链接或未登记文件，请修复安装或重新导入。"
+        case "invalid_interpreter":
+            return "本地 X-VC 解释器不可执行或权限异常，请修复安装或重新导入。"
+        case "size_mismatch":
+            return "本地 X-VC 权重文件大小与清单不符，请修复安装或重新校验。"
+        case "checksum_mismatch":
+            return "本地 X-VC 权重文件 SHA-256 校验未通过，请修复安装或重新校验。"
+        case "profile_key_required":
+            return "请解锁钥匙串后重试。"
+        case "name_empty":
+            return "请输入音色名称。"
+        case "name_duplicate":
+            return "已有同名个人音色，请换一个名称。"
+        case "name_too_long":
+            return "名称超出传输上限，请缩短名称。"
+        case "catalog_changed":
+            return "音色已被修改，请核对当前名称后再次确认。"
+        case "catalog_unreadable":
+            return "无法读取个人音色，请恢复完整的音色目录后重试。"
+        case "cleanup_pending":
+            return "音色已移除，仍有文件待清理，请重新读取目录。"
         case "profile_failed":
             return "无法读写个人音色，请检查本地文件权限后重试。"
         case "invalid_recording", "invalid_wav", "recording_rejected":
@@ -55,7 +81,7 @@ public enum SessionFailureMapper {
         case "buffer_overflow", "buffer_cap_exceeded", "playback_full":
             return "本次语音积压过多，请松开快捷键后分段说话。"
         case "sustained_overload":
-            return "音色转换持续过载，请降低设备负载或改用默认音色。"
+            return "这句话的音色转换过载，请分段重说或改用默认音色。"
         case "missing_api_key", "api_key_missing":
             return "缺少 Gemini API 密钥，请前往「设置」的「模型」页添加密钥。"
         case "invalid_api_key", "auth_failed", "unauthorized":

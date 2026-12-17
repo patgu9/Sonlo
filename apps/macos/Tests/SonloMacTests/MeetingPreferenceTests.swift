@@ -170,6 +170,9 @@ struct MeetingPreferenceTests {
             model.stopSession()
             await Task.yield()
             #expect(requests == 1)
+            model.startSession()
+            #expect(engine.snapshotState().configs.last?.voice?.name == (names.contains("Aoede") ? "Aoede" : nil))
+            model.stopSession()
         }
     }
 

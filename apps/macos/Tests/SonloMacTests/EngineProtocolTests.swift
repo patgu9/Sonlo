@@ -1272,6 +1272,9 @@ enum VoiceFixture {
         for _ in 0..<5 { url.deleteLastPathComponent() }
         let data = try Data(contentsOf: url.appendingPathComponent("tests/fixtures/engine-ipc/personal-voice.json"))
         let examples = try #require(JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])
+        if name == "compatible" {
+            return try JSONSerialization.data(withJSONObject: #require(NamedVoiceTests.frames()["hello"]?["response"]))
+        }
         var object = try #require(examples[name])
         if let id { object["id"] = id }
         return try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
@@ -1324,7 +1327,7 @@ extension EngineProtocolTests {
         signal.alarm(6)
         root = pathlib.Path(sys.argv[1])
         assert json.loads(input())["req"]["cmd"] == "hello"
-        print('{"id":1,"reply":{"hello":{"version":1,"capabilities":["personal_voice"]}}}')
+        print('{"id":1,"reply":{"hello":{"version":1,"capabilities":["personal_voice","personal_voice_names_v1"]}}}')
         req = json.loads(input())["req"]
         assert req["cmd"] == "personal_voice_preview"
         print('{"id":2,"reply":{"accepted":{"task_id":"preview"}}}')
@@ -1370,6 +1373,7 @@ extension EngineProtocolTests {
         import json, pathlib, sys
         fixtures = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
         assert json.loads(input()) == fixtures["hello"]
+        fixtures["compatible"]["reply"]["hello"]["capabilities"].append("personal_voice_names_v1")
         print(json.dumps(fixtures["compatible"]))
         req = json.loads(input())["req"]
         name = req["cmd"].removeprefix("personal_voice_")

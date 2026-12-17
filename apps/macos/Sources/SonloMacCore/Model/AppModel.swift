@@ -54,7 +54,7 @@ public final class AppModel: CustomDebugStringConvertible {
         case released, held, awaitingRelease
     }
 
-    @ObservationIgnored private var hotkeyState: HotkeyState = .released
+    private var hotkeyState: HotkeyState = .released
     @ObservationIgnored private var pendingMeeting: UInt64? {
         didSet {
             if oldValue != pendingMeeting { onMeetingPromptChange?(pendingMeeting) }
@@ -386,7 +386,14 @@ public final class AppModel: CustomDebugStringConvertible {
         self.personalVoicePlayer = personalVoicePlayer
         self.personalVoiceRecorder = personalVoiceRecorder
         self.profileKeyStore = profileKeyStore
-        self.personalVoiceClient = personalVoiceClient ?? PersonalVoiceClient(engine: engineClient, keys: profileKeyStore)
+        let resolvedVoiceClient = personalVoiceClient ?? PersonalVoiceClient(engine: engineClient, keys: profileKeyStore)
+        self.personalVoiceClient = resolvedVoiceClient
+        self.xvcInstaller = XvcRuntimeInstaller(
+            installRoot: resolvedVoiceClient.profileRoot
+                .deletingLastPathComponent()
+                .appendingPathComponent("xvc"),
+            verifyRuntime: { dir in try await resolvedVoiceClient.checkRuntime(at: dir.path) }
+        )
         self.settingsStore = settingsStore
         self.keychainStore = keychainStore
         self.microphonePermissionProvider = microphonePermissionProvider
@@ -417,6 +424,7 @@ public final class AppModel: CustomDebugStringConvertible {
         self.fnAuthorized = modifierPermissionProvider.isAuthorized()
         self.hideHUDWhenIdle = persisted.hideHUDWhenIdle
         self.meetingPromptEnabled = persisted.meetingPromptEnabled
+        personalVoice.cachedDownloadBytes = xvcInstaller.cachedBytes()
 
         self.hasAPIKey = keychainStore.hasAPIKey()
         self.microphonePermission = microphonePermissionProvider.authorizationState()
@@ -467,7 +475,11 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     private(set) var meetingPreferences: [String: MeetingPreference] = [:]
-    private(set) var pendingMeetingAppID: String?
+    private(set) var pendingMeetingAppID: String? {
+        didSet {
+            if oldValue != pendingMeetingAppID { interaction = UUID() }
+        }
+    }
 
     @discardableResult
     func saveMeetingPreference(bundleID: String, language: String, voice: GeminiVoice?) -> Bool {
@@ -511,20 +523,149 @@ public final class AppModel: CustomDebugStringConvertible {
         pendingMeetingAppID = id
     }
 
-    private func sessionVoice(for meeting: MeetingPreference?) -> GeminiVoice? {
-        guard let meeting else { return selectedGeminiVoiceForCheckmark }
+    private func resolveVoice(_ meeting: MeetingPreference?) -> VoiceUse {
         let available: [VoiceEntry]?
         switch voicePage.state {
         case .loaded(let entries): available = entries
         case .empty: available = []
         default: available = nil
         }
-        return meeting.resolvedVoice(global: selectedGeminiVoiceForCheckmark, available: available)
+        return VoiceResolver.resolve(source: selectedVoiceSource, tier: personalVoiceTier,
+            model: defaultModel, backup: backupModel, meeting: meeting, available: available)
+    }
+
+    func profileName(_ id: String) -> String {
+        personalVoice.snapshot?.rows.first { $0.id == id }?.name ?? "我的音色"
+    }
+
+    var globalVoiceTitle: String {
+        switch selectedVoiceSource {
+        case .defaultVoice: "默认音色"
+        case .gemini(let voice): "Gemini 预设 · " + voice.name
+        case .personal(let id, _): "个人音色 · " + profileName(id)
+        }
+    }
+
+    var effectiveVoiceName: String {
+        let resolved = nextVoice
+        if let id = resolved.id { return profileName(id) }
+        if let preset = resolved.preset { return preset.name }
+        return "默认音色"
+    }
+
+    var effectiveVoiceSourceLabel: String {
+        let resolved = nextVoice
+        if resolved.id != nil { return "个人音色" }
+        if resolved.preset != nil { return "Gemini 预设" }
+        return "默认"
+    }
+
+    var effectiveModelSummary: String {
+        let resolved = nextVoice
+        let modelName = resolved.model?.title ?? "未配置"
+        if let step = resolved.step {
+            let tierLabel = PersonalVoiceStepTier(rawValue: step)?.label ?? "\(step) ms"
+            return "\(modelName)（暂停备用模型）· \(tierLabel)"
+        }
+        return modelName
+    }
+
+    var activeSessionModelTitle: String {
+        if let session = confirmedSession {
+            return session.configuration?.pipeline.title ?? "配置未知"
+        }
+        if activeProfileID != nil {
+            return TranslationModel.livePrompt.title
+        }
+        return (phase.launch?.pipeline ?? defaultModel)?.title ?? "未配置"
+    }
+
+    var defaultXvcRuntimeDir: String {
+        personalVoice.runtime?.expectedDir
+            ?? PersonalVoiceClient.defaultProfileRoot
+                .deletingLastPathComponent()
+                .appendingPathComponent("xvc").path
+    }
+
+    var activePersonalVoiceSessionFault: PersonalVoiceFault? {
+        if case .fault(let fault) = personalVoice.status { return fault }
+        return nil
+    }
+
+    var effectiveXvcRuntimeFault: PersonalVoiceFault? {
+        if let fault = personalVoice.runtimeFault { return fault }
+        if case .fault(let fault) = personalVoice.status, case .runtimeMissing = fault.kind {
+            return fault
+        }
+        return nil
+    }
+
+    private var sessionProvesRuntimeReady: Bool {
+        switch personalVoice.status {
+        case .ready:
+            return true
+        case .fault(let fault):
+            if case .turnOverload = fault.kind { return true }
+            return false
+        case .idle, .selected, .preparing:
+            return false
+        }
+    }
+
+    var xvcRuntimeDisplayState: PersonalVoiceRuntimeDisplayState {
+        let hasInstalledDir = personalVoice.installedDiskBytes != nil
+        if let fault = effectiveXvcRuntimeFault {
+            if fault.code == "runtime_unavailable" && !hasInstalledDir {
+                return .notInstalled
+            }
+            return .verificationFailed
+        }
+        if personalVoice.runtime?.ready == true || sessionProvesRuntimeReady {
+            return .ready
+        }
+        if let runtime = personalVoice.runtime {
+            let code = runtime.errorCode ?? "runtime_unavailable"
+            if code == "runtime_unavailable" && !hasInstalledDir {
+                return .notInstalled
+            }
+            return .verificationFailed
+        }
+        return .unchecked
+    }
+
+    var isPersonalVoiceEngineReadyForTier: Bool {
+        xvcRuntimeDisplayState == .ready
+    }
+
+    private var nextVoice: VoiceUse { resolveVoice(pendingMeetingAppID.flatMap { meetingPreferences[$0] }) }
+    var nextVoiceTitle: String { voiceTitle(nextVoice.id, nextVoice.preset, nextVoice.model, nextVoice.step) }
+    var preparingName: String? { confirmedSession == nil ? activeProfileID.map(profileName) : nil }
+    var currentVoiceTitle: String? {
+        guard let session = confirmedSession else { return nil }
+        guard let c = session.configuration else { return "配置未知" }
+        return voiceTitle(c.personalVoiceID, c.voice, c.pipeline, c.personalVoiceStepMs)
+    }
+    var showNextVoice: Bool {
+        guard let c = confirmedSession?.configuration else { return pendingMeetingAppID != nil || confirmedSession != nil }
+        let next = nextVoice
+        return c.pipeline != next.model || c.personalVoiceID != next.id || c.voice != next.preset ||
+            c.personalVoiceStepMs != next.step
+    }
+    private func voiceTitle(_ id: String?, _ preset: GeminiVoice?, _ model: TranslationModel?, _ step: UInt16?) -> String {
+        let translation = model?.title ?? "未配置"
+        if let id {
+            let tier = step.map { "\($0) ms" } ?? "档位未知"
+            return "个人音色 · \(profileName(id)) · \(translation) · \(tier)"
+        }
+        return (preset.map { "Gemini 预设 · " + $0.name } ?? "默认音色") + " · " + translation
     }
 
     public let personalVoice = PersonalVoiceState()
     private let profileKeyStore: any ProfileKeyStoring
     private let personalVoiceClient: PersonalVoiceClient
+    public var xvcInstaller: XvcRuntimeInstaller
+    @ObservationIgnored private var xvcInstallTask: Task<Void, Never>?
+    @ObservationIgnored private var xvcInstallGeneration: UInt64 = 0
     var personalVoicePlayer: PhysicalPreviewPlayer
     var personalVoiceRecorder: PersonalVoiceRecorder
     public private(set) var selectedVoiceSource: VoiceSourceSelection = .defaultVoice
@@ -552,28 +693,28 @@ public final class AppModel: CustomDebugStringConvertible {
         }
         if isPreparingVoice, activeProfileID == id {
             personalVoice.status = .preparing(stepMs: phase.launch?.personalVoiceTier.rawValue ?? personalVoiceTier.rawValue)
-        } else if let config = confirmedSession?.configuration, config.personalVoiceID == id {
-            personalVoice.status = .ready(profileID: id, stepMs: config.personalVoiceStepMs ?? personalVoiceTier.rawValue)
+        } else if let config = confirmedSession?.configuration, config.personalVoiceID == id, let step = config.personalVoiceStepMs {
+            personalVoice.status = .ready(profileID: id, stepMs: step)
         } else {
             personalVoice.status = .selected
         }
     }
 
     public func setVoice(_ voice: GeminiVoice?) {
-        guard !isPTTPressed, !hotkeyHeld else { return }
+        guard !voiceChangesBlocked else { return }
         geminiVoice = voice
         changeVoice(voice.map(VoiceSourceSelection.gemini) ?? .defaultVoice)
     }
 
     func selectDefaultVoice() {
-        guard !isPTTPressed, !hotkeyHeld else { return }
+        guard !voiceChangesBlocked else { return }
         changeVoice(.defaultVoice)
     }
 
     func fallbackToDefaultVoice() { selectDefaultVoice() }
 
     func selectPersonalVoice(profileID: String, version: UInt16) {
-        guard !isPTTPressed, !hotkeyHeld, VoiceSourceSelection.validID(profileID), version > 0 else { return }
+        guard !voiceChangesBlocked, VoiceSourceSelection.validID(profileID), version > 0 else { return }
         personalVoiceProfileID = profileID
         personalVoiceProfileVersion = version
         changeVoice(.personal(profileID: profileID, version: version))
@@ -581,13 +722,14 @@ public final class AppModel: CustomDebugStringConvertible {
 
     private func changeVoice(_ source: VoiceSourceSelection) {
         stopAllVoicePreviews(reason: .voiceSwitch)
+        interaction = UUID()
         selectedVoiceSource = source
         restoreVoiceStatus()
         persistSettings()
     }
 
     func setPersonalVoiceTier(_ tier: PersonalVoiceStepTier) {
-        guard !isPTTPressed, !hotkeyHeld else { return }
+        guard !voiceChangesBlocked else { return }
         if tier == .steady200, case .fault(let fault) = personalVoice.status,
            case .turnOverload = fault.kind { restoreVoiceStatus() }
         guard tier != personalVoiceTier else { return }
@@ -597,7 +739,7 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     func switchToSteadyTierAndRecover() {
-        guard !isPTTPressed, !hotkeyHeld else { return }
+        guard !voiceChangesBlocked else { return }
         setPersonalVoiceTier(.steady200)
         lastNoticeMessage = "200 ms 稳态档将在下次启动会话时生效。"
     }
@@ -630,41 +772,27 @@ public final class AppModel: CustomDebugStringConvertible {
         } onCancel: { task.cancel() }
     }
 
-    func refreshPersonalVoice() async {
-        guard !Task.isCancelled else { return }
-        let token = UUID()
-        voiceRefreshID = token
-        do {
-            let runtime = try await voiceOperation { try await $0.checkRuntime() }
-            guard token == voiceRefreshID, !Task.isCancelled else { return }
-            personalVoice.runtime = runtime
-            let profiles = try await voiceOperation { try await $0.listProfiles() }
-            guard token == voiceRefreshID, !Task.isCancelled else { return }
-            personalVoice.profiles = profiles
-            if let id = personalVoiceProfileID,
-               !profiles.contains(where: { $0.id == id && $0.formatVersion == personalVoiceProfileVersion }) {
-                forgetProfile(id)
-            }
-            if !runtime.ready {
-                voiceFault(runtime.errorCode ?? "runtime_unavailable",
-                           .runtimeMissing(expectedDir: runtime.expectedDir), announce: false)
-            } else {
-                switch personalVoice.status {
-                case .idle, .selected: restoreVoiceStatus()
-                case .fault(let fault):
-                    if case .runtimeMissing = fault.kind { restoreVoiceStatus() }
-                    if fault.kind == .sessionActive, !isSessionRunning { restoreVoiceStatus() }
-                case .preparing, .ready: break
-                }
-            }
-        } catch {
-            guard token == voiceRefreshID, !Task.isCancelled else { return }
-            voiceFault(voiceCode(error, fallback: "profile_failed"), .profileError, announce: false)
-        }
+    private var interaction = UUID()
+    private var writing = false
+    var voiceChangesBlocked: Bool { hotkeyState != .released || sentHotkeyDown || isHotkeyHeld }
+    private var clearingXvcCache = false
+    public var isXvcInstallerBusy: Bool { clearingXvcCache || personalVoice.installerStatus.isRunning }
+    public var xvcLifecycleBlocked: Bool {
+        if case .extracting = personalVoice.step { return true }
+        if case .capturing = personalVoice.step { return true }
+        return voiceAudioBusy || personalVoiceRecorder.isRecording || extractionID != nil
     }
 
+    private func requireIdleXvcInstaller() -> Bool {
+        guard isXvcInstallerBusy else { return true }
+        lastErrorMessage = "本地 X-VC 组件正在处理中，请等待完成后再试。"
+        return false
+    }
+
+    var voiceAudioBusy: Bool { isSessionRunning || isPreparingVoice || voiceChangesBlocked || isXvcInstallerBusy }
+
     func retryPersonalVoice(_ fault: PersonalVoiceFault) async {
-        guard !hotkeyHeld, !isPTTPressed, personalVoice.status == .fault(fault) else { return }
+        guard !voiceChangesBlocked, personalVoice.status == .fault(fault) || personalVoice.runtimeFault == fault else { return }
         restoreVoiceStatus()
         switch fault.kind {
         case .preparationFailed, .workerFailed, .turnOverload:
@@ -672,49 +800,12 @@ public final class AppModel: CustomDebugStringConvertible {
         case .profileError where fault.code == "invalid_key":
             startSession()
         default:
-            await refreshPersonalVoice()
-        }
-    }
-
-    func cancelPersonalVoiceRecording() {
-        if let extractionID { voiceOperations[extractionID]?() }
-        personalVoiceRecorder.cancel()
-    }
-
-    func extractRecordedPersonalVoice(taskID: String, consentConfirmed: Bool) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        guard !isSessionRunning, !isPreparingVoice, extractionID == nil else {
-            voiceFault("session_active", .sessionActive)
-            return false
-        }
-        guard consentConfirmed else {
-            voiceFault("consent_required", .extractionFailed)
-            return false
-        }
-        stopAllVoicePreviews(reason: .voiceSwitch)
-        voiceRefreshID = UUID()
-        let id = UUID()
-        extractionID = id
-        defer { extractionID = nil }
-        do {
-            let (profile, profiles) = try await voiceOperation(id: id) { client in
-                let profile = try await client.extractProfile(taskID: taskID, consentConfirmed: consentConfirmed)
-                try Task.checkCancellation()
-                return (profile, try await client.listProfiles())
-            }
-            voiceRefreshID = UUID()
-            personalVoice.profiles = profiles
-            selectPersonalVoice(profileID: profile.id, version: profile.formatVersion)
-            return true
-        } catch {
-            guard !(error is CancellationError) else { return false }
-            voiceFault(voiceCode(error, fallback: "profile_failed"), .extractionFailed)
-            return false
+            await perform(.recheck)
         }
     }
 
     func deletionBlocked(_ id: String) -> Bool {
-        (isSessionRunning || isPreparingVoice) && (activeProfileID == id || personalVoiceProfileID == id)
+        voiceChangesBlocked || activeProfileID == id
     }
 
     private func forgetProfile(_ id: String) {
@@ -725,48 +816,32 @@ public final class AppModel: CustomDebugStringConvertible {
         else { persistSettings() }
     }
 
-    func deletePersonalVoice(profileID: String) async {
-        guard !deletionBlocked(profileID) else {
-            voiceFault("session_active", .sessionActive)
-            return
-        }
-        stopAllVoicePreviews(reason: .voiceSwitch)
-        do {
-            try await voiceOperation { try await $0.deleteProfile(profileID: profileID) }
-            voiceRefreshID = UUID()
-            personalVoice.profiles.removeAll { $0.id == profileID }
-            forgetProfile(profileID)
-            let token = voiceRefreshID
-            let profiles = try await voiceOperation { try await $0.listProfiles() }
-            if token == voiceRefreshID { personalVoice.profiles = profiles }
-        } catch is CancellationError {
-            return
-        } catch {
-            voiceFault(voiceCode(error, fallback: "profile_failed"), .profileError)
-        }
-    }
-
-    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode) {
+    func togglePersonalVoicePreview(_ mode: PersonalVoicePreviewMode,
+                                    sampleDirectory: () throws -> URL = PersonalVoiceClient.sampleDirectory) {
         let stopping = personalVoice.preview == mode && personalVoicePlayer.active
         stopAllVoicePreviews(reason: .voiceSwitch)
-        guard !stopping else { return }
-        guard !isSessionRunning, !isPreparingVoice, !isPTTPressed, !hotkeyHeld else {
+        guard !stopping, requireIdleXvcInstaller() else { return }
+        guard !isSessionRunning, !isPreparingVoice, !voiceChangesBlocked else {
             voiceFault("session_active", .sessionActive)
             return
+        }
+        if case .converted(let id, _) = mode {
+            guard let draft = personalVoice.draft, draft.target.id == id,
+                  draft.editor == .compare || draft.editor == .new else { return }
         }
         personalVoice.preview = mode
         switch mode {
         case .original(let sample):
             do {
-                let file = try PersonalVoiceClient.sampleDirectory().appendingPathComponent(sample.rawValue + ".wav")
+                let file = try sampleDirectory().appendingPathComponent(sample.rawValue + ".wav")
                 personalVoicePlayer.play(data: try Data(contentsOf: file), isSessionRunning: isSessionRunning,
                                          isPTTPressed: isPTTPressed)
             } catch {
                 personalVoice.preview = nil
-                voiceFault("invalid_sample", .previewFailed)
+                personalVoicePlayer.reportMissingSample()
             }
         case .converted(let id, let sample):
-            let version = personalVoice.profiles.first { $0.id == id }?.formatVersion ?? personalVoiceProfileVersion ?? 1
+            guard let version = personalVoice.draft?.target.summary.formatVersion else { return }
             let step = personalVoiceTier.rawValue
             let taskID = "preview-\(UUID().uuidString.prefix(12))"
             personalVoicePlayer.playConverted(isSessionRunning: isSessionRunning, isPTTPressed: isPTTPressed) {
@@ -1254,7 +1329,7 @@ public final class AppModel: CustomDebugStringConvertible {
 
     public func restartSessionIfRunning() {
         guard isSessionRunning else { return }
-        if hotkeyHeld {
+        if voiceChangesBlocked {
             lastNoticeMessage = nil
             lastErrorMessage = Self.holdRestartBlockedMessage
             return
@@ -1321,9 +1396,13 @@ public final class AppModel: CustomDebugStringConvertible {
         stopAllVoicePreviews(reason: .sessionStarted)
         cancelPersonalVoiceRecording()
         let launch = selection
-        let voice = sessionVoice(for: meeting)
+        let route = resolveVoice(meeting)
         var personal: PersonalVoiceStartConfiguration?
-        if case let .personal(id, version) = launch.voiceSource, voice == nil {
+        if let id = route.id, let version = route.version {
+            guard !isXvcInstallerBusy else {
+                lastErrorMessage = "本地 X-VC 组件正在安装或管理中，请等待完成或取消后再启动个人音色会话。"
+                return
+            }
             guard let key = try? profileKeyStore.loadProfileKey(), !key.isEmpty else {
                 voiceFault("invalid_key", .profileError)
                 return
@@ -1338,12 +1417,12 @@ public final class AppModel: CustomDebugStringConvertible {
             inputDevice: explicitInputName,
             inputDeviceUID: inputDeviceSelection.uid,
             monitorSpeakers: launch.monitorSpeakers,
-            pipeline: personal == nil ? launch.pipeline : .livePrompt,
+            pipeline: route.model,
             personalVoice: personal
         )
         configuration.allowOfflinePassthrough = allowOfflinePassthrough
-        configuration.backupPipeline = personal == nil ? backupModel : nil
-        configuration.voice = configuration.pipeline == nil ? nil : voice
+        configuration.backupPipeline = route.backup
+        configuration.voice = route.preset
 
         do {
             let handle = try engineClient.startSession(configuration: configuration) { [weak self] sessionID, notification in
@@ -1353,6 +1432,12 @@ public final class AppModel: CustomDebugStringConvertible {
             }
             activeSession = handle
             activeProfileID = personal?.profileID
+            if let id = activeProfileID, personalVoice.snapshot == nil {
+                Task { [weak self] in
+                    guard let self, self.activeProfileID == id else { return }
+                    await self.refreshProfiles(reconcile: false)
+                }
+            }
             activeMeeting = meeting
             phase = .connecting(launch)
             syncFnCheck()
@@ -1418,6 +1503,7 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     public func stopSession() {
+        interaction = UUID()
         guard let session = activeSession else {
             resetSessionState()
             return
@@ -1434,6 +1520,10 @@ public final class AppModel: CustomDebugStringConvertible {
     }
 
     public func handleHotkeyPressed() {
+        interaction = UUID()
+        if personalVoiceRecorder.isRecording || extractionID != nil { cancelPersonalVoiceRecording() }
+        if case .awaitingCatalog = personalVoice.step { cancelPersonalVoiceRecording() }
+        if case .extracting = personalVoice.step { cancelPersonalVoiceRecording() }
         stopAllVoicePreviews(reason: .ptt)
         if isPreparingVoice || (activeProfileID != nil && confirmedSession == nil) {
             hotkeyState = .awaitingRelease
@@ -1505,6 +1595,7 @@ public final class AppModel: CustomDebugStringConvertible {
         for cancel in voiceOperations.values { cancel() }
         voiceRefreshID = UUID()
         if event == .appWillTerminate {
+            cancelXvcInstallation()
             endRecording()
             registrationID = UUID()
         } else {
@@ -1724,7 +1815,7 @@ public final class AppModel: CustomDebugStringConvertible {
 
     private func handleIncomingMessage(_ message: EngineIncomingMessage) {
         switch message {
-        case .personalVoices, .personalVoiceRuntime, .accepted, .ok: break
+        case .catalog, .personalVoices, .personalVoiceRuntime, .accepted, .ok: break
         case let .devices(snapshot):
             deviceSnapshot = snapshot
             reconcileMicrophone()
@@ -1770,9 +1861,9 @@ public final class AppModel: CustomDebugStringConvertible {
                   let language = LanguageCatalog.normalize(targetLang) else { return }
             recoveryTimerScheduler.cancel()
             isPreparingVoice = false
-            if let id = configuration?.personalVoiceID {
-                activeProfileID = id
-                personalVoice.status = .ready(profileID: id, stepMs: configuration?.personalVoiceStepMs ?? personalVoiceTier.rawValue)
+            if let configuration { activeProfileID = configuration.personalVoiceID }
+            if let id = configuration?.personalVoiceID, let step = configuration?.personalVoiceStepMs {
+                personalVoice.status = .ready(profileID: id, stepMs: step)
             }
             supportsLiveLanguage = liveLanguageEnabled && liveLanguage
             let confirmed = ConfirmedSession(targetLanguage: language, configuration: configuration)
@@ -1905,5 +1996,513 @@ public final class AppModel: CustomDebugStringConvertible {
                 resetSessionState()
             }
         }
+    }
+}
+
+extension AppModel {
+    func refreshProfiles(reconcile: Bool = true) async {
+        guard !writing, !Task.isCancelled else { return }
+        let token = UUID()
+        voiceRefreshID = token
+        do {
+            let snapshot = try await voiceOperation { try await $0.catalog() }
+            guard voiceRefreshID == token else { return }
+            personalVoice.snapshot = snapshot
+            personalVoice.profiles = snapshot.rows.map(\.summary)
+            personalVoice.catalogError = nil
+            if reconcile, let id = personalVoiceProfileID,
+               !snapshot.rows.contains(where: { $0.id == id && $0.summary.formatVersion == personalVoiceProfileVersion }) {
+                forgetProfile(id)
+            }
+            if case .awaitingCatalog(let profile) = personalVoice.step, !voiceAudioBusy {
+                if let row = snapshot.rows.first(where: { $0.summary == profile }) {
+                    editVoice(row, as: .new)
+                } else {
+                    personalVoice.catalogError = "profile_failed"
+                }
+            }
+        } catch {
+            guard voiceRefreshID == token, !(error is CancellationError) else { return }
+            personalVoice.catalogError = voiceCode(error, fallback: "profile_failed")
+        }
+    }
+
+    private func runtimeReady(_ token: UUID) async -> Bool {
+        do {
+            let runtime = try await voiceOperation { try await $0.checkRuntime() }
+            guard interaction == token, !voiceChangesBlocked else { return false }
+            personalVoice.runtime = runtime
+            if runtime.ready {
+                personalVoice.runtimeFault = nil
+                personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+                if case .fault(let fault) = personalVoice.status, case .runtimeMissing = fault.kind { restoreVoiceStatus() }
+                return true
+            }
+            throw EngineTransportError.personalVoiceFailed(code: runtime.errorCode ?? "runtime_unavailable")
+        } catch {
+            guard interaction == token, !Task.isCancelled else { return false }
+            let code = voiceCode(error, fallback: "runtime_unavailable")
+            let path = personalVoice.runtime?.expectedDir ?? PersonalVoiceClient.defaultProfileRoot
+                .deletingLastPathComponent().appendingPathComponent("xvc").path
+            personalVoice.runtimeFault = .init(code: code, message: SessionFailureMapper.chineseMessage(forSafeCode: code),
+                kind: .runtimeMissing(expectedDir: path))
+            return false
+        }
+    }
+
+    func perform(_ intent: VoiceIntent) async {
+        guard !voiceChangesBlocked, !writing, personalVoice.step == nil, requireIdleXvcInstaller() else { return }
+        switch intent {
+        case .record, .compare: guard !voiceAudioBusy else { return }
+        default: break
+        }
+        let token = UUID()
+        interaction = token
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        guard await runtimeReady(token) else { return }
+        switch intent {
+        case .record:
+            guard !voiceAudioBusy else { return }
+            personalVoice.step = .consent
+        case .compare(let voice):
+            guard !voiceAudioBusy else { return }
+            editVoice(voice, as: .compare)
+        case .use(let voice):
+            await refreshProfiles()
+            guard token == interaction, personalVoice.catalogError == nil, !voiceChangesBlocked,
+                  personalVoice.snapshot?.rows.contains(where: { $0.summary == voice.summary }) == true else { return }
+            selectPersonalVoice(profileID: voice.id, version: voice.summary.formatVersion)
+        case .recheck: break
+        }
+    }
+
+    func editVoice(_ voice: NamedVoice, as editor: VoiceEditor) {
+        guard !writing, let snapshot = personalVoice.snapshot,
+              let row = snapshot.rows.first(where: { $0.summary == voice.summary }),
+              editor != .delete || !deletionBlocked(voice.id) else { return }
+        interaction = UUID()
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        personalVoice.editorError = nil
+        personalVoice.draft = ComparisonDraft(target: row, editor: editor, expected: snapshot.revision, input: row.name)
+        personalVoice.step = .comparing
+    }
+
+    private var trimmedName: String {
+        let scalars = (personalVoice.draft?.input ?? "").unicodeScalars
+        return String(String.UnicodeScalarView(scalars.drop(while: { $0.properties.isWhitespace })
+            .reversed().drop(while: { $0.properties.isWhitespace }).reversed()))
+    }
+
+    var nameError: String? {
+        guard let draft = personalVoice.draft, draft.editor == .new || draft.editor == .rename else { return nil }
+        let name = trimmedName
+        if name.isEmpty { return "name_empty" }
+        if personalVoice.snapshot?.rows.contains(where: {
+            $0.id != draft.target.id && $0.name.utf8.elementsEqual(name.utf8)
+        }) == true { return "name_duplicate" }
+        return nil
+    }
+
+    func finishComparison(_ choice: SaveChoice) async {
+        guard case .comparing = personalVoice.step, let draft = personalVoice.draft, !writing, nameError == nil,
+              choice != .use || (!voiceChangesBlocked && requireIdleXvcInstaller()),
+              draft.editor != .delete || !deletionBlocked(draft.target.id) else { return }
+        let token = UUID()
+        interaction = token
+        let name = trimmedName
+        let id = draft.target.id
+        personalVoice.step = .submitting
+        personalVoice.editorError = nil
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        defer {
+            if case .submitting = personalVoice.step { personalVoice.step = .comparing }
+        }
+        if choice == .use {
+            guard await runtimeReady(token) else {
+                if interaction == token { personalVoice.editorError = personalVoice.runtimeFault?.code }
+                return
+            }
+        }
+        guard token == interaction, !Task.isCancelled else { return }
+        writing = true
+        voiceRefreshID = UUID()
+        var failure: String?
+        do {
+            if draft.editor == .delete {
+                try await voiceOperation { try await $0.delete(draft.target, expected: draft.expected) }
+                forgetProfile(id)
+            } else if !name.utf8.elementsEqual(draft.target.name.utf8) {
+                try await voiceOperation { try await $0.rename(draft.target, input: name, expected: draft.expected) }
+            }
+        } catch { failure = voiceCode(error, fallback: "profile_failed") }
+        writing = false
+        await refreshProfiles()
+        guard case .submitting = personalVoice.step, personalVoice.draft?.target.id == id else { return }
+        guard personalVoice.catalogError == nil, let snapshot = personalVoice.snapshot else {
+            personalVoice.editorError = personalVoice.catalogError ?? "profile_failed"
+            return
+        }
+        let row = snapshot.rows.first { $0.summary == draft.target.summary }
+        if draft.editor == .delete, row == nil {
+            cancelPersonalVoiceRecording()
+            if failure == "cleanup_pending" { personalVoice.catalogError = failure }
+            return
+        }
+        guard let row else { personalVoice.editorError = "profile_failed"; return }
+        guard draft.editor != .delete, row.name.utf8.elementsEqual(name.utf8) else {
+            personalVoice.draft = ComparisonDraft(target: row, editor: draft.editor, expected: snapshot.revision,
+                                                 input: draft.input, sample: draft.sample)
+            personalVoice.editorError = failure ?? "catalog_changed"
+            return
+        }
+        if choice == .use, interaction == token, !voiceChangesBlocked {
+            selectPersonalVoice(profileID: id, version: row.summary.formatVersion)
+        }
+        personalVoice.focusID = id
+        cancelPersonalVoiceRecording()
+    }
+
+    func cancelPersonalVoiceRecording() {
+        interaction = UUID()
+        if let extractionID { voiceOperations[extractionID]?() }
+        personalVoiceRecorder.cancel()
+        personalVoice.step = nil
+        personalVoice.draft = nil
+        personalVoice.editorError = nil
+        stopAllVoicePreviews(reason: .voiceSwitch)
+    }
+
+    func extractRecordedPersonalVoice(taskID: String, consentConfirmed: Bool) async -> Bool {
+        guard !Task.isCancelled, !voiceAudioBusy, extractionID == nil, !writing else {
+            voiceFault("session_active", .sessionActive)
+            return false
+        }
+        guard consentConfirmed else {
+            voiceFault("consent_required", .extractionFailed)
+            return false
+        }
+        let token = UUID()
+        interaction = token
+        extractionID = token
+        voiceRefreshID = UUID()
+        personalVoice.step = .extracting(taskID)
+        defer { extractionID = nil }
+        do {
+            let profile = try await voiceOperation(id: token) {
+                try await $0.extractProfile(taskID: taskID, consentConfirmed: true)
+            }
+            personalVoiceRecorder.cancel()
+            await refreshProfiles()
+            guard token == interaction, !voiceAudioBusy else { return false }
+            guard personalVoice.catalogError == nil,
+                  let row = personalVoice.snapshot?.rows.first(where: { $0.summary == profile }) else {
+                personalVoice.step = .awaitingCatalog(profile)
+                return false
+            }
+            editVoice(row, as: .new)
+            return true
+        } catch {
+            if interaction == token {
+                personalVoiceRecorder.cancel()
+                personalVoice.step = .rejected(voiceCode(error, fallback: "profile_failed"))
+            }
+            if meetingBlocks.isEmpty { await refreshProfiles() }
+            return false
+        }
+    }
+
+    // MARK: - Phase 2 Built-in X-VC Runtime Installer (F6)
+
+    public func refreshXvcCacheMetadata() {
+        personalVoice.cachedDownloadBytes = xvcInstaller.cachedBytes()
+        if FileManager.default.fileExists(atPath: xvcInstaller.installRoot.path) {
+            if personalVoice.installedDiskBytes == nil {
+                personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+            }
+        } else {
+            personalVoice.installedDiskBytes = nil
+        }
+    }
+
+    public func refreshXvcInstallerMetadata() {
+        personalVoice.preflight = xvcInstaller.preflight()
+        personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+        personalVoice.cachedDownloadBytes = xvcInstaller.cachedBytes()
+    }
+
+    public func dismissXvcInstallFailure() {
+        guard case .failed = personalVoice.installerStatus else { return }
+        refreshXvcCacheMetadata()
+        personalVoice.installerStatus = .idle
+    }
+
+    public func openXvcInstallSheet() {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return
+        }
+        refreshXvcInstallerMetadata()
+        personalVoice.showInstallSheet = true
+    }
+
+    @discardableResult
+    public func startXvcOnlineInstall(source: XvcDownloadSource? = nil) -> Task<Void, Never>? {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return nil
+        }
+        let chosen = source ?? personalVoice.downloadSource
+        personalVoice.downloadSource = chosen
+        personalVoice.showInstallSheet = false
+        interaction = UUID()
+        personalVoice.installerStatus = .running(XvcInstallProgress(stage: .checking, source: chosen))
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        xvcInstallGeneration &+= 1
+        let generation = xvcInstallGeneration
+        let installer = xvcInstaller
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.xvcInstallGeneration == generation {
+                    self.xvcInstallTask = nil
+                }
+            }
+            do {
+                let status = try await installer.installOnline(source: chosen) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.xvcInstallGeneration == generation,
+                              case .running(let current) = self.personalVoice.installerStatus,
+                              current.stage != .cancelling
+                        else { return }
+                        self.personalVoice.installerStatus = .running(progress)
+                    }
+                }
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.runtime = status
+                self.personalVoice.runtimeFault = nil
+                self.personalVoice.installedDiskBytes = installer.installedDiskBytes()
+                self.personalVoice.cachedDownloadBytes = installer.cachedBytes()
+                self.personalVoice.installerStatus = .idle
+                if case .fault(let fault) = self.personalVoice.status, case .runtimeMissing = fault.kind {
+                    self.restoreVoiceStatus()
+                }
+            } catch XvcInstallerError.cancelled, is CancellationError {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.cachedDownloadBytes = installer.cachedBytes()
+                self.personalVoice.installerStatus = .idle
+            } catch let error as XvcInstallerError {
+                guard self.xvcInstallGeneration == generation else { return }
+                let cached = installer.cachedBytes()
+                self.personalVoice.cachedDownloadBytes = cached
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: self.currentInstallStage(fallback: .downloading),
+                    code: error.code,
+                    message: error.chineseMessage,
+                    cachedBytes: cached
+                ))
+            } catch {
+                guard self.xvcInstallGeneration == generation else { return }
+                let cached = installer.cachedBytes()
+                self.personalVoice.cachedDownloadBytes = cached
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: self.currentInstallStage(fallback: .downloading),
+                    code: "install_failed",
+                    message: XvcInstallerError.ioFailed("unknown").chineseMessage,
+                    cachedBytes: cached
+                ))
+            }
+        }
+        xvcInstallTask = task
+        return task
+    }
+
+    @discardableResult
+    public func importXvcLocalDirectory(_ directory: URL) -> Task<Void, Never>? {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return nil
+        }
+        personalVoice.showInstallSheet = false
+        interaction = UUID()
+        personalVoice.installerStatus = .running(XvcInstallProgress(stage: .importing))
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        xvcInstallGeneration &+= 1
+        let generation = xvcInstallGeneration
+        let installer = xvcInstaller
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.xvcInstallGeneration == generation {
+                    self.xvcInstallTask = nil
+                }
+            }
+            do {
+                let status = try await installer.importLocalDirectory(from: directory) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.xvcInstallGeneration == generation,
+                              case .running(let current) = self.personalVoice.installerStatus,
+                              current.stage != .cancelling
+                        else { return }
+                        self.personalVoice.installerStatus = .running(progress)
+                    }
+                }
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.runtime = status
+                self.personalVoice.runtimeFault = nil
+                self.personalVoice.installedDiskBytes = installer.installedDiskBytes()
+                self.personalVoice.installerStatus = .idle
+                if case .fault(let fault) = self.personalVoice.status, case .runtimeMissing = fault.kind {
+                    self.restoreVoiceStatus()
+                }
+            } catch XvcInstallerError.cancelled, is CancellationError {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.installerStatus = .idle
+            } catch let error as XvcInstallerError {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: .importing,
+                    code: error.code,
+                    message: error.chineseMessage,
+                    cachedBytes: installer.cachedBytes()
+                ))
+            } catch {
+                guard self.xvcInstallGeneration == generation else { return }
+                self.personalVoice.installerStatus = .failed(XvcInstallFailure(
+                    stage: .importing,
+                    code: "import_failed",
+                    message: XvcInstallerError.unsafeArchive("import").chineseMessage,
+                    cachedBytes: installer.cachedBytes()
+                ))
+            }
+        }
+        xvcInstallTask = task
+        return task
+    }
+
+    public func cancelXvcInstallation() {
+        guard case .running(let progress) = personalVoice.installerStatus,
+              progress.stage.isCancellable,
+              let task = xvcInstallTask
+        else { return }
+        personalVoice.installerStatus = .running(XvcInstallProgress(
+            stage: .cancelling,
+            completedBytes: progress.completedBytes,
+            totalBytes: progress.totalBytes,
+            source: progress.source
+        ))
+        task.cancel()
+    }
+
+    public func cancelXvcInstallationAndWait() async {
+        let task = xvcInstallTask
+        cancelXvcInstallation()
+        await task?.value
+    }
+
+    public func clearXvcInstallCache() async {
+        guard !isXvcInstallerBusy else { return }
+        clearingXvcCache = true
+        defer { clearingXvcCache = false }
+        do {
+            try await xvcInstaller.clearCache()
+            if appError == XvcInstallerError.ioFailed("remove_staging").chineseMessage {
+                appError = nil
+            }
+        } catch {
+            lastErrorMessage = error.chineseMessage
+        }
+        let cached = xvcInstaller.cachedBytes()
+        personalVoice.cachedDownloadBytes = cached
+        if case .failed(let failure) = personalVoice.installerStatus {
+            personalVoice.installerStatus = .failed(XvcInstallFailure(
+                stage: failure.stage,
+                code: failure.code,
+                message: failure.message,
+                cachedBytes: cached
+            ))
+        }
+    }
+
+    public func uninstallXvcRuntime() async -> Bool {
+        guard !xvcLifecycleBlocked else {
+            lastErrorMessage = XvcInstallerError.sessionActive.chineseMessage
+            return false
+        }
+        personalVoice.showUninstallConfirm = false
+        interaction = UUID()
+        personalVoice.installerStatus = .running(XvcInstallProgress(stage: .uninstalling))
+        stopAllVoicePreviews(reason: .voiceSwitch)
+        do {
+            try await xvcInstaller.uninstall()
+            reconcileAfterRuntimeRemoval()
+            personalVoice.cachedDownloadBytes = 0
+            personalVoice.installerStatus = .idle
+            return true
+        } catch let error as XvcInstallerError {
+            reconcilePartialUninstallFailure(code: error.code, message: error.chineseMessage)
+            return false
+        } catch {
+            reconcilePartialUninstallFailure(
+                code: "uninstall_failed",
+                message: XvcInstallerError.ioFailed("uninstall").chineseMessage
+            )
+            return false
+        }
+    }
+
+    private func reconcileAfterRuntimeRemoval() {
+        personalVoice.runtime = nil
+        personalVoice.runtimeFault = nil
+        personalVoice.installedDiskBytes = nil
+        if case .personal = selectedVoiceSource {
+            changeVoice(.defaultVoice)
+        } else {
+            restoreVoiceStatus()
+        }
+    }
+
+    private func reconcilePartialUninstallFailure(code: String, message: String) {
+        let installDirExists = FileManager.default.fileExists(atPath: xvcInstaller.installRoot.path)
+        if !installDirExists {
+            reconcileAfterRuntimeRemoval()
+        } else {
+            personalVoice.installedDiskBytes = xvcInstaller.installedDiskBytes()
+            personalVoice.runtime = PersonalVoiceRuntimeStatus(
+                ready: false,
+                errorCode: "invalid_runtime_path",
+                expectedDir: xvcInstaller.installRoot.path,
+                modelVersion: nil
+            )
+            personalVoice.runtimeFault = PersonalVoiceFault(
+                code: "invalid_runtime_path",
+                message: message,
+                kind: .runtimeMissing(expectedDir: xvcInstaller.installRoot.path)
+            )
+        }
+        let cached = xvcInstaller.cachedBytes()
+        personalVoice.cachedDownloadBytes = cached
+        personalVoice.installerStatus = .failed(XvcInstallFailure(
+            stage: .uninstalling,
+            code: code,
+            message: message,
+            cachedBytes: cached
+        ))
+    }
+
+    public func openXvcDirectoryInFinder() {
+        let dir = xvcInstaller.installRoot
+        let target = FileManager.default.fileExists(atPath: dir.path)
+            ? dir
+            : dir.deletingLastPathComponent()
+        NSWorkspace.shared.open(target)
+    }
+
+    private func currentInstallStage(fallback: XvcInstallStage) -> XvcInstallStage {
+        if case .running(let progress) = personalVoice.installerStatus {
+            return progress.stage
+        }
+        return fallback
     }
 }

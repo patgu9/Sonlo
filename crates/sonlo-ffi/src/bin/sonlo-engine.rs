@@ -24,9 +24,18 @@ use sonlo_ffi::{
     NativeEventSink, StartSecrets,
 };
 use sonlo_runtime::{
-    profile::{ProfileKey, TempRecordingGuard},
+    profile::{CommitGate, ProfileKey, TempRecordingGuard},
     xvc::Cancellation,
 };
+
+#[path = "sonlo-engine/catalog.rs"]
+mod catalog;
+
+fn optional_secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(|v| v.map(Zeroizing::new))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +76,28 @@ enum HelperCommand {
         target_lang: String,
     },
     Devices {},
+    PersonalVoiceCatalog {
+        profile_dir: Option<String>,
+        #[serde(default, deserialize_with = "optional_secret")]
+        profile_key: Option<Zeroizing<String>>,
+        cursor: Option<catalog::Cursor>,
+    },
+    PersonalVoiceRename {
+        profile_id: String,
+        expected_revision: String,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        display_name: Zeroizing<String>,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        profile_key: Zeroizing<String>,
+        profile_dir: Option<String>,
+    },
+    PersonalVoiceDeleteNamed {
+        profile_id: String,
+        expected_revision: String,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        profile_key: Zeroizing<String>,
+        profile_dir: Option<String>,
+    },
     PersonalVoiceList {
         #[serde(default)]
         profile_dir: Option<String>,
@@ -138,6 +169,11 @@ enum HelperCommand {
 impl fmt::Debug for HelperCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PersonalVoiceCatalog { .. }
+            | Self::PersonalVoiceRename { .. }
+            | Self::PersonalVoiceDeleteNamed { .. } => {
+                f.write_str("PersonalVoiceCatalog(<redacted>)")
+            }
             Self::PersonalVoiceList { .. } => f.write_str("PersonalVoiceList"),
             Self::PersonalVoiceCheck { .. } => f.write_str("PersonalVoiceCheck"),
             Self::PersonalVoiceDelete { .. } => f.write_str("PersonalVoiceDelete"),
@@ -177,6 +213,7 @@ enum Reply {
         capabilities: &'static [&'static str],
     },
     Devices(FfiDeviceSnapshot),
+    PersonalVoiceCatalog(catalog::Page),
     PersonalVoices(Vec<FfiVoiceProfileSummary>),
     PersonalVoiceRuntime(FfiVoiceRuntimeStatus),
     Accepted {
@@ -204,7 +241,7 @@ impl<W: Write> JsonLineWriter<W> {
     }
 
     fn write_json<T: Serialize>(&self, payload: &T) {
-        let Ok(encoded) = serde_json::to_string(payload) else {
+        let Ok(encoded) = serde_json::to_string(payload).map(Zeroizing::new) else {
             return;
         };
         if let Ok(mut guard) = self.out.lock() {
@@ -466,6 +503,12 @@ fn sanitize_event(event: FfiAppEvent) -> FfiAppEvent {
                 | "profile_failed"
                 | "worker_failed"
                 | "runtime_unavailable"
+                | "invalid_manifest"
+                | "incompatible_runtime"
+                | "invalid_runtime_path"
+                | "invalid_interpreter"
+                | "size_mismatch"
+                | "checksum_mismatch"
                 | "recording_rejected" => code,
                 _ => "preparation_failed".into(),
             };
@@ -552,11 +595,13 @@ fn read_bounded_line(
 struct ActiveTask {
     id: String,
     cancel: Cancellation,
+    gate: Arc<CommitGate>,
     thread: std::thread::JoinHandle<()>,
     done: Arc<std::sync::atomic::AtomicBool>,
 }
 impl ActiveTask {
     fn stop(self) {
+        self.gate.cancel();
         self.cancel.cancel();
         let _ = self.thread.join();
     }
@@ -565,6 +610,7 @@ async fn run_task(
     command: HelperCommand,
     recording: Option<TempRecordingGuard>,
     cancel: &Cancellation,
+    gate: &CommitGate,
     result: &mut FfiPersonalVoiceTaskResult,
 ) -> Result<(), &'static str> {
     match command {
@@ -585,6 +631,7 @@ async fn run_task(
                     runtime_dir.as_deref().map(Path::new),
                     &root,
                     cancel,
+                    gate,
                 )
                 .await?,
             );
@@ -632,6 +679,8 @@ fn launch_task<W: Write + Send + 'static>(
 ) -> io::Result<ActiveTask> {
     let cancel = Cancellation::default();
     let token = cancel.clone();
+    let gate = Arc::new(CommitGate::default());
+    let commit = gate.clone();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let finished = done.clone();
     let task = task_id.clone();
@@ -657,7 +706,8 @@ fn launch_task<W: Write + Send + 'static>(
                 .build()
             {
                 Ok(rt) => {
-                    let outcome = rt.block_on(run_task(command, recording, &token, &mut result));
+                    let outcome =
+                        rt.block_on(run_task(command, recording, &token, &commit, &mut result));
                     rt.shutdown_background();
                     outcome
                 }
@@ -671,6 +721,7 @@ fn launch_task<W: Write + Send + 'static>(
     Ok(ActiveTask {
         id: task_id,
         cancel,
+        gate,
         thread,
         done,
     })
@@ -747,6 +798,7 @@ where
                             "pipeline:live-translate",
                             "voice_name",
                             "personal_voice",
+                            "personal_voice_names_v1",
                         ],
                     });
                 } else {
@@ -761,6 +813,15 @@ where
                 Ok(devices) => respond(Reply::Devices(devices)),
                 Err(err) => respond(Reply::Failure(ffi_error_code(&err))),
             },
+            HelperCommand::PersonalVoiceCatalog { .. }
+            | HelperCommand::PersonalVoiceRename { .. }
+            | HelperCommand::PersonalVoiceDeleteNamed { .. } => {
+                if session_started {
+                    respond(Reply::Failure("session_active"));
+                } else {
+                    respond(catalog::handle(id, req).unwrap_or_else(Reply::Failure));
+                }
+            }
             HelperCommand::PersonalVoiceList { profile_dir } => {
                 respond(
                     match list_personal_voices(profile_dir.as_deref().map(Path::new)) {
@@ -780,11 +841,18 @@ where
             } => respond(
                 match delete_personal_voice(&profile_id, profile_dir.as_deref().map(Path::new)) {
                     Err(FfiError::AlreadyRunning) => Reply::Failure("session_active"),
+                    Err(FfiError::Runtime(code)) if code == "profile_key_required" => {
+                        Reply::Failure("profile_key_required")
+                    }
+                    Err(FfiError::Runtime(code)) if code == "cleanup_pending" => {
+                        Reply::Failure("cleanup_pending")
+                    }
                     other => control_reply(other),
                 },
             ),
             HelperCommand::PersonalVoiceCancel { task_id } => {
                 if let Some(task) = active.as_ref().filter(|t| t.id == task_id) {
+                    task.gate.cancel();
                     task.cancel.cancel();
                 }
                 respond(Reply::Ok {});
@@ -1305,10 +1373,10 @@ mod tests {
         .expect("shared examples");
         if name == "compatible" {
             let personal: Value = serde_json::from_str(include_str!(
-                "../../../../tests/fixtures/engine-ipc/personal-voice.json"
+                "../../tests/integration/fixtures/personal_voice_names_v1.json"
             ))
             .expect("personal voice examples");
-            return personal[name].clone();
+            return personal["hello"]["response"].clone();
         }
         examples[name].clone()
     }
@@ -2107,6 +2175,9 @@ mod tests {
     #[test]
     fn personal_voice_command_debug_redacts_both_keys() {
         for request in [
+            json!({"cmd":"personal_voice_rename","profile_id":"abc","expected_revision":"ab".repeat(32),"display_name":"NAME_CANARY","profile_key":"PROFILE_CANARY"}),
+            json!({"cmd":"personal_voice_catalog","profile_key":"PROFILE_CANARY"}),
+            json!({"cmd":"personal_voice_delete_named","profile_id":"abc","expected_revision":"ab".repeat(32),"profile_key":"PROFILE_CANARY"}),
             json!({"cmd":"start","api_key":"API_CANARY","target_lang":"en","personal_voice":{"profile_id":"abc","profile_version":1,"step_ms":160,"profile_key":"PROFILE_CANARY"}}),
             json!({"cmd":"personal_voice_extract","task_id":"a","consent_confirmed":true,"profile_key":"PROFILE_CANARY"}),
             json!({"cmd":"personal_voice_preview","task_id":"b","profile_id":"abc","profile_version":1,"step_ms":160,"sample_id":"en","profile_key":"PROFILE_CANARY"}),

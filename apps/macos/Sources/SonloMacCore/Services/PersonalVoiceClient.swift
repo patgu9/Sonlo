@@ -49,12 +49,73 @@ public actor PersonalVoiceClient: CustomDebugStringConvertible {
         try Self.taskDirectory(root: profileRoot, id: artifactID).appendingPathComponent("preview.wav")
     }
 
+    private func key(create: Bool = false) throws -> String {
+        do {
+            if let value = try keys.loadProfileKey(), !value.isEmpty { return value }
+            if create { return try keys.loadOrCreateProfileKey() }
+        } catch {}
+        throw EngineTransportError.personalVoiceFailed(code: "invalid_key")
+    }
+
+    func catalog() async throws -> VoiceCatalogSnapshot {
+        do { return try await readPages() }
+        catch EngineTransportError.personalVoiceFailed("catalog_changed") { return try await readPages() }
+    }
+
+    private func readPages() async throws -> VoiceCatalogSnapshot {
+        var cursor: VoiceCursor?
+        var secret: String?
+        var rows: [NamedVoice] = []
+        var ids = Set<String>()
+        let invalid = EngineTransportError.personalVoiceFailed(code: "catalog_unreadable")
+        while true {
+            try Task.checkCancellation()
+            let reply: EngineIncomingMessage
+            do {
+                reply = try await engine.personalQuery(.catalog(dir: profileRoot.path, profileKeySecret: secret, cursor: cursor))
+            } catch EngineTransportError.personalVoiceFailed("profile_key_required") where secret == nil && cursor == nil {
+                secret = try key()
+                continue
+            }
+            guard case let .catalog(page) = reply, page.revision.utf8.count == 64,
+                  page.revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw invalid }
+            if let cursor, cursor.revision != page.revision {
+                throw EngineTransportError.personalVoiceFailed(code: "catalog_changed")
+            }
+            for row in page.rows {
+                guard VoiceSourceSelection.validID(row.id), row.summary.formatVersion > 0,
+                      !row.name.isEmpty, ids.insert(row.id).inserted else { throw invalid }
+                rows.append(row)
+            }
+            guard let next = page.next_cursor else {
+                return VoiceCatalogSnapshot(revision: page.revision, rows: rows,
+                    canCreateKey: secret == nil && cursor == nil && rows.isEmpty && page.can_create_key == true)
+            }
+            guard next.revision == page.revision, !page.rows.isEmpty, next.offset == rows.count else { throw invalid }
+            cursor = next
+        }
+    }
+
+    func rename(_ voice: NamedVoice, input: String, expected: String) async throws {
+        let command = EngineCommand.renameVoice(dir: profileRoot.path, profileKeySecret: try key(),
+            id: voice.id, revision: expected, name: input)
+        _ = try EngineFrame.request(command, id: 2)
+        try Task.checkCancellation()
+        guard case .ok = try await engine.personalQuery(command) else { throw EngineTransportError.unexpectedEOF }
+    }
+
+    func delete(_ voice: NamedVoice, expected: String) async throws {
+        try Task.checkCancellation()
+        guard case .ok = try await engine.personalQuery(.deleteNamed(dir: profileRoot.path, profileKeySecret: key(),
+            id: voice.id, revision: expected)) else { throw EngineTransportError.unexpectedEOF }
+    }
+
     public func listProfiles() async throws -> [PersonalVoiceProfileSummary] {
         try await engine.listPersonalVoices(profileDir: profileRoot.path)
     }
 
-    public func checkRuntime() async throws -> PersonalVoiceRuntimeStatus {
-        try await engine.checkPersonalVoiceRuntime(runtimeDir: runtimeDir)
+    public func checkRuntime(at directory: String? = nil) async throws -> PersonalVoiceRuntimeStatus {
+        try await engine.checkPersonalVoiceRuntime(runtimeDir: directory ?? runtimeDir)
     }
 
     public func deleteProfile(profileID: String) async throws {
@@ -72,8 +133,16 @@ public actor PersonalVoiceClient: CustomDebugStringConvertible {
         else { throw EngineTransportError.personalVoiceFailed(code: "invalid_recording") }
         defer { ManagedRecording.remove(directory) }
         try Task.checkCancellation()
+        let secret: String
+        do { secret = try key() }
+        catch {
+            guard try keys.loadProfileKey() == nil, try await catalog().canCreateKey else { throw error }
+            try Task.checkCancellation()
+            secret = try key(create: true)
+        }
+        try Task.checkCancellation()
         let result = try await run(taskID, .personalVoiceExtract(taskID: taskID, consentConfirmed: true,
-            profileKeySecret: keys.loadOrCreateProfileKey(), runtimeDir: runtimeDir, profileDir: profileRoot.path))
+            profileKeySecret: secret, runtimeDir: runtimeDir, profileDir: profileRoot.path))
         guard let profile = result.profile else { throw EngineTransportError.personalVoiceFailed(code: "profile_failed") }
         return profile
     }

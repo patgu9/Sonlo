@@ -125,6 +125,7 @@ struct PhysicalPreviewTests {
         #expect(output.destinations == [71])
         let late = output.completion
         route.changed?()
+        #expect(player.errorMessage != nil)
         #expect(!output.playing)
         play()
         late?()

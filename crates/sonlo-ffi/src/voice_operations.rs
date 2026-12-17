@@ -1,10 +1,11 @@
-//! Local voice operations. Only identifiers and metadata cross the JSON boundary.
+//! Local voice operations. Names stay on the local catalog channel.
 use crate::{FfiError, FfiPersonalVoiceConfig, FfiVoiceProfileSummary, FfiVoiceRuntimeStatus};
 use sonlo_runtime::{
     profile::{
         default_profile_store_root, managed_task_wav_path, model_revision_hash,
-        validate_and_select_clean_10s, LeaseError, OperationLease, ProfileError, ProfileKey,
-        ProfileRef, ProfileStore, ProfileSummary, RecordingQcRejection, TempRecordingGuard,
+        validate_and_select_clean_10s, CommitGate, LeaseError, OperationLease, ProfileError,
+        ProfileKey, ProfileRef, ProfileStore, ProfileSummary, RecordingQcRejection,
+        TempRecordingGuard,
     },
     voice_stage::StepTier,
     xvc::{
@@ -88,15 +89,7 @@ pub fn list_personal_voices(
         .collect())
 }
 fn setup_code(error: &SetupError) -> &'static str {
-    match error {
-        SetupError::Io(_) => "runtime_unavailable",
-        SetupError::Manifest => "invalid_manifest",
-        SetupError::Incompatible => "incompatible_runtime",
-        SetupError::Path => "invalid_runtime_path",
-        SetupError::Interpreter => "invalid_interpreter",
-        SetupError::Size => "size_mismatch",
-        SetupError::Checksum => "checksum_mismatch",
-    }
+    error.safe_code()
 }
 pub fn check_personal_voice_runtime(dir: Option<&Path>) -> FfiVoiceRuntimeStatus {
     let expected = dir.map_or_else(
@@ -119,35 +112,26 @@ pub fn check_personal_voice_runtime(dir: Option<&Path>) -> FfiVoiceRuntimeStatus
 pub fn delete_personal_voice(profile_id: &str, profile_dir: Option<&Path>) -> Result<(), FfiError> {
     let root = profile_root(profile_dir)?;
     let id = profile_id.parse().map_err(|_| invalid())?;
-    let _lease = OperationLease::acquire_delete(&root.join("leases"), id).map_err(|e| busy(&e))?;
-    remove_previews(&root.join("tasks"), profile_id)
-        .map_err(|_| FfiError::Runtime("preview_failed".into()))?;
-    ProfileStore::new(root).delete(id).map_err(storage)
+    ProfileStore::new(root).delete(id).map_err(|e| match e {
+        ProfileError::SessionActive => FfiError::AlreadyRunning,
+        ProfileError::KeyRequired => FfiError::Runtime("profile_key_required".into()),
+        ProfileError::CleanupPending => FfiError::Runtime("cleanup_pending".into()),
+        _ => storage(e),
+    })
 }
 
-fn remove_previews(tasks: &Path, id: &str) -> std::io::Result<()> {
-    match tasks.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Ok(m) if m.is_dir() => {}
-        _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+pub fn profile_code(error: &ProfileError) -> &'static str {
+    match error {
+        ProfileError::KeyRequired => "profile_key_required",
+        ProfileError::NameEmpty => "name_empty",
+        ProfileError::NameDuplicate => "name_duplicate",
+        ProfileError::CatalogChanged | ProfileError::Missing => "catalog_changed",
+        ProfileError::CleanupPending => "cleanup_pending",
+        ProfileError::SessionActive => "session_active",
+        ProfileError::Cancelled => "cancelled",
+        ProfileError::InvalidKey => "invalid_key",
+        _ => "catalog_unreadable",
     }
-    for entry in fs::read_dir(tasks)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let dir = entry.path();
-        let marker = dir.join(format!(".preview-{id}"));
-        if marker.try_exists()? {
-            let wav = dir.join("preview.wav");
-            if wav.try_exists()? {
-                fs::remove_file(wav)?;
-            }
-            fs::remove_file(marker)?;
-            let _ = fs::remove_dir(dir);
-        }
-    }
-    Ok(())
 }
 
 type TaskResult<T> = Result<T, &'static str>;
@@ -259,6 +243,7 @@ pub async fn extract_personal_voice(
     runtime_dir: Option<&Path>,
     root: &Path,
     cancel: &Cancellation,
+    gate: &CommitGate,
 ) -> TaskResult<FfiVoiceProfileSummary> {
     let _lease = local_lease(root)?;
     if cancel.is_cancelled() {
@@ -288,22 +273,16 @@ pub async fn extract_personal_voice(
         return Err("cancelled");
     }
     let store = ProfileStore::new(root.to_owned());
-    let profile = store
-        .save(
+    store
+        .save_named(
             &model_revision_hash(RuntimeCompatibility::MODEL_VERSION),
             features.feature_version,
             &features.bytes,
             &key,
+            gate,
         )
-        .map_err(|_| "profile_failed")?;
-    let id = profile.id.to_string();
-    store
-        .list()
-        .map_err(|_| "profile_failed")?
-        .into_iter()
-        .find(|p| p.id == id)
-        .map(Into::into)
-        .ok_or("profile_failed")
+        .map(|row| row.summary.into())
+        .map_err(|e| profile_code(&e))
 }
 
 fn sample_path(dir: Option<&Path>, id: &str) -> TaskResult<PathBuf> {

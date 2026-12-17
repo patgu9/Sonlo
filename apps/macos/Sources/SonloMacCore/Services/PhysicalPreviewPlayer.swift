@@ -187,6 +187,10 @@ private struct SystemOutputRoute: AudioOutputRouteChecking {
         start(data, route: route)
     }
 
+    func reportMissingSample() {
+        errorMessage = "无法读取内置样音，请重新试听转换前的声音。"
+    }
+
     func playConverted(isSessionRunning: Bool, isPTTPressed: Bool,
                        render: @escaping @Sendable () async throws -> URL) {
         guard let route = begin(isSessionRunning, isPTTPressed) else { return }
@@ -219,6 +223,7 @@ private struct SystemOutputRoute: AudioOutputRouteChecking {
             observer = try routeChecker.observe { [weak self] in
                 guard let self, generation == token else { return }
                 stop()
+                errorMessage = "试听已停止。请确认耳机或扬声器已连接，再重新试听。"
             }
             guard let device = routeChecker.verifiedPhysicalOutputDevice(), device.isPhysical
             else { throw VoiceCatalogError.unavailable }

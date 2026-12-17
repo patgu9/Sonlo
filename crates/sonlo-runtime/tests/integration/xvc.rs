@@ -629,3 +629,211 @@ async fn session_step_timeout_preserves_neighbor_turns() {
         );
     }
 }
+
+struct CoreMlRuntimeDir(PathBuf);
+impl Drop for CoreMlRuntimeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl CoreMlRuntimeDir {
+    fn new() -> Self {
+        use sha2::{Digest, Sha256};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sonlo-xvc-coreml-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("exclusive directory");
+        let guard = Self(root);
+        let mut entries = Vec::new();
+        for (model, rel, data) in [
+            (
+                "xvc_acoustic_fp32.mlmodelc",
+                "model.mil",
+                b"acoustic-mil".as_slice(),
+            ),
+            (
+                "xvc_acoustic_fp32.mlmodelc",
+                "weights/weight.bin",
+                b"acoustic-bin".as_slice(),
+            ),
+            (
+                "xvc_main_fp16.mlmodelc",
+                "model.mil",
+                b"main-mil".as_slice(),
+            ),
+            (
+                "xvc_main_fp16.mlmodelc",
+                "weights/weight.bin",
+                b"main-bin".as_slice(),
+            ),
+            (
+                "xvc_eres2net_fp16.mlmodelc",
+                "model.mil",
+                b"speaker-mil".as_slice(),
+            ),
+        ] {
+            let full = guard.0.join(model).join(rel);
+            fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
+            fs::write(&full, data).expect("write");
+            let mut hasher = Sha256::new();
+            hasher.update(data);
+            entries.push(json!({
+                "path": format!("{model}/{rel}"),
+                "size": data.len(),
+                "sha256": format!("{:x}", hasher.finalize()),
+            }));
+        }
+        let manifest = json!({
+            "schema_version": 2,
+            "protocol_version": 1,
+            "runtime_kind": "coreml",
+            "model_id": "xvc",
+            "model_version": "v1",
+            "feature_version": 1,
+            "models": {
+                "acoustic": "xvc_acoustic_fp32.mlmodelc",
+                "main": "xvc_main_fp16.mlmodelc",
+                "speaker": "xvc_eres2net_fp16.mlmodelc"
+            },
+            "files": entries
+        });
+        fs::write(guard.0.join("manifest.json"), manifest.to_string()).expect("manifest");
+        guard
+    }
+}
+
+/// [TC-RT-130] Core ML v2 manifest verifies all three bundles and rejects tampering, symlinks and unlisted files.
+#[test]
+fn manifest_coreml_v2_validates_models_and_rejects_tamper() {
+    let dir = CoreMlRuntimeDir::new();
+    let verified = verify_runtime_dir(&dir.0).expect("valid coreml v2");
+    assert_eq!(verified.kind(), VerifiedRuntimeKind::CoreML);
+    assert!(verified.interpreter().is_none());
+    assert!(verified.entrypoint().is_none());
+    let models = verified.coreml_models().expect("models");
+    assert_eq!(models.acoustic, Path::new("xvc_acoustic_fp32.mlmodelc"));
+    assert_eq!(models.main, Path::new("xvc_main_fp16.mlmodelc"));
+    assert_eq!(models.speaker, Path::new("xvc_eres2net_fp16.mlmodelc"));
+
+    let extra = dir.0.join("xvc_main_fp16.mlmodelc/unlisted.bin");
+    fs::write(&extra, b"sneaky").expect("extra");
+    assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Path)));
+    fs::remove_file(&extra).expect("cleanup");
+
+    let target = dir.0.join("xvc_main_fp16.mlmodelc/model.mil");
+    fs::write(&target, b"main-miX").expect("tamper");
+    assert!(matches!(
+        verify_runtime_dir(&dir.0),
+        Err(SetupError::Checksum)
+    ));
+
+    fs::write(&target, b"short").expect("size");
+    assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Size)));
+
+    fs::remove_file(&target).expect("rm");
+    symlink("/etc/passwd", &target).expect("symlink");
+    assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Path)));
+    fs::remove_file(&target).expect("rm");
+    fs::write(&target, b"main-mil").expect("restore");
+
+    let manifest_path = dir.0.join("manifest.json");
+    let mut bad: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read")).expect("json");
+    bad["runtime_kind"] = json!("mlx");
+    fs::write(&manifest_path, bad.to_string()).expect("write");
+    assert!(matches!(
+        verify_runtime_dir(&dir.0),
+        Err(SetupError::Incompatible)
+    ));
+}
+
+/// [TC-RT-131] Core ML supervisor passes explicit model paths and strips inherited environment secrets.
+#[tokio::test]
+async fn supervisor_coreml_helper_passes_models_and_strips_secrets() {
+    let dir = CoreMlRuntimeDir::new();
+    let verified = verify_runtime_dir(&dir.0).expect("valid");
+    let helper_dir = CoreMlRuntimeDir::new();
+    let helper = helper_dir.0.join("mock-sonlo-xvc");
+    let record = helper_dir.0.join("captured.json");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, os, sys\nopen({:?}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:], 'env': dict(os.environ)}}))\n",
+        record.to_string_lossy()
+    );
+    fs::write(&helper, script).expect("helper");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let mut supervisor =
+        WorkerSupervisor::spawn_coreml_with_helper(&verified, &helper, &[]).expect("spawn");
+    supervisor.transport_mut().wait().await;
+
+    let captured: Value =
+        serde_json::from_slice(&fs::read(&record).expect("captured")).expect("json");
+    let argv = captured["argv"].as_array().expect("argv");
+    assert_eq!(argv[0], "--model-dir");
+    assert_eq!(argv[2], "--acoustic");
+    assert_eq!(argv[3], "xvc_acoustic_fp32.mlmodelc");
+    assert_eq!(argv[4], "--main");
+    assert_eq!(argv[5], "xvc_main_fp16.mlmodelc");
+    assert_eq!(argv[6], "--speaker");
+    assert_eq!(argv[7], "xvc_eres2net_fp16.mlmodelc");
+    let env = captured["env"].as_object().expect("env");
+    assert!(!env.contains_key("GEMINI_API_KEY"));
+    assert!(!env.contains_key("HOME"));
+    assert_eq!(
+        env.get("PATH").and_then(Value::as_str),
+        Some("/usr/bin:/bin")
+    );
+}
+
+/// [TC-RT-132] macOS Core ML helper signature verification rejects unsigned executables.
+#[cfg(target_os = "macos")]
+#[test]
+fn supervisor_code_signature_rejects_unsigned_helper() {
+    let dir = CoreMlRuntimeDir::new();
+    let unsigned = dir.0.join("unsigned-helper");
+    fs::write(&unsigned, b"#!/bin/sh\nexit 0\n").expect("write");
+    fs::set_permissions(&unsigned, fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert!(sonlo_runtime::xvc::verify_helper_code_signature(&unsigned).is_err());
+}
+
+/// [TC-RT-133] Runtime root symlink is rejected and missing listed weight or manifest is classified as damaged rather than absent.
+#[test]
+fn manifest_rejects_symlink_root_and_classifies_missing_weight_as_damaged() {
+    let dir = CoreMlRuntimeDir::new();
+    assert!(verify_runtime_dir(&dir.0).is_ok());
+    assert!(matches!(
+        verify_runtime_dir(Path::new("")),
+        Err(SetupError::Path)
+    ));
+
+    let parent = CoreMlRuntimeDir::new();
+    let link_root = parent.0.join("xvc-link");
+    symlink(&dir.0, &link_root).expect("symlink root");
+    assert!(matches!(
+        verify_runtime_dir(&link_root),
+        Err(SetupError::Path)
+    ));
+    let trailing_slash = PathBuf::from(format!("{}/", link_root.display()));
+    assert!(matches!(
+        verify_runtime_dir(&trailing_slash),
+        Err(SetupError::Path)
+    ));
+    let trailing_dot = link_root.join(".");
+    assert!(matches!(
+        verify_runtime_dir(&trailing_dot),
+        Err(SetupError::Path)
+    ));
+
+    let weight = dir.0.join("xvc_main_fp16.mlmodelc/model.mil");
+    fs::remove_file(&weight).expect("remove weight");
+    assert!(matches!(verify_runtime_dir(&dir.0), Err(SetupError::Path)));
+
+    fs::remove_file(dir.0.join("manifest.json")).expect("remove manifest");
+    assert!(matches!(
+        verify_runtime_dir(&dir.0),
+        Err(SetupError::Manifest)
+    ));
+}

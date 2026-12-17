@@ -1,6 +1,30 @@
 import Foundation
 import Observation
 
+enum VoiceSourceTab: String, CaseIterable, Identifiable, Sendable {
+    case defaultVoice
+    case personal
+    case gemini
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .defaultVoice: "默认音色"
+        case .personal: "我的音色"
+        case .gemini: "Gemini 预设"
+        }
+    }
+
+    static func forSelection(_ source: VoiceSourceSelection) -> Self {
+        switch source {
+        case .defaultVoice: .defaultVoice
+        case .personal: .personal
+        case .gemini: .gemini
+        }
+    }
+}
+
 enum VoiceListOrdering {
     struct Row: Identifiable, Equatable {
         let id: GeminiVoice?
@@ -9,15 +33,21 @@ enum VoiceListOrdering {
     }
 
     static func rows(catalog: [VoiceEntry], selected: GeminiVoice?, isDefaultSelected: Bool = true) -> [Row] {
-        var rows = [Row(id: nil, hint: "", selected: selected == nil && isDefaultSelected)]
-        if let selected {
-            let hint = catalog.first { $0.voice == selected }?.hint ?? ""
-            rows.append(Row(id: selected, hint: hint, selected: true))
+        [Row(id: nil, hint: "", selected: selected == nil && isDefaultSelected)]
+            + geminiRows(catalog: catalog, selected: selected, query: "")
+    }
+
+    static func geminiRows(catalog: [VoiceEntry], selected: GeminiVoice?, query: String = "") -> [Row] {
+        var rows = catalog.map { Row(id: $0.voice, hint: $0.hint, selected: $0.voice == selected) }
+        if let selected, !catalog.contains(where: { $0.voice == selected }) {
+            rows.insert(Row(id: selected, hint: "", selected: true), at: 0)
         }
-        for entry in catalog where entry.voice != selected {
-            rows.append(Row(id: entry.voice, hint: entry.hint, selected: false))
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rows }
+        return rows.filter { row in
+            (row.id?.name.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || row.hint.localizedCaseInsensitiveContains(trimmed)
         }
-        return rows
     }
 }
 
@@ -28,6 +58,8 @@ final class VoicePageState {
     }
 
     private(set) var state: State = .idle
+    var selectedTab: VoiceSourceTab = .defaultVoice
+    var searchQuery = ""
     let preview: VoicePreviewController
     private let catalog: GeminiVoiceCatalog
 
@@ -37,6 +69,7 @@ final class VoicePageState {
     }
 
     private var windowVisible = false
+    private var wasOnVoicePage = false
     private var generation = UUID()
     private var load: Task<Void, Never>?
     private var localLoad: Task<Void, Never>?
@@ -64,18 +97,44 @@ final class VoicePageState {
         load = nil
         generation = UUID()
         guard windowVisible, model.selectedSection == .voice else {
+            wasOnVoicePage = false
             model.stopAllVoicePreviews(reason: windowVisible ? .pageExit : .windowClosed)
             model.cancelPersonalVoiceRecording()
             if state == .loading { state = .idle }
             return
         }
+        if !wasOnVoicePage {
+            wasOnVoicePage = true
+            selectedTab = VoiceSourceTab.forSelection(model.selectedVoiceSource)
+            searchQuery = ""
+        }
         model.stopAllVoicePreviews(reason: .voiceSwitch)
-        localLoad = Task { [weak model] in await model?.refreshPersonalVoice() }
+        localLoad = Task { [weak model] in await model?.refreshProfiles() }
         guard model.hasAPIKey, model.defaultModel != nil else {
             state = .needsSetup
             return
         }
         if case .loaded = state { return }
+        startCatalogFetch(model)
+    }
+
+    func loadCatalogIfNeeded(_ model: AppModel) {
+        guard model.hasAPIKey, model.defaultModel != nil else {
+            state = .needsSetup
+            return
+        }
+        switch state {
+        case .loaded, .loading:
+            return
+        case .idle, .needsSetup, .empty, .failed:
+            load?.cancel()
+            load = nil
+            generation = UUID()
+            startCatalogFetch(model)
+        }
+    }
+
+    private func startCatalogFetch(_ model: AppModel) {
         state = .loading
         let current = generation
         load = Task { [weak self, weak model, catalog] in
@@ -101,14 +160,14 @@ final class VoicePageState {
     }
 
     func toggle(_ voice: GeminiVoice, model: AppModel) {
-        guard windowVisible, model.selectedSection == .voice, !model.isPTTPressed else { return }
+        guard windowVisible, model.selectedSection == .voice, !model.voiceChangesBlocked else { return }
         if preview.active == voice {
             stop()
             return
         }
         model.stopAllVoicePreviews(reason: .voiceSwitch)
         playback = Task { [weak model, preview] in
-            guard !Task.isCancelled, let model, !model.isPTTPressed else { return }
+            guard !Task.isCancelled, let model, !model.voiceChangesBlocked else { return }
             await preview.toggle(voice)
         }
     }

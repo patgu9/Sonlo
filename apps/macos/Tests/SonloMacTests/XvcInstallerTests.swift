@@ -277,6 +277,93 @@ struct XvcInstallerTests {
         #expect(retryInstaller.cachedBytes() == 0)
     }
 
+    /// [TC-MAC-762] F6-E4/E5: Redirected partials cannot supply resume offsets or receive writes.
+    @Test(arguments: ["staging", "download", "symlink", "hardlink"])
+    func onlineInstall_redirectedCache_rejectsBeforeTransfer(link: String) async throws {
+        let tmp = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: tmp) }
+        let profiles = tmp.appendingPathComponent("voice-profiles")
+        let downloader = MockXvcDownloader(payload: Data(repeating: 42, count: 64), failAfterBytes: 8)
+        let installer = XvcRuntimeInstaller(
+            installRoot: tmp.appendingPathComponent("xvc"),
+            preflightChecker: FakePreflight(appleSilicon: true, freeBytes: 10_000_000_000),
+            downloader: downloader,
+            verifyRuntime: { _ in throw XvcInstallerError.verificationFailed("unexpected") }
+        )
+        let part = installer.partialArchiveURL()
+        let download = part.deletingLastPathComponent()
+        let target = link == "staging" ? profiles.appendingPathComponent("download") : profiles
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        let sentinel = target.appendingPathComponent(part.lastPathComponent)
+        let original = Data("profile".utf8)
+        try original.write(to: sentinel)
+        let entry = link == "staging" ? installer.stagingRoot : (link == "download" ? download : part)
+        try fm.createDirectory(at: entry.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if link == "hardlink" {
+            try fm.linkItem(at: sentinel, to: part)
+        } else {
+            try fm.createSymbolicLink(at: entry, withDestinationURL: entry == part ? sentinel : profiles)
+        }
+
+        #expect(installer.cachedBytes() == 0)
+        await #expect(throws: XvcInstallerError.unsafeArchive("unsafe_staging")) {
+            try await URLSessionXvcDownloader().download(from: sentinel, to: part, resumeOffset: 0) { _, _, _ in }
+        }
+        await #expect(throws: XvcInstallerError.unsafeArchive("unsafe_staging")) {
+            try await installer.installOnline(source: .official) { _ in }
+        }
+        #expect(await downloader.snapshot().offsets.isEmpty)
+        #expect(try Data(contentsOf: sentinel) == original)
+    }
+
+    /// [TC-MAC-763] F6-E6: Import must reject redirected staging before copying or activating.
+    @Test func localImport_redirectedStaging_preservesRuntime() async throws {
+        let tmp = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: tmp) }
+        let source = tmp.appendingPathComponent("source")
+        let root = tmp.appendingPathComponent("xvc")
+        let profiles = tmp.appendingPathComponent("voice-profiles")
+        try createValidCoreMLTree(at: source)
+        try fm.createDirectory(at: profiles, withIntermediateDirectories: false)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        let old = root.appendingPathComponent("old")
+        try Data([1]).write(to: old)
+        let installer = XvcRuntimeInstaller(installRoot: root) { dir in
+            Issue.record("Redirected import reached verification")
+            return PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: dir.path, modelVersion: "v1")
+        }
+        try fm.createSymbolicLink(at: installer.stagingRoot, withDestinationURL: profiles)
+        await #expect(throws: XvcInstallerError.unsafeArchive("unsafe_staging")) {
+            try await installer.importLocalDirectory(from: source) { _ in }
+        }
+        #expect(try Data(contentsOf: old) == Data([1]))
+    }
+
+    /// [TC-MAC-762] F6-E5: URL loading cancellation must reach the installer as cancellation.
+    @Test func onlineInstall_transportCancelled_reportsCancellation() async throws {
+        struct CancelledDownload: XvcArchiveDownloading {
+            func download(
+                from url: URL, to destination: URL, resumeOffset: Int64,
+                onProgress: @escaping @Sendable (Int64, Int64, Double) -> Void
+            ) async throws {
+                throw URLError(.cancelled)
+            }
+        }
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let installer = XvcRuntimeInstaller(
+            installRoot: tmp.appendingPathComponent("xvc"),
+            preflightChecker: FakePreflight(appleSilicon: true, freeBytes: 10_000_000_000),
+            downloader: CancelledDownload(),
+            verifyRuntime: { _ in throw XvcInstallerError.verificationFailed("unexpected") }
+        )
+        await #expect(throws: XvcInstallerError.cancelled) {
+            try await installer.installOnline(source: .official) { _ in }
+        }
+    }
+
     /// [TC-MAC-763] F6-E6: Local directory import accepts valid regular tree and rejects symlink without mutating xvc/.
     @Test func localImport_validVsSymlink_activatesOrRejectsCleanly() async throws {
         let tmp = try makeTempDir()

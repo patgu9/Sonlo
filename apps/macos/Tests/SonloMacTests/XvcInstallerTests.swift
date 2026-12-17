@@ -549,6 +549,102 @@ struct XvcInstallerTests {
         }
     }
 
+    /// [TC-MAC-762] F6-E5: A locked archive stays visible until cleanup succeeds.
+    @Test func clearCache_lockedArchive_preservesRetryAndActivatedRuntime() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let src = tmp.appendingPathComponent("src")
+        try createValidCoreMLTree(at: src, tag: "complete-cache")
+        let (archiveBytes, sha) = try tarDirectory(src, to: tmp.appendingPathComponent("complete.tar.gz"))
+
+        let installRoot = tmp.appendingPathComponent("xvc")
+        let stagingRoot = tmp.appendingPathComponent(".xvc-staging")
+        let artifact = XvcArtifactDescriptor(
+            version: "v2",
+            archiveFileName: "complete.tar.gz",
+            archiveSHA256: sha,
+            expectedDownloadBytes: Int64(archiveBytes.count),
+            estimatedDiskBytes: Int64(archiveBytes.count),
+            officialURL: URL(string: "https://example.com/complete.tar.gz")!,
+            mirrorURL: URL(string: "https://example.com/complete-mirror.tar.gz")!
+        )
+
+        let downloader = MockXvcDownloader(payload: archiveBytes)
+        let installer = XvcRuntimeInstaller(
+            installRoot: installRoot,
+            stagingRoot: stagingRoot,
+            artifact: artifact,
+            preflightChecker: FakePreflight(appleSilicon: true, freeBytes: 10_000_000_000),
+            downloader: downloader,
+            verifyRuntime: { dir in PersonalVoiceRuntimeStatus(ready: true, errorCode: nil, expectedDir: dir.path, modelVersion: "v1") }
+        )
+        let partial = installer.partialArchiveURL()
+        try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let defaults = EphemeralUserDefaults()
+        defer { defaults.cleanup() }
+        let engine = FakeEngineClient()
+        let profileRoot = tmp.appendingPathComponent("voice-profiles")
+        let keys = FixtureProfileKeys()
+        let client = PersonalVoiceClient(engine: engine, keys: keys, profileRoot: profileRoot)
+        let model = AppModel(
+            settingsStore: UserDefaultsSettingsStore(userDefaults: defaults.defaults),
+            keychainStore: InMemoryKeychainStore(initialKey: "fixture"),
+            microphonePermissionProvider: FakeMicrophonePermissionProvider(state: .authorized),
+            hotkeyController: FakeHotkeyController(),
+            hotkeyConflictChecker: FakeHotkeyConflictChecker(),
+            engineClient: engine,
+            profileKeyStore: keys,
+            personalVoiceClient: client
+        )
+        model.xvcInstaller = installer
+        let fm = FileManager.default
+        let error = XvcInstallerError.ioFailed("remove_staging").chineseMessage
+        func failed(_ bytes: Int64) -> XvcInstallerStatus {
+            .failed(XvcInstallFailure(stage: .downloading, code: "interrupted", message: "下载中断", cachedBytes: bytes))
+        }
+
+        try archiveBytes.prefix(16).write(to: partial)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: partial.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: partial.path) }
+        model.personalVoice.installerStatus = failed(32)
+        await model.clearXvcInstallCache()
+        #expect(installer.cachedBytes() == 16)
+        #expect(model.personalVoice.cachedDownloadBytes == 16)
+        #expect(model.personalVoice.installerStatus == failed(16))
+        #expect(model.lastErrorMessage == error)
+
+        try fm.setAttributes([.immutable: false], ofItemAtPath: partial.path)
+        await model.clearXvcInstallCache()
+        #expect(!fm.fileExists(atPath: partial.path))
+        #expect(model.personalVoice.cachedDownloadBytes == 0)
+        #expect(model.personalVoice.installerStatus == failed(0))
+        #expect(model.lastErrorMessage == nil)
+
+        model.dismissXvcInstallFailure()
+        try fm.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try archiveBytes.write(to: partial)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: partial.path)
+        let task = try #require(model.startXvcOnlineInstall())
+        await task.value
+        let bytes = Int64(archiveBytes.count)
+        #expect(model.personalVoice.runtime?.ready == true)
+        #expect(model.personalVoice.installerStatus == .idle)
+        #expect(installer.cachedBytes() == bytes)
+        #expect(model.personalVoice.cachedDownloadBytes == bytes)
+        await model.clearXvcInstallCache()
+        #expect(model.personalVoice.installerStatus == .idle)
+        #expect(model.personalVoice.cachedDownloadBytes == bytes)
+        #expect(model.lastErrorMessage == error)
+
+        try fm.setAttributes([.immutable: false], ofItemAtPath: partial.path)
+        await model.clearXvcInstallCache()
+        #expect(!fm.fileExists(atPath: stagingRoot.path))
+        await model.clearXvcInstallCache()
+        #expect(model.personalVoice.cachedDownloadBytes == 0)
+        #expect(model.lastErrorMessage == nil)
+        #expect(model.personalVoice.runtime?.ready == true)
+    }
+
     /// [TC-MAC-767] F6-AC3: Complete cached archive recovers without EOF Range request; cancel-then-retry never clobbers retry state.
     @Test func onlineInstall_completeCacheSkipsDownloadAndCancelRetryKeepsGenerationIntegrity() async throws {
         let tmp = try makeTempDir()
